@@ -182,7 +182,9 @@ Les variantes Maj/Ctrl des touches de fonction ne choisissent pas d’autres slo
 
 Ces deux parcours utilisent RetroRecomp et leurs moteurs respectifs. La création prépare une exploration initiale, puis un paquet par cartouche. Les mappers NES, coprocesseurs SNES, révisions et jeux restent à vérifier individuellement. NES propose un ou deux joueurs ; SNES peut proposer jusqu’à cinq joueurs avec multitap du port 2 et titre compatible.
 
-Le lanceur donne accès aux réglages/commandes et aux profils de sauvegarde du jeu. Les états rapides F8/F9 sont un fichier par jeu, pas une liste de slots PS1. **Sur NES, ces états se trouvent actuellement dans le cache du jeu (`datas/states`) et sont partagés entre les profils**, malgré le dossier de profil transmis par le lanceur. Les états et réglages SNES utilisent le chemin redirigé vers les sauvegardes ; cette différence empêche de promettre une isolation identique pour toutes les sauvegardes Nintendo. Les menus de codes NES/SNES ne sont pas implémentés dans cette intégration.
+Le lanceur donne accès aux réglages/commandes et aux profils de sauvegarde du jeu. Les états rapides F8/F9 utilisent un fichier par jeu et profil dans les nouvelles compilations, pas une liste de slots PS1. Les états rapides NES et les indices locaux NES/SNES suivent maintenant la racine de données choisie, comme les réglages et les états SNES. Les menus de codes NES/SNES ne sont pas implémentés dans cette intégration.
+
+**Transition des anciennes versions :** les anciens moteurs NES conservaient leurs états dans le cache `datas/states`, partagés entre profils ; leurs indices locaux étaient dans `datas/fallbacks`. Il faut reconstruire le runtime du jeu pour changer ces chemins : remplacer seulement le lanceur ne suffit pas. Le nouveau lanceur copie les anciens fichiers du cache vers le dossier par défaut de Documents uniquement lorsqu’ils y manquent ; il conserve les sources, ne remplace aucun fichier existant et ne remplit pas automatiquement un profil sélectionné. Les copies suivantes sont donc sans écrasement, et les dossiers imbriqués/liens sont refusés. Sans racine utilisateur transmise au moteur, son emplacement historique reste utilisé.
 
 | Action | NES / SNES |
 | --- | --- |
@@ -200,7 +202,7 @@ Le lanceur donne accès aux réglages/commandes et aux profils de sauvegarde du 
 | Redémarrer / quitter à la manette | Start+Select maintenus une seconde / L3+R3 maintenus une seconde ; combinaisons réglables. |
 | Échap | Ferme le menu ; hors menu, quitte le jeu. |
 
-Les raccourcis clavier peuvent être neutralisés lorsqu’une touche est affectée au joueur ou pendant la capture d’un remappage. Utiliser F1/F2 pour consulter les affectations de la version construite et modifier les commandes. La collecte Maj+F12 produit des indices locaux dans `datas/fallbacks` du cache ; le parcours PhantomStation actuel ne réinjecte pas automatiquement ces sessions dans une nouvelle construction.
+Les raccourcis clavier peuvent être neutralisés lorsqu’une touche est affectée au joueur ou pendant la capture d’un remappage. Utiliser F1/F2 pour consulter les affectations de la version construite et modifier les commandes. La collecte Maj+F12 produit des indices locaux dans `datas/fallbacks` sous la racine de données du profil avec les nouveaux moteurs (dans le cache avec les anciens) ; le parcours PhantomStation actuel ne réinjecte pas automatiquement ces sessions dans une nouvelle construction.
 
 Dans **F2**, gauche/droite, Tab/Maj+Tab ou LB/RB changent de page selon le contexte ; haut/bas choisissent une ligne, Entrée/A valident, `+`/`−` parcourent les choix et B ferme la page. Sur une commande, Entrée commence l’affectation, puis appuyer sur la touche ou le bouton voulu ; Échap annule. Sur le choix du périphérique, Suppr/Retour arrière rétablissent l’attribution automatique. L’audio expose volume 0–200 %, muet, sortie et filtre Off/Light/Soft. Le son est coupé pendant les vitesses différentes de 100 %.
 

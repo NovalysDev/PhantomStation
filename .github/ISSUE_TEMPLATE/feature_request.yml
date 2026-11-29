@@ -1,0 +1,35 @@
+name: Proposer une amélioration / Feature request
+description: Expliquer un besoin et un comportement souhaité.
+title: "[Proposition] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Pour un dysfonctionnement existant, utilisez le formulaire de bug.
+        Cette proposition est publique : aucune ROM, donnée de jeu, sauvegarde ou information privée.
+  - type: input
+    id: version
+    attributes:
+      label: Version exacte et console concernées
+      placeholder: "Version…, interface ou console…"
+    validations:
+      required: true
+  - type: textarea
+    id: need
+    attributes:
+      label: Quel besoin souhaitez-vous résoudre ?
+      description: Décrivez un cas concret et ce qui est difficile aujourd’hui.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Comportement souhaité
+      description: Précisez le résultat attendu pour l’utilisateur et les consoles/régions utiles, sans joindre de jeu.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Solutions alternatives et contraintes — facultatif
+      description: Indiquez les solutions déjà essayées et, pour une dépendance proposée, sa source et sa licence.

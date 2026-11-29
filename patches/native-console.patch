@@ -1,5 +1,5 @@
 diff --git a/runtimes/runtime-n64/platform/n64_input.cpp b/runtimes/runtime-n64/platform/n64_input.cpp
-index acc2f55..0a2e6d3 100644
+index acc2f55..076da1e 100644
 --- a/runtimes/runtime-n64/platform/n64_input.cpp
 +++ b/runtimes/runtime-n64/platform/n64_input.cpp
 @@ -14,31 +14,31 @@ static const struct {
@@ -53,10 +53,55 @@ index acc2f55..0a2e6d3 100644
  };
  
  const char *n64_action_label(int action) { return k_actions[action].label; }
+@@ -121,9 +121,9 @@ void n64_input_defaults(N64InputMap &map, N64InputPlatform platform)
+     } else {
+         kb[N64_ACTION_OVERLAY][0] = key(SDL_SCANCODE_F1);
+         kb[N64_ACTION_FPS][0] = key(SDL_SCANCODE_F9);
+-        kb[N64_ACTION_MENU][0] = key(SDL_SCANCODE_F10);
+-        kb[N64_ACTION_FULLSCREEN][0] = key(SDL_SCANCODE_F11);
+-        kb[N64_ACTION_SCREENSHOT][0] = key(SDL_SCANCODE_F12);
++        kb[N64_ACTION_MENU][0] = key(SDL_SCANCODE_F2);
++        kb[N64_ACTION_FULLSCREEN][0] = key(SDL_SCANCODE_F12);
++        kb[N64_ACTION_SCREENSHOT][0] = key(SDL_SCANCODE_F12, N64_MOD_SHIFT);
+     }
+ 
+     /* Controller gameplay: the same on every controller (n64_input.h). */
+@@ -373,6 +373,6 @@ const char *n64_menu_hint(N64InputPlatform platform)
+     switch (platform) {
+     case N64_PLATFORM_MAC: return "Menu: Escape or Cmd+, / controller Guide or L3";
+     case N64_PLATFORM_STEAM_DECK: return "Menu: L3 (click the left stick) / Escape on a keyboard. Steam keeps the Steam button.";
+-    default: return "Menu: Escape or F10 / controller Guide or L3";
++    default: return "Menu: Escape or F2 / controller Guide or L3";
+     }
+ }
+diff --git a/runtimes/runtime-n64/platform/n64_input.h b/runtimes/runtime-n64/platform/n64_input.h
+index 79bb60b..65c184f 100644
+--- a/runtimes/runtime-n64/platform/n64_input.h
++++ b/runtimes/runtime-n64/platform/n64_input.h
+@@ -17,7 +17,7 @@
+  *   T / G / F / H = D-pad up / down / left / right,
+  *   Tab = fast forward (hold), M = mute.
+  * Shortcuts follow the host keyboard:
+- *   Windows     F-keys: F1 overlay, F10 menu, F11 fullscreen, F12 screenshot
++ *   Windows     F1 overlay, F2 menu, F11 codes, F12 fullscreen, Shift+F12 screenshot
+  *   macOS       Command: Cmd+I, Cmd+, (menu), Cmd+F, Cmd+P, since a Mac
+  *               laptop's F-keys are brightness and volume keys unless fn is
+  *               held
 diff --git a/runtimes/runtime-n64/platform/n64_sdl.cpp b/runtimes/runtime-n64/platform/n64_sdl.cpp
-index bf50cc6..40d3141 100644
+index bf50cc6..3eacdcd 100644
 --- a/runtimes/runtime-n64/platform/n64_sdl.cpp
 +++ b/runtimes/runtime-n64/platform/n64_sdl.cpp
+@@ -36,8 +36,8 @@
+  * Controls are bindable in the menu; the defaults are in n64_input.h:
+  * arrows = stick, X = A, C = B, Z = Z, Enter = Start, A/S = L/R, IJKL = C
+  * buttons, TFGH = D-pad, Tab = fast forward (hold), M = mute, with F-key
+- * shortcuts on Windows and Linux (F1 overlay, F10 menu, F11 fullscreen, F12
+- * screenshot) and Command shortcuts on a Mac. Escape and a controller's
++ * shortcuts on Windows and Linux (F1 overlay, F2 menu, F11 codes, F12
++ * fullscreen, Shift+F12 screenshot) and Command shortcuts on a Mac. Escape and a controller's
+  * Guide button always open the settings menu (the game pauses while it is
+  * open); L3 does too by default, and is the way in on a Steam Deck.
+  *
 @@ -63,6 +63,8 @@
  #include "backends/imgui_impl_sdlrenderer2.h"
  
@@ -304,7 +349,19 @@ index bf50cc6..40d3141 100644
  /* Where the game goes on a w x h screen: always the 4:3 shape, whether the
   * frame is 640 x 480 or a PAL 640 x 576. */
  static SDL_Rect viewport_for(int scaling, int w, int h)
-@@ -985,32 +1130,38 @@ static void draw_menu(Frontend &f)
+@@ -761,6 +906,11 @@ static void run_shortcuts(Frontend &f)
+     const bool baseline = f.input_resync || f.capturing;
+     f.input_resync = false;
+     for (int a = N64_ACTION_GAMEPLAY_COUNT; a < N64_ACTION_COUNT; a++) {
++        if (f.platform != N64_PLATFORM_MAC && (kb[SDL_SCANCODE_F10] || kb[SDL_SCANCODE_F11] || kb[SDL_SCANCODE_F12])) {
++            f.action_down[a] = false;
++            f.action_tapped[a] = false;
++            continue;
++        }
+         const bool held = action_held(f, a, kb, mods);
+         const bool pressed = (held || f.action_tapped[a]) && !f.action_down[a];
+         f.action_down[a] = held;
+@@ -985,32 +1135,38 @@ static void draw_menu(Frontend &f)
                         f.save_path.c_str());
  
      ImGui::Separator();
@@ -321,15 +378,15 @@ index bf50cc6..40d3141 100644
      } else {
 -        ImGui::TextDisabled("No controller detected.");
 +        ImGui::TextDisabled("Joueur 1 : clavier (aucune manette detectee)");
-     }
--    ImGui::TextWrapped("Choose a binding, then press the new key or button. Escape or Guide cancels. Hold %s with a "
--                       "key to bind a combination. A controller stick bound to a stick direction moves the N64 stick "
--                       "in proportion; a key or button pushes it all the way.",
++    }
 +    for (int port = 1; port < f.max_players; port++) {
 +        SDL_GameController *pad = pad_at(f, port);
 +        const char *name = pad ? SDL_GameControllerName(pad) : nullptr;
 +        ImGui::Text("Joueur %d : %s", port + 1, name ? name : "aucune manette");
-+    }
+     }
+-    ImGui::TextWrapped("Choose a binding, then press the new key or button. Escape or Guide cancels. Hold %s with a "
+-                       "key to bind a combination. A controller stick bound to a stick direction moves the N64 stick "
+-                       "in proportion; a key or button pushes it all the way.",
 +    ImGui::TextWrapped("Les manettes partagent la configuration ci-dessous.");
 +    ImGui::TextWrapped("Clique sur une touche puis appuie sur la nouvelle touche ou sur le bouton de la manette. "
 +                       "Echap ou Guide annule. Maintiens %s pour une combinaison de touches.",
@@ -358,7 +415,7 @@ index bf50cc6..40d3141 100644
          f.map = f.defaults;
          f.bind_note = "Controls reset to the " + std::string(platform_names[f.platform]) + " defaults.";
          f.input_resync = true;
-@@ -1301,16 +1452,25 @@ static bool menu_selftest_step(Frontend &f, MenuSelfTest &t)
+@@ -1301,16 +1457,25 @@ static bool menu_selftest_step(Frontend &f, MenuSelfTest &t)
  
  int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char *default_rom)
  {
@@ -387,7 +444,7 @@ index bf50cc6..40d3141 100644
          else if (!strcmp(a, "--display-shot") && i + 1 < argc) display_shot = argv[++i];
          else if (!strcmp(a, "--display-size") && i + 1 < argc) {
              if (sscanf(argv[++i], "%dx%d", &display_w, &display_h) != 2 || display_w < 1 || display_h < 1) {
-@@ -1319,6 +1479,10 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+@@ -1319,6 +1484,10 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
              }
          }
          else if (!strcmp(a, "--menu-selftest")) selftest.enabled = true;
@@ -398,7 +455,7 @@ index bf50cc6..40d3141 100644
          else if (!strcmp(a, "--menu-selftest-verify")) selftest_verify = true;
          else if (!strcmp(a, "--save-dir") && i + 1 < argc) save_dir = argv[++i];
          else if (!strcmp(a, "--fullscreen")) cli_fullscreen = true;
-@@ -1348,6 +1512,24 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+@@ -1348,6 +1517,24 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
          fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
          return 1;
      }
@@ -423,7 +480,7 @@ index bf50cc6..40d3141 100644
  
      /* A ROM given on the command line wins; then the ROM compiled into the
       * program; then a default file next to the executable. */
-@@ -1394,6 +1576,9 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+@@ -1394,6 +1581,9 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
  
      Frontend f;
      f.m = m;
@@ -433,7 +490,7 @@ index bf50cc6..40d3141 100644
      char save_path[1100], shot_path[1100], trace_path[1100];
      if (save_dir) make_dir(save_dir); /* fails harmlessly if it exists */
      sibling_path(save_path, sizeof save_path, save_dir, rom_path, ".sav");
-@@ -1417,6 +1602,7 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+@@ -1417,6 +1607,7 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
      const bool learn = m->rc_program && !no_learn && !selftest.enabled;
      if (learn) n64_coverage_enable_light(m);
      f.frame_seconds = m->cart.pal ? FRAME_SECONDS_PAL : FRAME_SECONDS_NTSC;
@@ -441,7 +498,7 @@ index bf50cc6..40d3141 100644
  
      if (prefs_file) {
          f.prefs_path = prefs_file;
-@@ -1503,9 +1689,8 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+@@ -1503,9 +1694,8 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
          f.audio = 0;
      }
  
@@ -453,9 +510,34 @@ index bf50cc6..40d3141 100644
      f.pad_profile = n64_pad_profile(f.pad, f.platform);
  
      const double freq = (double)SDL_GetPerformanceFrequency();
-@@ -1528,10 +1713,9 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+@@ -1513,6 +1703,7 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+     uint32_t last_save_check = SDL_GetTicks();
+     f.fps_since = SDL_GetTicks();
+     bool running = true;
++    bool phantom_codes_enabled = true;
+     static int16_t samples[4096 * 2];
+     static uint8_t converted[65536];
+     uint64_t stat_dry = 0, stat_sum = 0, stat_n = 0, stat_pushed = 0;
+@@ -1527,11 +1718,26 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+              * not think a key stays down). */
              if (!(f.capturing && (ev.type == SDL_KEYDOWN || ev.type == SDL_TEXTINPUT))) ImGui_ImplSDL2_ProcessEvent(&ev);
              if (handle_capture(f, ev)) continue;
++            if (f.platform != N64_PLATFORM_MAC && ev.type == SDL_KEYDOWN && !ev.key.repeat &&
++                !(ev.key.keysym.mod & (KMOD_CTRL | KMOD_ALT | KMOD_GUI))) {
++                if (ev.key.keysym.scancode == SDL_SCANCODE_F10) continue;
++                if (ev.key.keysym.scancode == SDL_SCANCODE_F11 && !(ev.key.keysym.mod & KMOD_SHIFT)) {
++                    phantom_codes_enabled = !phantom_codes_enabled;
++                    set_status(f, phantom_codes_enabled ? "Codes ON" : "Codes OFF");
++                    continue;
++                }
++                if (ev.key.keysym.scancode == SDL_SCANCODE_F12) {
++                    if (ev.key.keysym.mod & KMOD_SHIFT) {
++                        if (screenshot(f.m, f.shot_path.c_str())) set_status(f, "Screenshot saved to " + f.shot_path);
++                        else set_status(f, "Could not write " + f.shot_path);
++                    } else set_fullscreen(f, !f.fullscreen);
++                    continue;
++                }
++            }
              if (ev.type == SDL_QUIT) running = false;
 -            else if (ev.type == SDL_CONTROLLERDEVICEADDED && !f.pad) set_pad(f, SDL_GameControllerOpen(ev.cdevice.which));
 -            else if (ev.type == SDL_CONTROLLERDEVICEREMOVED && f.pad &&
@@ -467,7 +549,7 @@ index bf50cc6..40d3141 100644
              } else if (ev.type == SDL_CONTROLLERBUTTONDOWN && ev.cbutton.button == SDL_CONTROLLER_BUTTON_GUIDE) {
                  set_menu(f, !f.show_menu);
              } else if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
-@@ -1581,10 +1765,15 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+@@ -1581,10 +1787,15 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
              if (f.stick_from_menu && in.x == 0 && in.y == 0) f.stick_from_menu = false;
              if (f.stick_from_menu) in.x = in.y = 0;
              n64_set_buttons(m, 0, in.buttons, in.x, in.y);
@@ -479,11 +561,11 @@ index bf50cc6..40d3141 100644
  
              uint64_t interpreted = m->cpu.interpreted;
              n64_run_frame(m);
-+            phantom_apply_codes(m, phantom_codes);
++            if (phantom_codes_enabled) phantom_apply_codes(m, phantom_codes);
              f.interpreted_last_frame = m->cpu.interpreted - interpreted;
              if (limit_frames > 0 && (long)m->frame_count >= limit_frames) running = false;
              f.fps_frames++;
-@@ -1692,6 +1881,7 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+@@ -1692,6 +1903,7 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
      ImGui_ImplSDL2_Shutdown();
      ImGui::DestroyContext();
      if (f.pad) SDL_GameControllerClose(f.pad);
@@ -536,6 +618,59 @@ index d19b05a..5bca249 100644
                  if (!m->rc_verified[e->block]) {
                      if (blk->paddr + blk->size <= m->rdram_size &&
                          memcmp(m->rdram + blk->paddr, blk->bytes, blk->size) == 0)
+diff --git a/tests/n64/n64_recomp_tlb_test.c b/tests/n64/n64_recomp_tlb_test.c
+new file mode 100644
+index 0000000..24d3c12
+--- /dev/null
++++ b/tests/n64/n64_recomp_tlb_test.c
+@@ -0,0 +1,47 @@
++#include "n64_recomp.h"
++#include "n64_sha256.h"
++#include <stdio.h>
++#include <string.h>
++
++static void compiled(N64Cpu *cpu, uint32_t entry) { (void)cpu; (void)entry; }
++
++int main(void)
++{
++    uint8_t rom[0x1000] = { 0x80, 0x37, 0x12, 0x40 };
++    const uint8_t code[] = { 0x03, 0xE0, 0x00, 0x08, 0x24, 0x01, 0x00, 0x02 };
++    char hash[65];
++    N64Machine *m = n64_create();
++    if (!m || !n64_load_rom(m, rom, sizeof rom)) return 1;
++    n64_sha256_hex(rom, sizeof rom, hash);
++    const N64RcEntry entry = { 0x00400FFCu, compiled, 0 };
++    const N64RcBlock block = { 0x00020FFCu, sizeof code, code };
++    const N64RcProgram program = { &entry, 1, &block, 1, sizeof rom, hash, "test", NULL };
++    if (!n64_rc_install(m, &program)) return 2;
++    memcpy(m->rdram + block.paddr, code, sizeof code);
++    m->cpu.cp0_page_mask = 0;
++    m->cpu.cp0_entry_hi = 0x00400000;
++    m->cpu.cp0_entry_lo[0] = ((0x20000u >> 12) << 6) | 7u;
++    m->cpu.cp0_entry_lo[1] = ((0x30000u >> 12) << 6) | 7u;
++    m->cpu.cp0_index = 0;
++    n64_cpu_tlbwi(&m->cpu);
++    if (n64_rc_lookup(m, entry.vaddr) != NULL) {
++        fprintf(stderr, "Accepted a block spanning noncontiguous TLB pages\n");
++        return 3;
++    }
++    m->cpu.cp0_entry_lo[1] = ((0x21000u >> 12) << 6) | 7u;
++    n64_cpu_tlbwi(&m->cpu);
++    if (n64_rc_lookup(m, entry.vaddr) != compiled) {
++        fprintf(stderr, "Rejected a block spanning contiguous TLB pages\n");
++        return 4;
++    }
++    /* Repeat after the byte check was cached: a remap must still be checked. */
++    m->cpu.cp0_entry_lo[1] = ((0x30000u >> 12) << 6) | 7u;
++    n64_cpu_tlbwi(&m->cpu);
++    if (n64_rc_lookup(m, entry.vaddr) != NULL) {
++        fprintf(stderr, "Accepted a stale cached block after TLB remapping\n");
++        return 5;
++    }
++    n64_destroy(m);
++    puts("PASS: compiled blocks respect TLB page mappings and remapping");
++    return 0;
++}
 diff --git a/tests/n64/recomp.cmake b/tests/n64/recomp.cmake
 index cb7795a..d42762e 100644
 --- a/tests/n64/recomp.cmake

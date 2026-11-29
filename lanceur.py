@@ -49,7 +49,7 @@ from installer_codes import install_codes
 from installer_build_progress import install_build_progress
 from installer_save_directory import install_save_directory
 from installer_fps import install_fps_setting
-from sbi_support import catalogue as sbi_catalogue, identify_disc, resolve_sbi
+from sbi_support import catalogue as sbi_catalogue, identify_disc, resolve_sbi, stage_sbi_cues
 from installer_theme import install_game_theme
 
 BASE = Path(__file__).resolve().parent
@@ -818,9 +818,9 @@ PS2 : choisis une image .iso par jeu. Les fichiers .bin/.cue ne sont pas accept�
 
 NES : sélectionne une cartouche .nes. Super Nintendo : sélectionne une cartouche .sfc ou .smc. Le moteur Nintendo est expérimental : teste chaque jeu, sa région et ses sauvegardes. Les cartouches à matériel spécial ne sont pas toutes prises en charge.
 
-N64 : sélectionne une cartouche .z64, .v64 ou .n64. GoldenEye 007 Europe utilise un portage natif adapté. Les autres cartouches utilisent un moteur commun expérimental : certaines parties restent interprétées et certains jeux peuvent ne pas fonctionner. Les réglages et commandes s'ouvrent avec F10 pendant le jeu.
+N64 : sélectionne une cartouche .z64, .v64 ou .n64. GoldenEye 007 Europe utilise un portage natif adapté. Les autres cartouches utilisent un moteur commun expérimental : certaines parties restent interprétées et certains jeux peuvent ne pas fonctionner. Dans le moteur commun, F2 ou Échap ouvre les réglages et commandes ; F11 active ou désactive les codes sélectionnés, F12 bascule le plein écran et Maj+F12 fait une capture. GoldenEye utilise les menus de son portage dédié.
 
-Dreamcast : sélectionne un fichier .chd. La création d’autres jeux est expérimentale : ils peuvent ne pas démarrer ou présenter des problèmes. L’image, le son et les sauvegardes restent à vérifier. Les codes et la configuration des commandes ne sont pas encore disponibles.
+Dreamcast : sélectionne les fichiers .chd d’un même jeu. La création reste expérimentale : certains jeux peuvent ne pas démarrer ou présenter des problèmes. L’image, le son et les sauvegardes restent à vérifier. F4 passe au disque suivant et F11 ouvre le menu des codes disponibles pour le jeu. Le lanceur ne propose pas encore de remappage des commandes.
 
 Pour toutes les consoles : une archive .7z doit d’abord être extraite, par exemple avec 7-Zip ; sélectionne ensuite le fichier de jeu extrait. Le format .chd est accepté uniquement par le prototype Dreamcast.
 
@@ -836,7 +836,7 @@ Choisis d’abord PS1 ou PS2. En PS2, sélectionne une seule image ISO : le mote
 
 4. Choisis une jaquette ou laisse PhantomStation la rechercher automatiquement. Tu peux aussi choisir un fond pour le lanceur du jeu.
 
-Si un disque est répertorié comme nécessitant un SBI, PhantomStation le cherche automatiquement. Si la recherche échoue, le jeu est quand même créé et un avertissement apparaît. Dans son lanceur, sélectionne le disque concerné et utilise « Ajouter le fichier SBI » avec le fichier correspondant. Le bouton n’apparaît que lorsque le fichier est manquant. Les fichiers ajoutés sont stockés dans les données extraites du jeu, sans modifier les images d’origine. Selon la version, le format peut être contrôlé sans que la correspondance exacte puisse être garantie.
+Si un disque est répertorié comme nécessitant un SBI, PhantomStation le cherche automatiquement. Si la recherche échoue, le journal indique le fichier à fournir. Pour une version exacte connue du moteur, la création peut être bloquée jusqu’à l’ajout du SBI correspondant à côté de ton image d’origine. Si le jeu a pu être créé, sélectionne le disque concerné dans son lanceur et utilise « Ajouter le fichier SBI ». Le bouton n’apparaît que lorsque le fichier est manquant. Les fichiers ajoutés sont stockés dans les données extraites du jeu, sans modifier les images d’origine. Selon la version, le format peut être contrôlé sans que la correspondance exacte puisse être garantie.
 
 5. Clique sur « Créer le programme ». Le jeu est enregistré dans le sous-dossier de sa console, dans Documents/PhantomStation/Jeux par défaut. Pour changer le dossier commun, ouvre les paramètres du compilateur. L’EXE unique est créé automatiquement. La première compilation peut prendre du temps et nécessiter Internet. Suis sa progression dans le journal.
 
@@ -891,7 +891,7 @@ PS2: select one .iso image. BIN/CUE images are not supported for PS2. Large disc
 
 NES: select a .nes cartridge. Super Nintendo: select a .sfc or .smc cartridge. Nintendo 64: select a .z64, .v64 or .n64 cartridge. Compatibility depends on the game and region; these engines are experimental.
 
-Dreamcast: select a .chd file. Builds for other games are experimental: they may not start or may have issues. Graphics, audio and saves need testing. Cheats and control remapping are not available yet.
+Dreamcast: select the .chd files belonging to one game. Builds remain experimental: some games may not start or may have issues. Graphics, audio and saves need testing. F4 switches to the next disc and F11 opens the available cheat-code menu. Control remapping is not exposed in the launcher yet.
 
 Extract .7z archives first. CHD is supported only by the Dreamcast prototype.
 
@@ -903,9 +903,9 @@ Extract .7z archives first. CHD is supported only by the Dreamcast prototype.
 
 The library groups games by console and lets you launch, rename or move them to the Recycle Bin, manage saves and restore backups. New games are stored in a console subfolder under Documents/PhantomStation/Jeux by default. Change the shared folder in Settings; you can move existing games when changing it. A backup of changed saves is made before launching from the library.
 
-For PS1 games needing an SBI file, PhantomStation searches automatically. If none is found, the game is created and a warning explains how to add it in the game launcher.
+For catalogued PS1 discs needing an SBI file, PhantomStation searches automatically. If none is found, the log explains what is missing. A known exact revision may block creation until the matching SBI is placed beside your original image. When creation can continue, a warning explains how to add the file in the game launcher. Format validation does not guarantee an exact revision match.
 
-Connect a compatible controller: PhantomStation will propose it for player 1. Controls and game-specific settings can be changed in the launcher or in the game. NES/SNES use F2 for settings and controls, F3 for filters, and F8/F9 for quick saves. N64 uses F10 for settings and controls. PS2 supports two controller ports.
+Connect a compatible controller: PhantomStation will propose it for player 1. Controls and game-specific settings can be changed in the launcher or in the game. NES/SNES use F2 for settings and controls, F3 for filters, and F8/F9 for quick saves. The common N64 engine uses F2 or Escape for settings, F11 to toggle selected codes, F12 for fullscreen, and Shift+F12 for screenshots. The dedicated GoldenEye port has its own menus. PS2 supports two controller ports.
 
 The single game file includes its disc. On first launch its contents are extracted to the local PhantomStation folder and require additional space. Saves are stored under Documents/PhantomStation/Sauvegardes. Updates preserve games, saves and settings.
 
@@ -1965,13 +1965,20 @@ The selected interface language does not translate the game itself: the game lan
             missing_sbi = []
             for cue, serial in zip(cues, serials):
                 try:
-                    data = resolve_sbi(cue, serial, [], len(cues), index, lambda line: self.events.put(('log', line)))
+                    original = selected[len(sbi_payloads)] if cue.is_relative_to(descriptors) else None
+                    options = {'original_image': original} if original is not None else {}
+                    data = resolve_sbi(cue, serial, [], len(cues), index,
+                                       lambda line: self.events.put(('log', line)), **options)
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     data = None
                     self.events.put(('log', 'SBI non obtenu pour ' + (serial or str(cue)) + ' : ' + str(exc) + '\n'))
                 if data is None and serial in index:
                     missing_sbi.append(serial + ' — ' + Path(cue).name)
                 sbi_payloads.append(data)
+            original_cues = list(cues)
+            # The SDK's exact-revision intake needs the companion before Generate,
+            # not only later in the final package. Never write beside user images.
+            cues = stage_sbi_cues(original_cues, sbi_payloads, descriptors / 'sbi-intake', descriptor_records)
             bundled = local_ps1_dependencies(BASE, env)
             psx_url = bundled['psxrecomp'].resolve().as_uri() if bundled else 'https://github.com/RetroPortingToolKit/psxrecomp.git'
             cmd = ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(SETUP), '-Disc', str(cues[0]), '-Dir', str(PROJECTS), '-Name', name, '-GithubRepo', slug, '-Players', players, '-Region', 'Non définie', '-Yes', '-EnableRecompUi', '-NoNetplay', '-NoFetchBoxart', '-NoGithub', '-Generate', '-NoBuild', '-PsxrecompUrl', psx_url]
@@ -1983,7 +1990,12 @@ The selected interface language does not translate the game itself: the game lan
             if bundled:
                 stage_ps1_archives(BASE, self.project)
             prepare_ps1_unicode(self.project)
-            if len(cues) > 1:
+            has_sbi_intake = cues != original_cues
+            if has_sbi_intake:
+                # Keep tiny build inputs in the project so future rebuilds do not
+                # depend on the temporary intake directory removed after packaging.
+                cues = stage_sbi_cues(original_cues, sbi_payloads, self.project / 'disc/phantom-sbi-inputs')
+            if len(cues) > 1 or has_sbi_intake:
                 cmd = [str(PYTHON), str(self.project / 'psxrecomp' / 'tools' / 'new_project_layout' / 'update_disc_set.py'), '--game-toml', str(self.project / 'game.toml')] + [str(p) for p in cues]
                 self.run_step(cmd, env, self.project, 'Enregistrement des disques')
             game_config = self.project / 'game.toml'
@@ -2023,7 +2035,7 @@ The selected interface language does not translate the game itself: the game lan
             self.events.put(('log', '\nPréparation du fichier unique…\n'))
             self.events.put(('phase', 'Création du fichier unique…'))
             try:
-                images = original_image_snapshot(selected, cues, descriptors)
+                images = original_image_snapshot(selected, original_cues, descriptors)
                 if not images:
                     self.events.put(('log', 'Dossiers d’images conservés : chemin ou pistes à vérifier manuellement.\n'))
             except (OSError, ValueError) as exc:
@@ -2064,6 +2076,11 @@ The selected interface language does not translate the game itself: the game lan
                     attempt['reason'] = str(problem)
             self.events.put(('failed_attempt', attempt))
             self.events.put(('done', (False, 'Échec ou préparation incomplète — voir le journal.', None, [], None)))
+        finally:
+            # Only our exact recorded metadata files can be removed here.
+            # Persistent project inputs and all original images stay in place.
+            for line in cleanup_descriptors(descriptor_records):
+                self.events.put(('log', line + '\n'))
 
 
 if __name__ == '__main__':

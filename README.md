@@ -12,18 +12,17 @@ PhantomStation brings several existing recompilation and native-port projects in
 
 The interface is available in **French and English**. PS2 and Dreamcast can reuse observations and newly discovered code in later builds of the same disc; this does not automatically fix every error. **F10** opens the application's confirmed problem-report flow. Reproducible bug reports and code contributions are welcome through [Issues](https://github.com/NovalysDev/PhantomStation/issues) and [pull requests](CONTRIBUTING.md).
 
-These are real screenshots of a local development build. The library shows local packages, **not a list of games verified playable to completion**. Screenshots do not establish which local changes are already in a downloadable release.
+These screenshots show a local development interface. The five non-Dreamcast views use **sample library entries to illustrate the layout**; they are not newly compiled games or compatibility results. The Dreamcast view shows existing local packages. Current source changes are not all included in the downloadable test package.
 
-![PhantomStation Dreamcast library, French interface](docs/screenshots/dreamcast-library.png)
+[Detailed features and controls (English)](docs/FEATURES.en.md) · [Fonctions et commandes détaillées (français)](docs/FEATURES.fr.md)
 
-<details>
-<summary>Game preparation and built-in help</summary>
-
-![Experimental Dreamcast game preparation](docs/screenshots/dreamcast-build.png)
-
-![PhantomStation built-in help in French](docs/screenshots/help-fr.png)
-
-</details>
+| PlayStation | PlayStation 2 |
+| --- | --- |
+| ![PS1 library illustration](docs/screenshots/library-ps1.png) | ![PS2 library illustration](docs/screenshots/library-ps2.png) |
+| NES | Super Nintendo |
+| ![NES library illustration](docs/screenshots/library-nes.png) | ![SNES library illustration](docs/screenshots/library-snes.png) |
+| Nintendo 64 | Dreamcast |
+| ![N64 library illustration](docs/screenshots/library-n64.png) | ![Existing Dreamcast packages](docs/screenshots/library-dreamcast.png) |
 
 ## Which download should I choose?
 

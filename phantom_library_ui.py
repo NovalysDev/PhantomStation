@@ -305,7 +305,7 @@ class LibraryView(ctk.CTkFrame):
         console = ('SEGA  ·  ' if platform == 'DC' else 'NINTENDO  ·  ' if platform in ('NES', 'SNES', 'N64') else 'PLAYSTATION  ·  ') + platform
         console += '  ·  ' + game['serial'] if game['serial'] else ''
         hint = tr('Vidéo et son expérimental dans le lanceur.' if platform == 'DC' else
-                  'Réglages et commandes : F10 pendant le jeu.' if platform == 'N64' else
+                  ('Common engine: settings F2 / Escape.' if language == 'en' else 'Moteur commun : réglages F2 / Échap.') if platform == 'N64' else
                   'Réglages et commandes : F2 pendant le jeu.' if platform in ('NES', 'SNES') else
                   'Codes, vidéo et commandes dans le lanceur.')
         small, title_font, small_regular = self._font(9 * s, True), self._font(14 * s, True), self._font(9 * s)

@@ -28,6 +28,8 @@ user32.IsWindow.argtypes = (HWND,)
 user32.IsWindowVisible.argtypes = (HWND,)
 user32.GetWindowThreadProcessId.argtypes = (HWND, ctypes.POINTER(wintypes.DWORD))
 user32.PostMessageW.argtypes = (HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+user32.ShowWindowAsync.argtypes = (HWND, ctypes.c_int)
+user32.ShowWindowAsync.restype = wintypes.BOOL
 kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
 kernel32.CreateJobObjectW.restype = HANDLE
 kernel32.AssignProcessToJobObject.argtypes = (HANDLE, HANDLE)
@@ -89,6 +91,11 @@ class GameInCompiler:
         self.after_id = None
         self.closing = False
         self.previous_protocol = None
+        self.separate_window = False
+        self._game_pids = set()
+        self._attached_windows = {}
+        self._finish_state = None
+        self.finish_after_id = None
         self.last_close = 0
         self.game_info = None
         self.report_hotkey = None
@@ -125,6 +132,12 @@ class GameInCompiler:
         from cartes_memoire import launch_environment, backup_selected
         info = game_info(exe, include_cover=False)
         self.game_info = info
+        # Cross-process SetParent attaches the game's input queue to Tk's.
+        # A stuck Dreamcast engine then freezes the compiler too (AppHangXProcB1).
+        # Keep all Dreamcast launcher/engine windows independent of Tk.
+        self.separate_window = info.get('platform') == 'DC'
+        self._game_pids = set()
+        self._attached_windows = {}
         from diagnostic_debug import launch_environment as debug_environment
         selected = debug_environment(info)
         debug_active = bool(selected)
@@ -175,7 +188,10 @@ class GameInCompiler:
         self.job = kernel32.CreateJobObjectW(None, None)
         if not self.job:
             raise OSError(ctypes.get_last_error(), 'Impossible de préparer la fenêtre du jeu.')
-        _fermer_avec_phantomstation(self.job)
+        if not _fermer_avec_phantomstation(self.job):
+            error = ctypes.get_last_error()
+            kernel32.CloseHandle(self.job); self.job = None
+            raise OSError(error, 'Impossible de garantir la fermeture des programmes du jeu.')
         self.closing_since = None
         try:
             self.process = subprocess.Popen([str(actual)], cwd=str(exe.parent), env=environment)
@@ -213,6 +229,10 @@ class GameInCompiler:
         ctk.CTkLabel(toolbar, textvariable=self.status, text_color=TEXT, anchor='w').pack(side='left', fill='x', expand=True, padx=12)
         self.surface = tk.Frame(self.overlay, bg='#030814', highlightthickness=0)
         self.surface.pack(fill='both', expand=True)
+        if self.separate_window:
+            explanation = ('The game opens in a separate window. You can return here to close it.' if load_language() == 'en' else
+                           'Le jeu s’ouvre dans une fenêtre séparée. Tu peux revenir ici pour le fermer.')
+            ctk.CTkLabel(self.surface, text=explanation, text_color=TEXT, wraplength=600).pack(expand=True, padx=24, pady=24)
         self.surface.bind('<Configure>', lambda event: self.resize())
         self.root.update_idletasks()
         self.previous_protocol = self.root.protocol('WM_DELETE_WINDOW')
@@ -235,6 +255,7 @@ class GameInCompiler:
         return set(values)
 
     def _windows(self, pids):
+        pids = set(pids) - {os.getpid()}
         found = []
         callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, HWND, wintypes.LPARAM)
         def visit(hwnd, _):
@@ -249,13 +270,26 @@ class GameInCompiler:
         return found
 
     def resize(self):
+        if self.separate_window or self.closing or self._finish_state is not None:
+            return
         if self.child and user32.IsWindow(self.child):
             user32.SetWindowPos(self.child, None, 0, 0, max(1, self.surface.winfo_width()),
-                                max(1, self.surface.winfo_height()), 0x0014)
+                                max(1, self.surface.winfo_height()), 0x4014)
+
+    @staticmethod
+    def _window_pid(hwnd):
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return pid.value
 
     def _attach(self, hwnd):
+        if self.separate_window or self.closing or self._finish_state is not None:
+            return False
         target = self.surface.winfo_id()
         if not user32.IsWindow(hwnd) or not user32.IsWindow(target):
+            return False
+        pid = self._window_pid(hwnd)
+        if pid == os.getpid() or pid not in self._game_pids:
             return False
         old_style = user32.GetWindowLongW(hwnd, -16)
         user32.SetWindowLongW(hwnd, -16, (old_style & ~0x80CF0000) | 0x44000000)
@@ -268,27 +302,55 @@ class GameInCompiler:
                 user32.SetWindowLongW(hwnd, -16, old_style)
             return False
         self.child = hwnd
+        self._attached_windows[hwnd] = pid
         self.resize()
         user32.SetWindowPos(hwnd, None, 0, 0, max(1, self.surface.winfo_width()),
-                            max(1, self.surface.winfo_height()), 0x0054)
+                            max(1, self.surface.winfo_height()), 0x4054)
         self._refresh_mode(force=True)
         return True
 
     def _poll(self):
+        self.after_id = None
+        if self.process is None or self.job is None or self._finish_state is not None:
+            return
         try:
             pids = self._processes()
+            self._game_pids = set(pids) - {os.getpid()}
             if self.report_hotkey:
                 self.report_hotkey.update_pids(pids)
                 if self.report_hotkey.consume() and not self.report_open:
                     self.report_game()
             if not pids and self.process.poll() is not None:
                 self._finish(completed=True); return
-            valid = self.child and user32.IsWindow(self.child) and user32.IsWindowVisible(self.child)
+            if self.closing:
+                import time
+                now = time.monotonic()
+                if now - self.last_close >= 2:
+                    self._post_close()
+                    self.last_close = now
+                if self.job and self.closing_since is not None and now - self.closing_since >= DELAI_FERMETURE_FORCEE:
+                    kernel32.TerminateJobObject(self.job, 1)
+                    self.closing_since = None
+                    self.status.set(tr('Le jeu ne répondait plus : arrêt forcé.'))
+                self.after_id = self.root.after(80, self._poll)
+                return
+            valid = (self.child and user32.IsWindow(self.child) and user32.IsWindowVisible(self.child)
+                     and self._window_pid(self.child) in self._game_pids)
+            if self.separate_window:
+                # Only enumerate and observe the external windows. No parenting,
+                # style change, synchronous resize or focus call enters the game.
+                if not valid:
+                    candidates = self._windows(self._game_pids)
+                    self.child = candidates[0] if candidates else None
+                self._refresh_mode(pids)
+                self.after_id = self.root.after(80, self._poll)
+                return
             if not valid:
                 self.child = None
                 while self.windows:
                     previous = self.windows.pop()
-                    if user32.IsWindow(previous) and user32.IsWindowVisible(previous):
+                    if (user32.IsWindow(previous) and user32.IsWindowVisible(previous)
+                            and self._window_pid(previous) in self._game_pids):
                         self.child = previous
                         self.resize()
                         break
@@ -309,19 +371,6 @@ class GameInCompiler:
                     if self.hidden and not self.closing: self.show_game()
                     self._attach(candidates[0])
             if self.child: self._refresh_mode(pids)
-            if self.closing and self.child and user32.IsWindow(self.child):
-                import time
-                now = time.monotonic()
-                if now - self.last_close >= 2:
-                    user32.PostMessageW(self.child, 0x0010, 0, 0)
-                    self.last_close = now
-            if self.closing and self.job and getattr(self, 'closing_since', None) is not None:
-                import time
-                # Un jeu figé ne traite plus la demande de fermeture : arrêt forcé.
-                if time.monotonic() - self.closing_since >= DELAI_FERMETURE_FORCEE:
-                    kernel32.TerminateJobObject(self.job, 1)
-                    self.closing_since = None
-                    self.status.set(tr('Le jeu ne répondait plus : arrêt forcé.'))
             self.after_id = self.root.after(80, self._poll)
         except (OSError, tk.TclError) as exc:
             self.pending_report = None
@@ -527,6 +576,9 @@ class GameInCompiler:
         if self.overlay is None or self.hidden or self.closing:
             return
         self.hidden = True
+        if self.separate_window:
+            for hwnd in self._windows(self._game_pids):
+                user32.ShowWindowAsync(hwnd, 6)  # SW_MINIMIZE; never wait on the game.
         self.overlay.place_configure(x=-20000, y=0)
         self._show_bar()
         try: self.root.focus_force()
@@ -534,12 +586,15 @@ class GameInCompiler:
 
     def show_game(self):
         """Retour au jeu mis de côté par « Retour au compilateur »."""
-        if self.overlay is None:
+        if self.overlay is None or self.closing or self._finish_state is not None:
             return
         self.hidden = False
         self._destroy_bar()
         self.overlay.place_configure(x=0, y=0)
         self.overlay.lift()
+        if self.separate_window:
+            for hwnd in self._windows(self._game_pids):
+                user32.ShowWindowAsync(hwnd, 9)  # SW_RESTORE
         self.resize()
 
     def _texts(self):
@@ -599,6 +654,8 @@ class GameInCompiler:
         self.bar_buttons = []
 
     def close_game(self):
+        if self.process is None or self._finish_state is not None:
+            return
         import time
         if not self.closing: self.closing_since = time.monotonic()
         self.closing = True
@@ -608,12 +665,26 @@ class GameInCompiler:
             self.game_bar_label.set(closing_text)
             for widget in self.bar_buttons:
                 widget.configure(state='disabled')
-        if self.child and user32.IsWindow(self.child):
-            user32.PostMessageW(self.child, 0x0010, 0, 0)
-            self.last_close = time.monotonic()
+        self._post_close()
+        self.last_close = time.monotonic()
+
+    def _post_close(self):
+        """Ask only this game's windows to close, without waiting for them."""
+        targets = set(self.windows) | set(self._windows(self._game_pids))
+        if self.child:
+            targets.add(self.child)
+        for hwnd in targets:
+            if user32.IsWindow(hwnd) and self._window_pid(hwnd) in self._game_pids:
+                user32.PostMessageW(hwnd, 0x0010, 0, 0)
 
     def _finish(self, completed=False):
-        info, trial, stamp, token, debug = self.game_info, self.trial_hash, self.trial_log_stamp, self.trial_token, self.debug_active
+        if self._finish_state is not None:
+            return
+        if self.process is None and self.job is None and self.overlay is None:
+            return
+        self._finish_state = (self.game_info, self.trial_hash, self.trial_log_stamp,
+                              self.trial_token, self.debug_active, completed)
+        self.closing = True
         if self.report_hotkey is not None:
             self.report_hotkey.close()
             self.report_hotkey = None
@@ -621,18 +692,50 @@ class GameInCompiler:
             try: self.root.after_cancel(self.after_id)
             except tk.TclError: pass
             self.after_id = None
+        if self.job:
+            # Stop the foreign processes before destroying their Tk host. Closing
+            # the host first can synchronously enter a stuck child's message loop.
+            kernel32.TerminateJobObject(self.job, 1)
+            kernel32.CloseHandle(self.job); self.job = None
+        self._finish_after_windows()
+
+    def _finish_after_windows(self):
+        self.finish_after_id = None
+        if self._finish_state is None:
+            return
+        # TerminateJobObject/CloseHandle initiate termination; window destruction
+        # need not have finished yet. Do not DestroyWindow on the Tk host until it
+        # contains no surviving game window. HWNDs can also be reused by Windows.
+        target = self.surface.winfo_id() if self.overlay is not None else None
+        attached_alive = any(user32.IsWindow(hwnd) and self._window_pid(hwnd) == pid
+                             and user32.GetParent(hwnd) == target
+                             for hwnd, pid in self._attached_windows.items())
+        if attached_alive:
+            try:
+                self.finish_after_id = self.root.after(50, self._finish_after_windows)
+            except tk.TclError:
+                pass
+            return
+        info, trial, stamp, token, debug, completed = self._finish_state
         if self.previous_protocol is not None:
-            self.root.tk.call('wm', 'protocol', self.root._w, 'WM_DELETE_WINDOW', self.previous_protocol)
+            try:
+                self.root.tk.call('wm', 'protocol', self.root._w, 'WM_DELETE_WINDOW', self.previous_protocol)
+            except tk.TclError:
+                pass
             self.previous_protocol = None
         self._destroy_bar(); self.hidden = False
         if self.overlay is not None:
-            self.overlay.destroy(); self.overlay = None
-        if self.job:
-            kernel32.CloseHandle(self.job); self.job = None
+            try: self.overlay.destroy()
+            except tk.TclError: pass
+            self.overlay = None
         self.process = None; self.child = None; self.windows = []; self.closing = False
+        self._game_pids = set(); self._attached_windows = {}; self._finish_state = None
         self.playing = None; self.quit_button = None
         self.trial_hash = None; self.trial_log_stamp = None; self.trial_token = None; self.debug_active = False
-        self.root.deiconify(); self.root.lift(); self.root.focus_force()
+        try:
+            self.root.deiconify(); self.root.lift(); self.root.focus_force()
+        except tk.TclError:
+            return
         used_trial = self._trial_was_used(info, token) if info and token else False
         if completed and info and trial and used_trial and self._journal_stamp(info) != stamp:
             self._continue_learning(info, trial)

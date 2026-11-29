@@ -1,0 +1,87 @@
+name: Signaler un bug / Bug report
+description: Décrire un problème reproductible sans publier de données de jeu ou privées.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Cette issue est publique. Ne joignez pas de ROM, disque, BIOS, EXE de jeu, sauvegarde, carte mémoire ou bloc RAM.
+        Relisez les journaux et masquez les chemins personnels, comptes et secrets.
+        F10 dans un jeu ouvert depuis la bibliothèque prépare un rapport à envoyer avec confirmation ; cela ne crée pas automatiquement une issue GitHub.
+  - type: input
+    id: version
+    attributes:
+      label: Version exacte de PhantomStation
+      description: Version affichée, nom/date de l’archive ou commit. Précisez si le jeu a été reconstruit après la mise à jour.
+      placeholder: "Version…, archive…, paquet du jeu construit le…"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Console ou partie concernée
+      options:
+        - Interface / installation / mise à jour
+        - PlayStation
+        - PlayStation 2
+        - NES
+        - Super Nintendo
+        - Nintendo 64 — moteur commun
+        - Nintendo 64 — GoldenEye
+        - Dreamcast
+        - Plusieurs consoles
+    validations:
+      required: true
+  - type: textarea
+    id: game
+    attributes:
+      label: Jeu, région et révision
+      description: Titre exact, région PAL/NTSC, langue, référence/révision et disque concerné. Écrivez « sans objet » pour un bug d’interface. Aucun fichier de jeu.
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: Environnement
+      description: Version de Windows, CPU/GPU, mémoire, manette et réglages utiles. Aucun identifiant de machine ou de compte.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Étapes de reproduction
+      placeholder: |
+        1. Ouvrir…
+        2. Choisir…
+        3. Observer…
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Résultat attendu et résultat observé
+      description: Indiquez le dernier point qui fonctionnait et la fréquence du problème. Pour une régression, donnez la version précédente comparée.
+    validations:
+      required: true
+  - type: dropdown
+    id: report
+    attributes:
+      label: Rapport F10
+      options:
+        - Pas de rapport envoyé
+        - Rapport préparé sans envoi
+        - Rapport envoyé avec confirmation par l’application
+        - F10 indisponible pour ce problème
+  - type: textarea
+    id: sanitized_log
+    attributes:
+      label: Extrait de journal relu et anonymisé — facultatif
+      description: Copiez seulement les lignes utiles, sans chemin personnel, secret, sauvegarde ou données mémoire. Ne joignez pas le ZIP privé du rapport à cette issue publique.
+      render: text
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Vérification avant publication
+      options:
+        - label: J’ai vérifié que ce signalement ne publie aucune donnée de jeu, sauvegarde, carte mémoire, bloc RAM ou information privée.
+          required: true

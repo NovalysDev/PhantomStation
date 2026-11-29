@@ -8,6 +8,23 @@ PhantomStation brings several existing recompilation and native-port projects in
 
 > **Test release:** all supported consoles can have bugs. Dreamcast support has been added and remains especially experimental. Press **F10** to report an issue.
 
+## Interface preview
+
+The interface is available in **French and English**. PS2 and Dreamcast can reuse observations and newly discovered code in later builds of the same disc; this does not automatically fix every error. **F10** opens the application's confirmed problem-report flow. Reproducible bug reports and code contributions are welcome through [Issues](https://github.com/NovalysDev/PhantomStation/issues) and [pull requests](CONTRIBUTING.md).
+
+These are real screenshots of a local development build. The library shows local packages, **not a list of games verified playable to completion**. Screenshots do not establish which local changes are already in a downloadable release.
+
+![PhantomStation Dreamcast library, French interface](docs/screenshots/dreamcast-library.png)
+
+<details>
+<summary>Game preparation and built-in help</summary>
+
+![Experimental Dreamcast game preparation](docs/screenshots/dreamcast-build.png)
+
+![PhantomStation built-in help in French](docs/screenshots/help-fr.png)
+
+</details>
+
 ## Which download should I choose?
 
 **To use PhantomStation, download `PhantomStation-portable-essai.zip`** from the [test release](https://github.com/NovalysDev/PhantomStation/releases). Extract it into a folder, then open `PhantomStation.exe`. Python, Git, the compilers and the available console engines are included. The download and extracted installation require substantial disk space; building games requires additional space.
@@ -149,7 +166,7 @@ Other tests in `tests/` need the corresponding engines, artwork and tooling. Tes
 
 PhantomStation integrates independent upstream projects; it is not a claim of authorship over their engines. Their licenses and attribution requirements apply independently. In particular, check the non-commercial terms of the integrated PS1/NES/SNES components and the licenses of bundled dependencies before redistribution. OpenBIOS-derived material retains its included MIT notice. Logos and trademarks belong to their respective owners.
 
-The license for original PhantomStation code has **not yet been selected**. Public access to this repository does not itself grant a new license to reuse that code.
+Original PhantomStation source code owned by NovalysDev is licensed under **GNU GPL version 2 or later (`GPL-2.0-or-later`)**; see [LICENSE](LICENSE) and [the exact scope and third-party exclusions](LICENSE_SCOPE.md). Integrated engines, derived code, patches and assets retain their own terms. This does not relicense the entire portable bundle. See [CONTRIBUTING.md](CONTRIBUTING.md) for bug reports and pull requests.
 
 ## Project status
 

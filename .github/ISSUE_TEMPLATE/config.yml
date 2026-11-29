@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Préparer un rapport privé avec F10
+    url: https://github.com/NovalysDev/PhantomStation#reporting-a-game-problem
+    about: Lire le fonctionnement du rapport dans l’application ; ne pas publier de sauvegarde, carte ou bloc RAM sur GitHub.

@@ -185,6 +185,7 @@ class NintendoGameForm : Form {
                 start.FileName = isolated;
                 start.WorkingDirectory = Path.GetDirectoryName(isolated);
             }
+            if (!n64) await Task.Run(() => PhantomNintendoData.MigrateLegacy(game, saves, !String.IsNullOrWhiteSpace(profile)));
             start.EnvironmentVariables["PHANTOM_RUNTIME_DATA_ROOT"] = activeSaves;
             start.EnvironmentVariables["PHANTOM_MAX_PLAYERS"] = maxPlayers.ToString();
             if (!n64 && maxPlayers > 2) start.EnvironmentVariables["SNES_MULTITAP"] = "port2";
@@ -281,5 +282,48 @@ class NintendoCodesPanel : Panel {
             finally { if (File.Exists(temp)) File.Delete(temp); }
             if (Done != null) Done();
         } catch (Exception ex) { MessageBox.Show("Impossible d’enregistrer les codes : " + ex.Message, "PhantomStation", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+    }
+}
+
+
+// Copy old cache data only into the default profile. A selected profile starts
+// independently, and an existing destination file always wins.
+internal static class PhantomNintendoData {
+    static void RequirePlainDirectory(string path) {
+        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("Lien dans les données Nintendo : " + path);
+    }
+    static void CopyMissing(string source, string target) {
+        RequirePlainDirectory(source);
+        if (Directory.Exists(target)) RequirePlainDirectory(target);
+        else Directory.CreateDirectory(target);
+        foreach (string file in Directory.GetFiles(source)) {
+            if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("Lien dans les données Nintendo : " + file);
+            string destination = Path.Combine(target, Path.GetFileName(file));
+            if (File.Exists(destination)) continue;
+            string temporary = destination + ".migration-" + Guid.NewGuid().ToString("N") + ".part";
+            try {
+                File.Copy(file, temporary, false);
+                File.SetLastWriteTimeUtc(temporary, File.GetLastWriteTimeUtc(file));
+                try { File.Move(temporary, destination); }
+                catch (IOException) { if (!File.Exists(destination)) throw; }
+            } finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        }
+        foreach (string directory in Directory.GetDirectories(source))
+            CopyMissing(directory, Path.Combine(target, Path.GetFileName(directory)));
+    }
+    public static void MigrateLegacy(string executable, string saves, bool selectedProfile) {
+        if (selectedProfile) return;
+        string source = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(executable)), "datas");
+        if (!Directory.Exists(source)) return;
+        string target = Path.Combine(Path.GetFullPath(saves), "datas");
+        if (String.Equals(source.TrimEnd(Path.DirectorySeparatorChar), target.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase)) return;
+        string sourceTree = source.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        string targetTree = target.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        if (targetTree.StartsWith(sourceTree, StringComparison.OrdinalIgnoreCase) || sourceTree.StartsWith(targetTree, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Dossiers Nintendo imbriqués : migration impossible.");
+        RequirePlainDirectory(saves);
+        CopyMissing(source, target);
     }
 }

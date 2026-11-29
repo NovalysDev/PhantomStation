@@ -97,6 +97,26 @@ index e3c44c0..0ef2ebf 100644
          ++r->frame;
          r->ran_frame = true;
      }
+diff --git a/native/nes_state.c b/native/nes_state.c
+index 657bb37..a14969d 100644
+--- a/native/nes_state.c
++++ b/native/nes_state.c
+@@ -6,13 +6,11 @@
+ #include <stdlib.h>
+ #include "retro_nes.h"
+ #include "retro_nes_config.h"
++#include "platform_io.h"
+ 
+ void rr_nes_state_path(wchar_t *path, size_t capacity) {
+     if (capacity < 260) { if (capacity) path[0] = 0; return; }
+-    DWORD n = GetModuleFileNameW(NULL, path, (DWORD)(capacity - 180));
+-    wchar_t *slash = n ? wcsrchr(path, L'\\') : NULL;
+-    if (!slash) { path[0] = 0; return; }
+-    *slash = 0;
++    if (!rr_executable_directory(path, capacity - 180)) { path[0] = 0; return; }
+     wcscat_s(path, capacity, L"\\datas\\states\\" RR_NES_STATE_NAME L".rrstate");
+ }
+ 
 diff --git a/native/platform_io.h b/native/platform_io.h
 index c8883d2..90c610c 100644
 --- a/native/platform_io.h
@@ -123,6 +143,30 @@ index febec54..0d6c4ce 100644
  #endif
  bool rr16_init(bool headless);
  void rr16_reset(void);
+diff --git a/native/runtime_feedback.c b/native/runtime_feedback.c
+index d757fab..caaf935 100644
+--- a/native/runtime_feedback.c
++++ b/native/runtime_feedback.c
+@@ -45,7 +45,7 @@ static int add(const uint8_t *r) {
+ }
+ int rr_feedback_enabled(void) { return enabled; }
+ int rr_feedback_toggle(void) { if(active && !finished)enabled=!enabled;return enabled; }
+-const char *rr_feedback_label(void) { return enabled?"F12 Record fallback hints: ON":"F12 Record fallback hints: OFF"; }
++const char *rr_feedback_label(void) { return enabled?"Shift+F12 Record fallback hints: ON":"Shift+F12 Record fallback hints: OFF"; }
+ int rr_feedback_pending(void) { return enabled && count!=0; }
+ void rr_feedback_note(unsigned kind,uint32_t pc,uint32_t aux,const uint8_t *b,unsigned z) {
+     if(!enabled || !kind || kind>RR_FB_CPS1_Z80 || !b || !z || z>16)return;
+@@ -55,9 +55,7 @@ void rr_feedback_note(unsigned kind,uint32_t pc,uint32_t aux,const uint8_t *b,un
+ static int base_directory(wchar_t *path) {
+     /* Read-only resolution, including Unicode and long renamed-game paths. */
+ #ifdef _WIN32
+-    DWORD n=GetModuleFileNameW(NULL,path,32768);
+-    if(!n || n>=32000)return 0;
+-    wchar_t *slash=wcsrchr(path,L'\\');if(!slash)return 0;*slash=0;
++    if(!rr_executable_directory(path,32000))return 0;
+     if(wcsncmp(path,L"\\\\?\\",4)) {
+         size_t length=wcslen(path);
+         if(path[0]==L'\\' && path[1]==L'\\') {
 diff --git a/native/snes_backend.c b/native/snes_backend.c
 index 9f797f7..0ec7a8e 100644
 --- a/native/snes_backend.c

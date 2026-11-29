@@ -49,13 +49,13 @@ The **Build**, **Games**, **Settings** and **Help** pages prepare programs, orga
 
 Cover art selected during creation takes priority. Otherwise, automatic lookup may find an image using the platform and game reference; it requires network access and may return nothing. The background changes the launcher, not the game's graphics. A themed intro can appear after **PLAY**. A folder batch uses automatic covers rather than applying one chosen cover to every game.
 
-The default program folder is `Documents\PhantomStation\Jeux`, organized by console. **Settings → Change game folder** chooses another location and can offer to move existing games. Newer packages generally keep saves and settings under `Documents\PhantomStation\Sauvegardes`, separately from the engine cache; older packages can retain historical locations. The NES quick-state exception is described below.
+The default program folder is `Documents\PhantomStation\Jeux`, organized by console. **Settings → Change game folder** chooses another location and can offer to move existing games. Newer packages generally keep saves and settings under `Documents\PhantomStation\Sauvegardes`, separately from the engine cache; older packages can retain historical locations. The transition from older Nintendo save locations is described below.
 
 | Type | Available management |
 | --- | --- |
 | PS1 and PS2 | Two shared memory-card selectors, with creation/import and renaming. Cards belong to their console and can contain several games. |
 | Dreamcast | One VMU selected from the library. |
-| NES, SNES and common N64 | Per-game save profiles, rather than interchangeable PS1/PS2 cards. NES quick states currently have a separate cache-location limitation. |
+| NES, SNES and common N64 | Per-game save profiles, rather than interchangeable PS1/PS2 cards. Rebuilt NES/SNES runtimes use the selected data root; older executables retain historical paths. |
 | Backups | Open the folder, create a backup or restore one while the game is closed. Shared cards have their own backups; changed files can be backed up before launch. |
 | Debugging | Import a report to test using a separate save copy, then remove that debugging save. Check the game and revision. |
 
@@ -182,7 +182,7 @@ Shift/Ctrl variants of the function keys do not select other state slots. F5 kee
 
 These paths use RetroRecomp and the respective console engines. Creation prepares an initial exploration, then a package for each cartridge. NES mappers, SNES coprocessors, revisions and games still require individual checks. NES offers one or two players; SNES can offer up to five with port-2 multitap and a compatible title.
 
-The launcher provides settings/controls and game save profiles. F8/F9 quick states use one file per game rather than a PS1-style slot browser. NES/SNES code menus are not implemented in this integration.
+The launcher provides settings/controls and game save profiles. In rebuilt runtimes, F8/F9 quick states use one file per game and profile rather than a PS1-style slot browser. NES/SNES code menus are not implemented in this integration.
 
 | Action | NES / SNES |
 | --- | --- |
@@ -215,7 +215,7 @@ Inside **F2**, Left/Right, Tab/Shift+Tab or LB/RB change pages according to cont
 
 NES/SNES letters follow the keyboard layout. SNES players 3–5 require assigned controllers. Where a game's integration configures a light gun, the mouse can aim/fire and a dedicated settings page is available: NES Zapper or SNES Super Scope/Justifier, according to the game. This does not establish compatibility with every light-gun title. F5 has no fixed SNES action, and F11 does not open an NES/SNES code menu.
 
-**Current save-location limits:** NES quick states use the engine cache's `datas/states` directory and are shared between profiles of that game, despite the wrapper's profile selection. Do not assume those states are isolated in Documents. SNES states and settings use the redirected save helper, and common N64 receives an explicit save directory. Local NES/SNES fallback hints go to `datas/fallbacks` in the cache; no automatic reuse of those session files by PhantomStation's next build is established in the current path.
+**Save-location update and older packages:** rebuilt NES runtimes now direct quick states through the selected user-data root, and rebuilt NES/SNES runtimes do the same for local fallback hints, matching the redirected settings/SNES states. Common N64 already receives an explicit save directory. Older NES engines used cache `datas/states`, shared across profiles, and older fallback collectors used cache `datas/fallbacks`. Rebuild the game's runtime to change those paths; updating its wrapper alone does not update the engine. The new wrapper copies missing legacy cache files into the default Documents save directory, preserving sources and existing destination files. A selected profile is not automatically populated from the old cache. Repeated copies never overwrite existing files; nested directories and links are refused. Without a supplied user-data root, the runtime keeps its historical location. No automatic reuse of fallback session files by PhantomStation's next build is established.
 
 ## Nintendo 64 (N64)
 

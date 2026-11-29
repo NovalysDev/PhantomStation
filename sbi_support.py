@@ -22,6 +22,9 @@ def validate_sbi(data):
         record = data[i:i + 14]
         if record[3] != 1 or any((v & 15) > 9 or (v >> 4) > 9 for v in record[:3]):
             raise ValueError('Le fichier SBI contient un format non pris en charge.')
+        mm, ss, ff = [(v >> 4) * 10 + (v & 15) for v in record[:3]]
+        if ss >= 60 or ff >= 75 or mm * 4500 + ss * 75 + ff < 150:
+            raise ValueError('Le fichier SBI contient une position de disque invalide.')
         if record[:3] in seen:
             raise ValueError('Le fichier SBI contient des secteurs en double.')
         seen.add(record[:3])
@@ -173,13 +176,75 @@ def download_sbi(serial, urls):
         return validate_sbi(output)
 
 
-def resolve_sbi(cue, serial, manual, disc_count, index, log):
+def stage_sbi_cues(cues, payloads, destination, records=None):
+    """Stage only private CUE/SBI metadata; every track stays at its original path.
+
+    Stable numbered names keep multi-disc basenames distinct and match the
+    package's final CUE names. The caller owns the new destination directory.
+    """
+    if len(cues) != len(payloads):
+        raise ValueError('Le nombre de fichiers SBI ne correspond pas aux disques.')
+    if not any(data is not None for data in payloads):
+        return [Path(cue) for cue in cues]
+    plans = []
+    pattern = re.compile(r'^(\s*FILE\s+)(?:"([^"]+)"|(\S+))(\s+\S+[^\r\n]*)$', re.I | re.M)
+    for cue, payload in zip(cues, payloads):
+        cue = Path(cue).resolve(strict=True)
+        count = 0
+
+        def absolute_track(match):
+            nonlocal count
+            path = Path((match.group(2) or match.group(3)).replace('\\', '/'))
+            if not path.is_absolute():
+                path = cue.parent / path
+            path = path.resolve(strict=True)
+            if not path.is_file():
+                raise ValueError('Fichier de piste introuvable : ' + str(path))
+            count += 1
+            return match.group(1) + '"' + path.as_posix() + '"' + match.group(4)
+
+        text = pattern.sub(absolute_track, cue.read_text(encoding='utf-8-sig'))
+        if not count:
+            raise ValueError('Aucune piste trouvée dans ' + cue.name + '.')
+        plans.append((text.encode('utf-8'), validate_sbi(payload) if payload is not None else None))
+    root = Path(destination).absolute()
+    root.mkdir(parents=True, exist_ok=False)
+    staged = []
+    for number, (text, payload) in enumerate(plans, 1):
+        folder = root / f'cd{number:02d}'
+        folder.mkdir()
+        cue = folder / f'disque-{number:02d}.cue'
+        files = [(cue, text)]
+        if payload is not None:
+            files.append((cue.with_suffix('.sbi'), payload))
+        for path, data in files:
+            with path.open('xb') as output:
+                output.write(data)
+            if records is not None:
+                stat = path.stat()
+                records.append((path, (stat.st_size, stat.st_mtime_ns, stat.st_ino)))
+        staged.append(cue)
+    return staged
+
+
+def resolve_sbi(cue, serial, manual, disc_count, index, log, *, original_image=None):
     chosen = manual_match(manual, cue, serial, disc_count)
     if chosen:
         log('SBI choisi : ' + str(chosen) + '\n')
         return read_sbi_file(chosen)
-    sibling = Path(cue).with_suffix('.sbi')
-    if sibling.is_file():
+    siblings = [Path(cue).with_suffix('.sbi')]
+    # Only a caller-created descriptor may use the original BIN/ISO's sidecar.
+    # A genuine selected CUE keeps its own companion naming contract.
+    if original_image is not None:
+        source = Path(original_image)
+        if source.suffix.lower() not in ('.bin', '.iso'):
+            raise ValueError('Le fichier d’origine du descripteur doit être un BIN ou un ISO.')
+        original_sbi = source.with_suffix('.sbi')
+        if original_sbi not in siblings:
+            siblings.append(original_sbi)
+    for sibling in siblings:
+        if not sibling.is_file():
+            continue
         try:
             data = read_sbi_file(sibling)
         except (OSError, ValueError) as exc:

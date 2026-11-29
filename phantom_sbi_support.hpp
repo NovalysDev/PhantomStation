@@ -33,6 +33,9 @@ static bool phantom_sbi_valid(const std::filesystem::path& path) {
         if (data[i + 3] != 1) return false;
         for (size_t j = 0; j < 3; ++j)
             if ((data[i+j] & 15) > 9 || (data[i+j] >> 4) > 9) return false;
+        const auto bcd = [](unsigned char value) { return (value >> 4) * 10 + (value & 15); };
+        const unsigned mm = bcd(data[i]), ss = bcd(data[i+1]), ff = bcd(data[i+2]);
+        if (ss >= 60 || ff >= 75 || mm * 4500 + ss * 75 + ff < 150) return false;
         if (!sectors.insert({data[i], data[i+1], data[i+2]}).second) return false;
     }
     return true;

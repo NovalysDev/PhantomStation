@@ -133,7 +133,7 @@ class NintendoGameForm : Form {
                 Controls.Add(page); PhantomLanguage.Apply(page); page.BringToFront();
             };
             panel.Controls.Add(codesButton);
-            panel.Controls.Add(new Label { Text = "Commandes communes · F10 en jeu · compatibilité à vérifier", ForeColor = Color.FromArgb(154, 180, 196),
+            panel.Controls.Add(new Label { Text = PhantomLanguage.English ? "F2 / Escape settings · F11 codes · F12 fullscreen" : "F2 / Échap réglages · F11 codes · F12 plein écran", ForeColor = Color.FromArgb(154, 180, 196),
                 Font = new Font("Segoe UI", 9), Location = new Point(22, 196), Size = new Size(445, 25) });
             try {
                 sdlLibrary = LoadLibrary(Path.Combine(Path.GetDirectoryName(game), "SDL2.dll"));

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -161,6 +161,11 @@ static class PhantomLanguage {
 }
 
 class UniqueLauncher : Form {
+    static bool StartupSoundEnabled() {
+        // PhantomStation's checkbox also controls this shared runtime splash.
+        // A self-contained EXE opened directly keeps its embedded startup sound.
+        return Environment.GetEnvironmentVariable("PHANTOM_STARTUP_SOUND_ENABLED") != "0";
+    }
     public static string PackagePath {
         get {
             string external = Environment.GetEnvironmentVariable("PHANTOM_PACKAGE_PATH");
@@ -207,7 +212,7 @@ class UniqueLauncher : Form {
         status.AutoSize = true; Controls.Add(status);
         Resize += (s,e) => { status.Location = new Point(Math.Max(0, (ClientSize.Width-status.Width)/2), Math.Max(0,ClientSize.Height-45)); };
         status.Location = new Point(Math.Max(0,(ClientSize.Width-status.PreferredWidth)/2), Math.Max(0,ClientSize.Height-45));
-        Shown += (s,e) => { EmbedInParent(); BringToFront(); Activate(); SetForegroundWindow(parentWindow != IntPtr.Zero ? parentWindow : Handle); clock.Restart(); try { sound.Play(); } catch {} timer.Start(); };
+        Shown += (s,e) => { EmbedInParent(); BringToFront(); Activate(); SetForegroundWindow(parentWindow != IntPtr.Zero ? parentWindow : Handle); clock.Restart(); try { if (StartupSoundEnabled()) sound.Play(); } catch {} timer.Start(); };
         timer.Interval = 30; timer.Tick += Tick; FormClosed += (s,e) => { timer.Stop(); sound.Stop(); };
     }
     void EmbedInParent() {

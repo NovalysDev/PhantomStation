@@ -91,6 +91,11 @@ int pvr2_screenshot(const char *path);
  * draws to the window instead, so the two would fight. */
 int pvr2_ta_has_drawn(void);
 
+/* Appelée une fois quand le jeu, après avoir dessiné, n'envoie plus que des
+ * images vides depuis 300 images (environ 5 s) : il attend quelque chose. Le
+ * programme du jeu la règle pour noter où il en est (generic_main.c). */
+extern void (*pvr2_ta_attente_prolongee)(void);
+
 /* Draw the PVR2 scanout framebuffer as a fullscreen quad. `fb_addr` is FB_R_SOF1
  * and `fb_ctrl` is FB_R_CTRL, whose low bits select the pixel format. Returns
  * the number of non-black pixels, which is a useful "is anything there yet"

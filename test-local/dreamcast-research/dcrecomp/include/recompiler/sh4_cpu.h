@@ -120,6 +120,7 @@ typedef struct SH4CPU {
 
     /* MMU state */
     uint32_t mmucr;         /* MMU Control Register (0xFF000010) */
+    uint32_t pteh, ptel, ttb, tea, ptea, expevt; /* SH-4 MMU/exception registers */
 
     /* UTLB entries (64 entries) */
     uint32_t utlb_addr[64];
@@ -243,7 +244,7 @@ extern int sh4_fast_writes;
 #ifdef SH4_FAST_RAM
 static inline __attribute__((always_inline)) uint8_t *sh4_fast_ram(SH4CPU *cpu, uint32_t addr) {
     uint32_t phys = addr & 0x1FFFFFFFu;
-    return (addr >> 30) == 2 && phys - 0x0C000000u < cpu->ram_size ? cpu->ram + (phys & cpu->ram_mask) : (uint8_t *)0;
+    return (!(cpu->mmucr & 1u) || (cpu->sr & SR_MD)) && (addr >> 30) == 2 && phys - 0x0C000000u < cpu->ram_size ? cpu->ram + (phys & cpu->ram_mask) : (uint8_t *)0;
 }
 #define SH4_FAST_READ(type, slow)                                              \
     static inline __attribute__((always_inline)) type slow##_inline(SH4CPU *cpu, uint32_t addr) { \
@@ -270,6 +271,36 @@ SH4_FAST_WRITE(uint32_t, sh4_write32)
 #define sh4_write16(c, a, v) sh4_write16_inline(c, a, v)
 #define sh4_write32(c, a, v) sh4_write32_inline(c, a, v)
 #endif
+
+/* MMU register/TLB primitives. Until precise exception/retry is available,
+ * a failed translation stops with an explicit diagnostic, never an invented
+ * zero read or an alias into unrelated memory. */
+typedef enum { SH4_MMU_OK, SH4_MMU_MISS, SH4_MMU_MULTIPLE_HIT, SH4_MMU_PROTECTION,
+               SH4_MMU_FIRST_WRITE, SH4_MMU_BAD_ADDRESS } Sh4MmuResult;
+typedef enum { SH4_MMU_READ, SH4_MMU_WRITE, SH4_MMU_INSTRUCTION } Sh4MmuAccess;
+void sh4_ldtlb(SH4CPU *cpu);
+Sh4MmuResult sh4_mmu_translate(SH4CPU *cpu, uint32_t address, Sh4MmuAccess access, uint32_t *physical);
+__attribute__((noreturn)) void sh4_mmu_abort(SH4CPU *cpu, uint32_t address, Sh4MmuAccess access, Sh4MmuResult result);
+/* Défaut pris par le gestionnaire du jeu puis accès refait (1), ou arrêt (0).
+ * Branché par sh4_init ; nul, un défaut de traduction arrête le moteur. */
+extern int (*sh4_mmu_exception_hook)(SH4CPU *cpu, uint32_t address, Sh4MmuAccess access, Sh4MmuResult result);
+/* Appelé juste avant l'arrêt sur un défaut de traduction (relevé). */
+extern void (*sh4_mmu_fatal_hook)(SH4CPU *cpu);
+/* Remontée d'un coup vers un appel système : les cadres natifs plus bas que
+ * `frame` n'existent plus (threads.c y périme ses points de reprise). */
+extern void (*sh4_native_unwind_hook)(uintptr_t frame);
+/* Appels inconnus vus par le répartiteur généré (sh4_cpu.c). */
+extern uint32_t sh4_unresolved_count;
+int sh4_code_address(SH4CPU *cpu, uint32_t address, uint32_t *physical);
+/* Mode utilisateur sous MMU : erreur d'adresse au-dessus de 0x7FFFFFFF, sauf
+ * les files d'écriture (0xE0000000-0xE3FFFFFF) tant que MMUCR.SQMD vaut 0. */
+int sh4_mmu_user_refused(const SH4CPU *cpu, uint32_t address);
+/* Destination d'un envoi PREF de file d'écriture : QACR, ou l'UTLB sous MMU. */
+uint32_t sh4_sq_destination(SH4CPU *cpu, uint32_t address);
+void sh4_set_instruction_exceptions(int enabled);
+int sh4_handle_instruction_exception(SH4CPU *cpu);
+void sh4_rts_completed(SH4CPU *cpu);
+void sh4_rte_completed(SH4CPU *cpu);
 
 /* ========== Interrupt delivery ==========
  *
@@ -328,6 +359,9 @@ extern uint32_t sh4_reloc;
  * with --setjmp-sites; the host provides them (pal-prototype/threads.c). */
 int phantom_ctx_save(void *ctx) __attribute__((returns_twice));
 void *phantom_setjmp_slot(SH4CPU *cpu);
+uint64_t phantom_resume_scope_begin(void);
+void phantom_resume_scope_end(uint64_t scope);
+void *phantom_setjmp_slot_scoped(SH4CPU *cpu, uint64_t scope);
 
 /* Print a native backtrace. Recompiled functions are real C functions, so
  * this is the SH-4 call chain - unlike cpu->pr, which only moves on

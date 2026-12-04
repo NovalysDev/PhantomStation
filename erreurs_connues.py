@@ -117,11 +117,15 @@ def trouve_fichier(nom: str) -> Path | None:
     """Cherche un fichier du moteur sans parcourir tout le disque."""
     candidats = [BASE / nom, BASE / "dcrecomp" / "src" / "hal" / nom,
                  BASE / "dcrecomp" / "src" / nom]
-    for racine in ("dcrecomp", "test-local", "psxrecomp", "nintendo-recomp"):
-        candidats += list(BASE.glob(f"{racine}/**/{nom}"))
+    # Most registry entries already contain a complete project-relative path.
+    # Resolve it before recursively scanning large dependency/build trees.
     for chemin in candidats:
         if chemin.is_file():
             return chemin
+    for racine in ("dcrecomp", "test-local", "psxrecomp", "nintendo-recomp"):
+        for chemin in BASE.glob(f"{racine}/**/{nom}"):
+            if chemin.is_file():
+                return chemin
     return None
 
 

@@ -17,6 +17,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+import sys
+# Shared with the static recompiler CLI in its real installed layout.
+_identity_tools = Path(__file__).resolve().parent / 'dcrecomp/tools'
+if _identity_tools.is_dir() and str(_identity_tools) not in sys.path:
+    sys.path.insert(0, str(_identity_tools))
+from emission_identity import FORMAT, FILENAME, registry_from_metadata, write_table, add_checked_tail_resolver
 
 SIGNATURE_BYTES = 32
 MAX_BLOCK_TARGETS = 4096
@@ -44,20 +50,64 @@ def find_katana_irq(boot: bytes, base: int = 0x8c010000) -> int | None:
     return hits[0] if len(hits) == 1 else None
 
 
-def plausible_entry(data: bytes, off: int, from_disc: bool) -> bool:
+def plausible_entry(data: bytes, off: int, from_disc: bool, virtuel: int | None = None) -> bool:
     """Whether a call target looks like code rather than a stray pointer.
 
     Calls made with corrupted registers land in data; learning those would
-    compile tables and stacks as programs. A program read from the disc is
-    trusted unless the target starts with empty words. RAM copied around an
+    compile tables and stacks as programs. A program read from the disc must
+    start with decodable instructions, not empty words or invalid opcodes. RAM copied around an
     address with no disc read behind it must start like a function: a
     register push, a return-address push, a stack adjustment or a jump stub.
+
+    virtuel : adresse virtuelle de data[0] pour une capture faite par les pages
+    d'un processus Windows CE (learn.c) ; voir _apres_reserve.
     """
+    if off < 0 or off & 1 or off + 4 > len(data): return False
     ops = [int.from_bytes(data[off+i:off+i+2], 'little') for i in range(0, 16, 2) if off+i+2 <= len(data)]
     if len(ops) < 2 or ops[0] in (0x0000, 0xFFFF) or ops[1] in (0x0000, 0xFFFF): return False
-    if from_disc: return True
+    if from_disc:
+        # A disc read proves the bytes' origin, not that every byte is code.
+        # Do not compile a corrupt callback into an asset/literal table.
+        # Stop after a real terminal branch and its delay slot: a small leaf
+        # can be followed immediately by a pool that must not be decoded.
+        import sys
+        tools = str(Path(__file__).resolve().parent / 'dcrecomp' / 'tools')
+        if tools not in sys.path: sys.path.insert(0, tools)
+        from sh4_disasm import decode_sh4
+        for index, op in enumerate(ops[:4]):
+            mnemonic = decode_sh4(op, off + index * 2)[0]
+            if mnemonic == '.word': return False
+            if mnemonic in ('rts', 'rte', 'bra', 'jmp', 'braf'):
+                return index + 1 < len(ops) and decode_sh4(ops[index+1], off+(index+1)*2)[0] != '.word'
+        return len(ops) >= 4
     if any((o & 0xFF0F) == 0x2F06 or o in (0x4F22, 0x4F12) or (o & 0xFF80) == 0x7F80
            or (o & 0xF0FF) == 0x402B for o in ops[:4]):
+        return True
+    # Une fonction feuille appelée par pointeur ne sauvegarde rien. Rainbow Six
+    # appelle 0x8C3028E0 (mov.w @(disp,PC),r0 ; mov #30,r3 ; ...), juste après
+    # le bourrage qui aligne les fonctions : écartée, elle n'était jamais
+    # apprise et le jeu restait figé (02/12/2026). Il faut qu'elle suive la fin
+    # d'une fonction (rts et son délai) ou un bourrage (0 ou nop), et que ses
+    # huit premiers mots soient tous des instructions.
+    if off >= 4 and len(ops) == 8 and 0 not in ops:
+        avant, juste_avant = (int.from_bytes(data[off-4+i:off-2+i], 'little') for i in (0, 2))
+        # Ou rts, son délai, puis un seul mot de bourrage qui aligne la fonction
+        # sur 4 octets. Sega Rally 2 appelle ainsi 0x01AEA230 (tst r5,r5 ; bt
+        # ...) depuis son programme : écartée, elle restait le seul appel non
+        # résolu et le jeu ne rendait aucune image (03/12/2026).
+        apres_rts_aligne = (off >= 6 and juste_avant in (0x0000, 0x0009)
+                            and int.from_bytes(data[off-6:off-4], 'little') == 0x000B)
+        if (avant == 0x000B or (avant in (0x0000, 0x0009) and juste_avant in (0x0000, 0x0009))
+                or apres_rts_aligne):
+            import sys
+            tools = str(Path(__file__).resolve().parent / 'dcrecomp' / 'tools')
+            if tools not in sys.path: sys.path.insert(0, tools)
+            from sh4_disasm import decode_sh4
+            if all(decode_sh4(o, off + 2 * i)[0] != '.word' for i, o in enumerate(ops)):
+                return True
+    if virtuel is not None and _apres_reserve(data, off, virtuel, ops):
+        return True
+    if virtuel is not None and _apres_retour_constant(data, off, virtuel, ops):
         return True
     # A trampoline: a few loads and an RTE or RTS, with no empty word before
     # it. Crazy Taxi's boot stub leaves the game through one it copies to
@@ -66,6 +116,80 @@ def plausible_entry(data: bytes, off: int, from_disc: bool) -> bool:
         if o in (0x0000, 0xFFFF): return False
         if o in (0x002B, 0x000B): return True
     return False
+
+
+def _apres_retour_constant(data: bytes, off: int, virtuel: int, ops: list[int]) -> bool:
+    """Leaf after a proved constant-return function and its single literal.
+
+    SH-4 compilers can emit MOV.L @(PC),R0; RTS; NOP, alignment, one
+    four-byte return constant, then the next function. Require the exact
+    PC-relative literal reference and eight decoded candidate instructions;
+    merely preceding an arbitrary constant does not establish a boundary.
+    """
+    if (off < 10 or (virtuel + off) & 3 or len(ops) != 8
+            or any(op in (0, 0xFFFF) for op in ops)):
+        return False
+    literal = off - 4
+    word = lambda index: int.from_bytes(data[index:index + 2], 'little')
+    boundary = False
+    for start in (off - 10, off - 12):
+        if start < 0:
+            continue
+        load = word(start)
+        if load & 0xFF00 != 0xD000 or word(start + 2) != 0x000B or word(start + 4) != 0x0009:
+            continue
+        destination = ((virtuel + start + 4) & ~3) + (load & 255) * 4
+        if destination != virtuel + literal:
+            continue
+        if any(word(index) not in (0, 0x0009) for index in range(start + 6, literal, 2)):
+            continue
+        boundary = True
+        break
+    if not boundary:
+        return False
+    import sys
+    tools = str(Path(__file__).resolve().parent / 'dcrecomp/tools')
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    from sh4_disasm import decode_sh4
+    return all(decode_sh4(op, virtuel + off + 2 * i)[0] != '.word' for i, op in enumerate(ops))
+
+
+# Rayon autour d'une fonction dans lequel les mots de sa réserve de constantes
+# désignent le même module (code, données, chaînes) : 256 Ko.
+VOISINAGE_MODULE = 0x40000
+
+
+def _apres_reserve(data: bytes, off: int, virtuel: int, ops: list[int]) -> bool:
+    """Fonction feuille d'un module Windows CE placée juste après la réserve de
+    constantes de la fonction précédente.
+
+    Le compilateur range cette réserve (adresses du même module, parfois une
+    constante de 16 bits suivie d'un nop d'alignement) après le RTS ; la
+    fonction suivante, si elle ne sauvegarde rien, commence directement après.
+    Sega Rally 2 appelle ainsi 0x01C311F4 et 0x01BF18C0 (02/12/2026) :
+    écartées, elles revenaient à chaque essai et l'appel restait sans code.
+    Exigé : adresse alignée sur 4, deux mots longs juste avant qui désignent le
+    même module, un premier mot long qui n'en désigne pas (une table
+    d'adresses n'est pas une fonction), huit premiers mots tous des
+    instructions. Seulement quand l'adresse virtuelle est connue."""
+    adresse = (virtuel + off) & 0xFFFFFFFF
+    if adresse & 3 or off < 12 or len(ops) != 8 or any(o in (0x0000, 0xFFFF) for o in ops):
+        return False
+    mot = lambda o: int.from_bytes(data[o:o + 4], 'little')
+    proche = lambda valeur: abs(valeur - adresse) < VOISINAGE_MODULE
+    if proche(mot(off)):
+        return False
+    fin = off - 4
+    if not proche(mot(fin)) and mot(fin) >> 16 == 0x0009:
+        fin -= 4      # constante de 16 bits, puis nop d'alignement
+    if fin < 4 or not (proche(mot(fin)) and proche(mot(fin - 4))):
+        return False
+    import sys
+    tools = str(Path(__file__).resolve().parent / 'dcrecomp' / 'tools')
+    if tools not in sys.path: sys.path.insert(0, tools)
+    from sh4_disasm import decode_sh4
+    return all(decode_sh4(o, adresse + 2 * i)[0] != '.word' for i, o in enumerate(ops))
 
 
 def _function_start(boot: bytes):
@@ -192,6 +316,171 @@ def indexed_table_pointers(data: bytes, base: int) -> set[int]:
         else:
             i += 1
     return found
+
+
+def fonctions_du_module(data: bytes, base: int, virtuel: int) -> set[int]:
+    """Fonctions qu'un module Windows CE appelle ou nomme lui-même, rendues à
+    leur place traduite (base + écart).
+
+    Le code d'un module (DLL ou programme d'un processus) désigne ses propres
+    fonctions par leur adresse virtuelle : Sega Rally 2 charge 0x01B61360 par
+    MOV.L @(disp,PC) puis l'appelle par JSR @R0 en 0x01B6120E. Le traducteur
+    et code_constants comparent ces constantes à la place physique du bloc
+    (0x8CBEE000) : aucune n'était trouvée d'avance. Chacune attendait un essai
+    où le jeu l'appelait, et chaque essai s'arrête au premier appel inconnu
+    (25 essais d'une heure au total pour atteindre ce module, 03/12/2026).
+
+    Comparées ici à l'adresse virtuelle du bloc (au même emplacement de
+    processus de 32 Mo près, comme phantom_learned_virtual) :
+    - la constante chargée avant un JSR/JMP @Rn, lue comme le traducteur le
+      fait pour un bloc physique (le MOV.L @(disp,PC),Rn le plus proche, dix
+      instructions au plus) : un appel ;
+    - toute autre constante chargée qui tombe sur un début de fonction
+      (_function_start) : une fonction installée pour être rappelée, comme
+      code_constants.
+    - les tables de mots du module : une suite d'au moins deux mots alignés
+      qui désignent tous le module, dont la moitié au moins tombent sur un
+      début de fonction. Ce sont ses tables virtuelles (C++, interfaces COM) :
+      Sega Rally 2 appelle les méthodes de sa bibliothèque graphique
+      (0x01B0364C, 0x01B03658...) par celles qu'elle range en 0x01B012E8 et
+      0x01B01608 ; aucune n'était trouvée d'avance et l'essai s'arrêtait sur
+      la première (03/12/2026). 22 des 39 fonctions de ce module que le jeu
+      avait déjà appelées sont dans ces tables, aucune dans ses constantes.
+      Seuls les débuts de fonction d'une telle suite sont pris : ses autres
+      cases sont des données, des milieux de fonctions ou de petites
+      fonctions sans fin visible (3 sur 411 seulement avaient été appelées,
+      sur les 23 blocs de Sega Rally 2), et une entrée au milieu des données
+      couperait une fonction.
+    Une fonction appelée par une table rangée dans une page de données non
+    capturée reste à apprendre (0x01B61324)."""
+    taille = len(data)
+    def cible(o):
+        if not 0 <= o <= taille - 4: return None
+        mot = int.from_bytes(data[o:o + 4], 'little')
+        if mot >= 0x42000000 or mot & 1: return None   # hors des emplacements de processus
+        ecart = (mot - virtuel) & 0x01FFFFFF
+        return ecart if ecart < taille else None
+    def constante(o, op):   # MOV.L @(disp,PC),Rn en o : écart de sa constante
+        return ((virtuel + o + 4) & ~3) + (op & 0xFF) * 4 - virtuel
+    half = lambda o: int.from_bytes(data[o:o + 2], 'little')
+    good = _function_start(data)
+    trouves = set()
+    for i in range(0, taille - 1, 2):
+        op = half(i)
+        if op & 0xF000 == 0xD000:
+            ecart = cible(constante(i, op))
+            if ecart is not None and good(ecart): trouves.add(base + ecart)
+        if op & 0xF0FF not in (0x400B, 0x402B): continue
+        rn = op >> 8 & 0xF
+        for j in range(i - 2, max(-2, i - 22), -2):
+            if j < 0: break
+            avant = half(j)
+            if avant & 0xF000 == 0xD000 and avant >> 8 & 0xF == rn:
+                ecart = cible(constante(j, avant))
+                if ecart is not None: trouves.add(base + ecart)
+                break
+    # Tables de mots : suites de mots alignés qui désignent tous le module.
+    suite = []
+    for ecart in [cible(o) for o in range(0, taille - 3, 4)] + [None]:
+        if ecart is not None:
+            suite.append(ecart)
+            continue
+        debuts = [e for e in suite if good(e)]
+        if len(suite) >= 2 and 2 * len(debuts) >= len(suite):
+            trouves.update(base + e for e in debuts)
+        suite = []
+    return trouves
+
+
+# Mots de la mémoire du jeu gardés à la fin d'un essai (garder_mots_memoire).
+MOTS_MEMOIRE = 'mots-memoire.bin'
+
+
+def _mot_candidat(mot: int) -> bool:
+    """Un mot qui peut être l'adresse d'une fonction d'un processus Windows CE :
+    pair, dans les emplacements de processus, au-delà de la première page."""
+    return mot < 0x42000000 and not mot & 1 and mot & 0x01FFFFFF >= 0x10000
+
+
+def garder_mots_memoire(memoire: Path, sortie: Path, effacer: bool = True) -> None:
+    """Réduit la mémoire du jeu, gardée à la fin d'un essai (16 Mo), à ses
+    suites d'au moins deux mots alignés candidats (_mot_candidat) : environ
+    700 Ko pour Sega Rally 2. Format : pour chaque suite, son rang en mots et
+    son nombre de mots (deux mots longs), puis ses mots, en petit-boutiste.
+    Indépendant du profil : relu par merge_run (tables_en_memoire)."""
+    import array, struct
+    try:
+        brut = memoire.read_bytes()
+    except OSError:
+        return
+    mots = array.array('I')
+    mots.frombytes(brut[:len(brut) & ~3])
+    if sys.byteorder != 'little': mots.byteswap()
+    morceaux = []
+    i, n = 0, len(mots)
+    while i < n:
+        if not _mot_candidat(mots[i]):
+            i += 1; continue
+        j = i + 1
+        while j < n and _mot_candidat(mots[j]): j += 1
+        if j - i >= 2:
+            suite = mots[i:j]
+            if sys.byteorder != 'little': suite.byteswap()
+            morceaux.append(struct.pack('<2I', i, j - i) + suite.tobytes())
+        i = j
+    provisoire = sortie.with_name(sortie.name + '.tmp')
+    provisoire.write_bytes(b''.join(morceaux))
+    os.replace(provisoire, sortie)
+    if effacer: memoire.unlink(missing_ok=True)
+
+
+def tables_en_memoire(suites: bytes, blocks: list[dict]) -> dict[int, set[int]]:
+    """Fonctions des modules Windows CE appris que désignent les tables gardées
+    dans la mémoire du jeu ; rang du bloc dans blocks -> entrées (base + écart).
+
+    Un module range ses tables virtuelles (C++, interfaces COM) dans ses pages
+    de données, que l'apprentissage ne capture pas : il ne capture que les
+    pages de code atteintes. Sega Rally 2 appelle ainsi les méthodes 0x01BA43D0,
+    0x01BA4410... de son module 0x01BA1000 par des tables posées en mémoire
+    physique en 0x8CC0C2E0, 0x8CC0F42C... ; aucun mot du code ne les désigne, et
+    chaque essai n'en apprenait qu'une (03/12/2026). À la fin d'un essai, la
+    mémoire du jeu les contient : une suite d'au moins deux mots alignés qui
+    désignent tous le même module (au même emplacement de processus près), dont
+    la moitié au moins tombent sur un début de fonction (_function_start), est
+    une table ; ses débuts de fonction que le profil garde (plausible_entry)
+    sont pris. Sur la mémoire d'un essai de Sega Rally 2, ces tables désignaient
+    d'avance presque toutes les fonctions apprises une à une : 17 sur 19 pour
+    le module 0x01C01000, 15 sur 18 pour 0x01B81000, 36 sur 38 pour le
+    programme du jeu. Une même adresse virtuelle peut avoir porté d'autres
+    octets (autre module, autre moment) : chaque bloc est jugé sur ses propres
+    octets, et la garde de chaque entrée vérifie encore les octets exécutés."""
+    import struct
+    modules = [(i, b['virtuel'], len(b['data'])) for i, b in enumerate(blocks) if b.get('virtuel') is not None]
+    trouves: dict[int, set[int]] = {}
+    bons = {}
+    def fermer(i, suite):
+        if len(suite) < 2: return
+        b = blocks[i]
+        if i not in bons: bons[i] = _function_start(b['data'])
+        debuts = [e for e in suite if bons[i](e)]
+        if 2 * len(debuts) < len(suite): return
+        gardes = {b['base'] + e for e in debuts
+                  if plausible_entry(b['data'], e, bool(b.get('disc')), b['virtuel'])}
+        if gardes: trouves.setdefault(i, set()).update(gardes)
+    o = 0
+    while modules and o + 8 <= len(suites):
+        _, n = struct.unpack_from('<2I', suites, o); o += 8
+        if not n or o + 4 * n > len(suites): break
+        mots = struct.unpack_from('<%dI' % n, suites, o); o += 4 * n
+        for i, virtuel, taille in modules:
+            suite = []
+            for mot in mots:
+                ecart = (mot - virtuel) & 0x01FFFFFF
+                if _mot_candidat(mot) and ecart < taille:
+                    suite.append(ecart); continue
+                fermer(i, suite); suite = []
+            fermer(i, suite)
+    return trouves
 
 
 def block_pointers(blocks: list[dict], boot: bytes) -> set[int]:
@@ -386,9 +675,46 @@ def pointeurs_entre_programmes(blocks: list[dict]) -> dict[str, set[int]]:
     return trouves
 
 
+def _meme_memoire(a: dict, b: dict, debut: int, fin: int) -> bool:
+    """La partie commune [debut, fin) de deux blocs appris est-elle la même mémoire ?
+
+    Identique octet pour octet, ou presque : la pile change entre deux
+    captures. Les 8 fenêtres de Rainbow Six autour de son programme rechargé
+    ne différaient que de 5 à 428 octets, tous entre 0x8C00B000 et 0x8C00FFFF.
+    Au plus 0,5 % d'octets différents, et aucun dans les 256 octets qui suivent
+    une cible apprise de l'un ou l'autre bloc. Le bloc fusionné garde les
+    octets de a ; le moteur ne prend une fonction apprise que si ses
+    instructions en mémoire sont celles de sa signature, si bien qu'un octet
+    retenu à tort ne peut que faire réapprendre une fonction."""
+    x = a['data'][debut - a['base']:fin - a['base']]
+    y = b['data'][debut - b['base']:fin - b['base']]
+    if x == y: return True
+    if len(x) < 0x1000: return False
+    permis, ecarts = len(x) // 200, []
+    for o in range(0, len(x), 64):
+        if x[o:o + 64] != y[o:o + 64]:
+            ecarts.extend(debut + o + i for i, (u, v) in enumerate(zip(x[o:o + 64], y[o:o + 64])) if u != v)
+            if len(ecarts) > permis: return False
+    import bisect
+    for t in a['targets'] | b['targets']:
+        i = bisect.bisect_left(ecarts, t)
+        if i < len(ecarts) and ecarts[i] < t + 0x100: return False
+    return True
+
+
 def cache_root(boot_sha1: str) -> Path:
     local = os.environ.get('LOCALAPPDATA') or tempfile.gettempdir()
     return Path(local) / 'PhantomStation' / 'Dreamcast-apprentissage' / boot_sha1
+
+
+def _recorder_lines(listing: Path) -> list[str]:
+    """Only complete recorder records: a killed process may leave a partial tail.
+
+    learn.c ends each record with a newline after its snapshot was closed.
+    An unterminated last record is not committed, even if its address parses.
+    """
+    return [line for line in listing.read_text(encoding='ascii', errors='replace').splitlines(keepends=True)
+            if line.endswith('\n')]
 
 
 class Learned:
@@ -406,11 +732,100 @@ class Learned:
                 path = root / b['fichier']
                 if path.is_file():
                     data = path.read_bytes(); base = int(b['base'], 16); disc = b.get('source') != 'fenetre'
+                    virtuel = int(b['virtuel'], 16) if b.get('virtuel') is not None else None
                     targets = {int(x, 16) for x in b['cibles']}
-                    targets = {x for x in targets if plausible_entry(data, x - base, disc)}
+                    targets = {x for x in targets if plausible_entry(data, x - base, disc, virtuel)}
                     if targets:
-                        self.blocks.append({'base': base, 'data': data, 'file': b['fichier'],
-                                            'targets': targets, 'disc': disc})
+                        bloc = {'base': base, 'data': data, 'file': b['fichier'], 'targets': targets, 'disc': disc}
+                        if virtuel is not None: bloc['virtuel'] = virtuel
+                        self.blocks.append(bloc)
+        self.compact_windows()
+
+    def compact_windows(self) -> int:
+        """Fusionne les fenêtres de mémoire qui se recouvrent avec les mêmes octets.
+
+        Chaque appel inconnu capture une fenêtre de 384 Ko autour de sa cible.
+        Deux cibles voisines donnaient deux fenêtres presque identiques, toutes
+        deux traduites, compilées et signées dans learned_table.c : Rainbow Six
+        avait 48 fenêtres (18 Mo) pour 3 Mo de mémoire, une table de 288 Mo de
+        C, et l'exécutable produit n'était plus valide (01/12/2026). Une
+        fenêtre dont la partie commune avec une autre est identique octet pour
+        octet est la même mémoire : elles deviennent un seul bloc, avec toutes
+        leurs cibles. Des octets différents (mémoire réécrite entre deux
+        captures, comme la pile) gardent les fenêtres séparées. Seuls des blocs
+        de même confiance sont fusionnés : les fenêtres autour d'un programme
+        rechargé (« programme », de confiance disque) entre elles, les fenêtres
+        ordinaires entre elles. Des programmes différents chargés à la même
+        adresse (boss de House of the Dead 2) n'ont pas les mêmes octets et
+        restent distincts. Renvoie le nombre de fusions.
+
+        Un bloc capturé par les pages virtuelles d'un processus (« virtuel »,
+        voir learn.c) ne se fusionne qu'avec un bloc de même disposition
+        (_classe) : ailleurs, ses pages voisines ne sont pas celles du bloc.
+        Puis la mémoire qu'il couvre est retirée des blocs vus en ligne
+        (_retirer_pages)."""
+        fusions = 0
+        while True:
+            paire = None
+            for confiance in (False, True):
+                blocs = sorted((b for b in self.blocks if bool(b.get('disc')) == confiance), key=lambda b: b['base'])
+                for i, a in enumerate(blocs):
+                    fin_a = a['base'] + len(a['data'])
+                    for b in blocs[i + 1:]:
+                        if b['base'] >= fin_a: break
+                        if _classe(a) != _classe(b): continue
+                        fin = min(fin_a, b['base'] + len(b['data']))
+                        if (len(a['targets'] | b['targets']) <= MAX_BLOCK_TARGETS
+                                and _meme_memoire(a, b, b['base'], fin)):
+                            paire = (a, b); break
+                    if paire: break
+                if paire: break
+            if not paire: break
+            a, b = paire
+            fin_a, fin_b = a['base'] + len(a['data']), b['base'] + len(b['data'])
+            data = a['data'] + (b['data'][fin_a - b['base']:] if fin_b > fin_a else b'')
+            fusion = {'base': a['base'], 'data': data, 'file': _nom_bloc(a['base'], data, a.get('virtuel')),
+                      'targets': a['targets'] | b['targets'], 'disc': bool(a.get('disc'))}
+            if a.get('virtuel') is not None: fusion['virtuel'] = a['virtuel']
+            self.blocks = [x for x in self.blocks if x is not a and x is not b] + [fusion]
+            fusions += 1
+        self._retirer_pages()
+        return fusions
+
+    def _retirer_pages(self) -> None:
+        """Une seule traduction par mémoire : celle de ses pages virtuelles.
+
+        Un bloc « virtuel » et une fenêtre ou un programme vus en ligne qui
+        contiennent les mêmes octets traduisaient deux fois les mêmes adresses.
+        Quand leurs deux gardes passent avec des contrats différents (la
+        fonction coupée au bout de la page d'un côté, continuée de l'autre),
+        phantom_learned_function n'en choisit aucune et l'appel reste sans
+        code. La région du bloc virtuel est donc retirée du bloc en ligne, qui
+        garde ses morceaux de part et d'autre avec leurs entrées ; les entrées
+        de la région passent au bloc virtuel, de confiance disque si ces octets
+        étaient ceux d'un programme du disque (comme dans merge_run). Le code
+        qui passe d'un morceau à l'autre continue par le répartiteur
+        (--continue-past-end)."""
+        for p in [b for b in self.blocks if _classe(b) is not None]:
+            debut, fin = p['base'], p['base'] + len(p['data'])
+            reste = []
+            for b in self.blocks:
+                b_fin = b['base'] + len(b['data'])
+                lo, hi = max(debut, b['base']), min(fin, b_fin)
+                if _classe(b) is not None or lo >= hi or not _meme_memoire(p, b, lo, hi):
+                    reste.append(b); continue
+                if b.get('disc'): p['disc'] = True
+                for t in sorted(b['targets']):
+                    if (lo <= t < hi and len(p['targets']) < MAX_BLOCK_TARGETS
+                            and plausible_entry(p['data'], t - debut, bool(p.get('disc')), p['virtuel'])):
+                        p['targets'].add(t)
+                for a, z in ((b['base'], lo), (hi, b_fin)):
+                    cibles = {t for t in b['targets'] if a <= t < z}
+                    if not cibles: continue
+                    morceau = b['data'][a - b['base']:z - b['base']]
+                    reste.append({'base': a, 'data': morceau, 'file': _nom_bloc(a, morceau),
+                                  'targets': cibles, 'disc': bool(b.get('disc'))})
+            self.blocks = reste
 
     def save(self):
         self.root.mkdir(parents=True, exist_ok=True)
@@ -418,9 +833,11 @@ class Learned:
         for b in self.blocks:
             path = self.root / b['file']
             if not path.exists(): path.write_bytes(b['data'])
-            blocks.append({'base': f"0x{b['base']:08X}", 'taille': len(b['data']), 'fichier': b['file'],
-                           'source': 'disque' if b.get('disc', True) else 'fenetre',
-                           'cibles': [f'0x{t:08X}' for t in sorted(b['targets'])]})
+            bloc = {'base': f"0x{b['base']:08X}", 'taille': len(b['data']), 'fichier': b['file'],
+                    'source': 'disque' if b.get('disc', True) else 'fenetre',
+                    'cibles': [f'0x{t:08X}' for t in sorted(b['targets'])]}
+            if b.get('virtuel') is not None: bloc['virtuel'] = f"0x{b['virtuel']:08X}"
+            blocks.append(bloc)
         tmp = self.root / 'profil.json.tmp'
         tmp.write_text(json.dumps({'principal': [f'0x{t:08X}' for t in sorted(self.main)], 'blocs': blocks},
                                   indent=1) + '\n', encoding='utf-8')
@@ -457,25 +874,79 @@ class Learned:
     def merge_run(self, run_dir: Path, boot_end: int) -> int:
         """Add what one hidden run reported; returns how many things were new."""
         listing = run_dir / 'appels.txt'
-        if not listing.is_file(): return 0
+        # Le recorder ne crée le relevé qu'au premier appel inconnu. Même
+        # sans cet appel, les tables gardées dans la mémoire de l'essai
+        # peuvent désigner de nouvelles méthodes des modules déjà connus.
+        lines = _recorder_lines(listing) if listing.is_file() and listing.resolve().parent == run_dir.resolve() else ()
         new = 0
-        for line in listing.read_text(encoding='ascii', errors='replace').splitlines():
+        for line in lines:
             parts = line.split()
-            if len(parts) >= 2 and parts[0] == 'principal':
-                t = int(parts[1], 16)
-                if t not in self.main and 0x8c010000 <= t < boot_end:
+            if len(parts) in (2, 3) and parts[0] == 'principal':
+                try:
+                    t = int(parts[1], 16)
+                    if len(parts) == 3 and not 0 <= int(parts[2], 16) <= 0xFFFFFFFF: continue
+                except ValueError:
+                    continue
+                if t not in self.main and not t & 1 and 0x8c010000 <= t and t + 4 <= boot_end:
                     self.main.add(t); new += 1
-            elif len(parts) >= 6 and parts[0] == 'bloc':
-                t, base = int(parts[1], 16), int(parts[3], 16)
-                data = (run_dir / parts[5]).read_bytes()
+            elif len(parts) in (7, 8) and parts[0] == 'bloc':
+                try:
+                    t, caller, base, size = (int(value, 16) for value in parts[1:5])
+                    if (not 0 <= caller <= 0xFFFFFFFF or t & 1 or base & 1
+                            or not 0x8C001000 <= base <= t < base + size <= 0x8D000000
+                            or parts[6] not in ('disque', 'vecteur', 'programme', 'fenetre')
+                            or Path(parts[5]).name != parts[5]):
+                        continue
+                    virtuel = None
+                    if len(parts) == 8:
+                        if not re.fullmatch(r'0x[0-9A-Fa-f]{8}', parts[7]): continue
+                        virtuel = int(parts[7], 16)
+                        if (0x80000000 <= virtuel < 0xC0000000 or (virtuel ^ base) & 0x3FF
+                                or virtuel + size > 0x100000000): continue
+                    dump = run_dir / parts[5]
+                    if dump.resolve().parent != run_dir.resolve() or dump.stat().st_size != size: continue
+                    data = dump.read_bytes()
+                    if len(data) != size: continue
+                except (OSError, ValueError, OverflowError):
+                    # A missing/truncated snapshot or incomplete record must
+                    # not discard the earlier complete discoveries of a run.
+                    continue
                 # Exception vectors are entry points by definition.
-                disc = len(parts) > 6 and parts[6] in ('disque', 'vecteur')
+                disc = parts[6] in ('disque', 'vecteur', 'programme')
+                # 8e champ : adresse virtuelle du début, pour une capture faite
+                # par les pages d'un processus (learn.c). Elle ne se range que
+                # dans un bloc de même disposition (_classe).
+                capture = {'base': base, 'virtuel': virtuel}
                 if not data: continue
-                sig = data[t-base:t-base+SIGNATURE_BYTES]
+                if virtuel is not None and not disc:
+                    # Mêmes octets qu'un programme du disque vu en ligne : même
+                    # confiance, comme ci-dessous pour un bloc trouvé.
+                    for b in self.blocks:
+                        off = base - b['base']
+                        if (b.get('disc') and _classe(b) is None and 0 <= off
+                                and off + len(data) <= len(b['data'])
+                                and b['data'][off:off + len(data)] == data):
+                            disc = True; break
                 owner = None
                 for b in self.blocks:
-                    off = t - b['base']
-                    if 0 <= off < len(b['data']) and b['data'][off:off+len(sig)] == sig:
+                    if _classe(b) != _classe(capture): continue
+                    # Sharing the first 32 bytes at the target does not prove
+                    # the rest of a captured RAM window belongs to that disc
+                    # program. Use the same complete-window proof as the
+                    # strict retry validator, including direct batch imports.
+                    off = base - b['base']
+                    if (0 <= off and off + len(data) <= len(b['data'])
+                            and b['data'][off:off+len(data)] == data):
+                        owner = b; break
+                    # A larger RAM window can contain a complete known disc
+                    # program. Prove ALL that program's bytes, then add the
+                    # entry to that existing program, never to the window.
+                    # Bytes outside the proven program gain no trust.
+                    within = b['base'] - base
+                    if (b.get('disc') and 0 <= within
+                            and within + len(b['data']) <= len(data)
+                            and b['base'] <= t and t + 4 <= b['base'] + len(b['data'])
+                            and data[within:within+len(b['data'])] == b['data']):
                         owner = b; break
                 # Une fenêtre de mémoire dont les octets sont ceux d'un programme
                 # lu sur le disque est ce programme : même confiance. Grandia II
@@ -483,14 +954,28 @@ class Learned:
                 # 0x8C380000) par le répartiteur ; noté « fenêtre », ce point de
                 # retour était écarté et le jeu restait figé après le 1er combat.
                 if owner is not None and owner.get('disc'): disc = True
-                if not plausible_entry(data, t - base, disc):
+                entry_data = owner['data'] if owner is not None else data
+                entry_base = owner['base'] if owner is not None else base
+                entry_virtuel = owner.get('virtuel') if owner is not None else virtuel
+                if not plausible_entry(entry_data, t - entry_base, disc, entry_virtuel):
                     continue
                 if owner is None:
-                    key = hashlib.sha1(base.to_bytes(4, 'little') + data).hexdigest()[:12]
-                    owner = {'base': base, 'data': data, 'file': f'bloc-{key}.bin', 'targets': set(), 'disc': disc}
+                    owner = {'base': base, 'data': data, 'file': _nom_bloc(base, data, virtuel),
+                             'targets': set(), 'disc': disc}
+                    if virtuel is not None: owner['virtuel'] = virtuel
                     self.blocks.append(owner)
                 if t not in owner['targets'] and len(owner['targets']) < MAX_BLOCK_TARGETS:
                     owner['targets'].add(t); new += 1
+        # Tables des modules gardées dans la mémoire du jeu à la fin de l'essai
+        # (tables_en_memoire) : leurs fonctions sont apprises d'un coup.
+        mots = run_dir / MOTS_MEMOIRE
+        if mots.is_file():
+            for i, cibles in sorted(tables_en_memoire(mots.read_bytes(), self.blocks).items()):
+                b = self.blocks[i]
+                for t in sorted(cibles - b['targets']):
+                    if len(b['targets']) >= MAX_BLOCK_TARGETS: break
+                    b['targets'].add(t); new += 1
+        self.compact_windows()
         return new
 
 
@@ -535,18 +1020,45 @@ def fusionner_paquet(learned: 'Learned', paquet: Path, boot_sha1: str) -> int:
                 try: octets = z.read('apprentissage/' + nom)
                 except KeyError: continue
                 base = int(b['base'], 16)
-                if nom != f"bloc-{hashlib.sha1(base.to_bytes(4, 'little') + octets).hexdigest()[:12]}.bin": continue
-                learned.blocks.append({'base': base, 'data': octets, 'file': nom,
-                                       'targets': cibles, 'disc': b.get('source') != 'fenetre'})
+                virtuel = b.get('virtuel')
+                if virtuel is not None and not (isinstance(virtuel, str) and re.fullmatch(r'0x[0-9A-Fa-f]{8}', virtuel)):
+                    continue
+                virtuel = int(virtuel, 16) if virtuel is not None else None
+                if nom != _nom_bloc(base, octets, virtuel): continue
+                bloc = {'base': base, 'data': octets, 'file': nom,
+                        'targets': cibles, 'disc': b.get('source') != 'fenetre'}
+                if virtuel is not None: bloc['virtuel'] = virtuel
+                learned.blocks.append(bloc)
                 nouveau += len(cibles)
             else:
                 plus = cibles - existant['targets']
                 existant['targets'] |= plus; nouveau += len(plus)
+    # Un jeu compilé avant la fusion des fenêtres en apporte encore des copies.
+    learned.compact_windows()
     return nouveau
 
 
 def _key(block: dict) -> str:
     return block['file'][5:-4]
+
+
+def _classe(block: dict) -> int | None:
+    """Disposition d'un bloc capturé par les pages virtuelles d'un processus
+    (« virtuel », adresse virtuelle de son début) : l'écart entre adresse
+    virtuelle et place physique, à l'emplacement de processus de 32 Mo près
+    (Windows CE voit le processus courant aussi en 0x00000000). None pour la
+    mémoire vue en ligne (fenêtre, programme du disque)."""
+    virtuel = block.get('virtuel')
+    if virtuel is None: return None
+    return (virtuel - (block['base'] & 0x1FFFFFFF)) & 0x01FFFFFF
+
+
+def _nom_bloc(base: int, data: bytes, virtuel: int | None = None) -> str:
+    """Nom du fichier d'un bloc : ses octets et sa place, et pour un bloc
+    virtuel son adresse virtuelle (même mémoire, autre disposition)."""
+    graine = base.to_bytes(4, 'little') + data
+    if virtuel is not None: graine += b'virtuel' + virtuel.to_bytes(4, 'little')
+    return f"bloc-{hashlib.sha1(graine).hexdigest()[:12]}.bin"
 
 
 def _write_if_changed(path: Path, text: str):
@@ -573,7 +1085,7 @@ def sync_tree(src: Path, dst: Path):
 FUNC_DEF = re.compile(r'^void (L[0-9a-f]{12}_func_8C[0-9A-F]{6})\(SH4CPU \*cpu\) \{', re.M)
 
 
-def translate_block(block: dict, work: Path, recompile, stage: Path, translator: str = '') -> list[tuple[int, str, bytes]]:
+def translate_block(block: dict, work: Path, recompile, stage: Path, translator: str = '') -> list[tuple[int, str, bytes, bytes]]:
     """Translate one learned RAM block into renamed sources inside stage."""
     key = _key(block)
     out = work / 'blocs' / key
@@ -584,9 +1096,12 @@ def translate_block(block: dict, work: Path, recompile, stage: Path, translator:
         targets |= code_constants(block['data'], block['base'])
         targets |= table_pointers(block['data'], block['base'])
         targets |= indexed_table_pointers(block['data'], block['base'])
+    if block.get('virtuel') is not None:
+        # Un module Windows CE nomme ses fonctions par leur adresse virtuelle.
+        targets |= fonctions_du_module(block['data'], block['base'], block['virtuel'])
     targets_text = ''.join(f'0x{t:08X}\n' for t in sorted(targets))
     marker = out / 'cibles.txt'
-    stamp = f'# {translator}\n' + targets_text
+    stamp = f'# {translator} {FORMAT}\n' + targets_text
     if not (marker.is_file() and marker.read_text(encoding='ascii') == stamp):
         if out.exists(): shutil.rmtree(out)
         out.mkdir(parents=True)
@@ -594,12 +1109,21 @@ def translate_block(block: dict, work: Path, recompile, stage: Path, translator:
         (out / 'entrees.txt').write_text(targets_text, encoding='ascii')
         recompile(out / 'bloc.bin', out / 'src/game', out / 'include/game', block['base'], out / 'entrees.txt')
         marker.write_text(stamp, encoding='ascii')
+    import json
+    metadata_path = out / 'src/game' / FILENAME
+    if not metadata_path.is_file():
+        raise ValueError('Complete emitted identity metadata is required; regenerate this translation.')
+    metadata = json.loads(metadata_path.read_text(encoding='utf-8'))
+    registry = registry_from_metadata(metadata, block['data'], f'L{key}')
+    by_name = {entry['name']: entry for entry in registry['entries']}
     header = (out / 'include/game/game_functions.h').read_text(encoding='utf-8')
     defined = set(re.findall(r'\bvoid func_(8C[0-9A-F]{6})\(', header))
     prefix = f'L{key}_'
     rename = re.compile(r'\b(func|impl)_(8C[0-9A-F]{6})\b')
     # Data compiled as code can branch outside RAM; no stub exists for that.
     outside = re.compile(r'\bfunc_((?!8C)[0-9A-F]{8})\(cpu\)')
+    outside_tail = re.compile(
+        r'__attribute__\(\(musttail\)\)\s+return\s+func_((?!8C)[0-9A-F]{8})\(cpu\);')
     def swap(m):
         if m.group(1) == 'impl' or m.group(2) in defined: return prefix + m.group(0)
         return m.group(0)
@@ -615,6 +1139,11 @@ def translate_block(block: dict, work: Path, recompile, stage: Path, translator:
     nouveaux_legers = []
     for source in sorted((out / 'src/game').glob('game_code_*.c')):
         text = rename.sub(swap, source.read_text(encoding='utf-8'))
+        # A terminal call must remain a jump after moving to the dispatcher.
+        # Replace the whole return statement before handling ordinary calls;
+        # a C compound block cannot be used as the return expression.
+        text = outside_tail.sub(lambda m:
+            f'{{ cpu->pc = 0x{m.group(1)}u; __attribute__((musttail)) return sh4_jump_indirect(cpu); }}', text)
         text = outside.sub(lambda m: f'{{ cpu->pc = 0x{m.group(1)}u; sh4_call_indirect(cpu); }}', text)
         text = text.replace('#include "game/game_functions.h"\n',
                             f'#include "game/game_functions.h"\n#include "game/learned_{key}.h"\n', 1)
@@ -622,10 +1151,11 @@ def translate_block(block: dict, work: Path, recompile, stage: Path, translator:
         _write_if_changed(stage / 'src/game' / nom, text)
         if source.name in legers: nouveaux_legers.append(nom)
         for name in FUNC_DEF.findall(text):
-            addr = int(name[-8:], 16)
-            off = addr - block['base']
-            sig = block['data'][off:off+SIGNATURE_BYTES]
-            if len(sig) >= 4: entries.append((addr, name, sig))
+            if name not in by_name:
+                raise ValueError('An emitted function has no complete identity proof')
+            entries.append(by_name[name])
+    registry_path = stage / 'src/game' / ('guards-' + key + '.json')
+    _write_if_changed(registry_path, json.dumps(registry, sort_keys=True, separators=(',', ':')))
     if nouveaux_legers:
         # Une fonction géante du bloc reste compilée sans optimisation (voir
         # pal-prototype/CMakeLists.txt) : sous son nouveau nom aussi.
@@ -635,40 +1165,25 @@ def translate_block(block: dict, work: Path, recompile, stage: Path, translator:
     return entries
 
 
-def write_learned_table(stage: Path, entries: list[tuple[int, str, bytes]]):
-    entries = sorted(entries, key=lambda e: (e[0], e[1]))
-    blob = bytearray(); rows = []
-    for addr, name, sig in entries:
-        rows.append(f'    {{ 0x{addr:08X}u, {name}, {len(blob)}u, {len(sig)}u }},')
-        blob += sig
-    blob_text = ','.join(str(b) for b in blob) or '0'
-    text = ('/* Generated by the compiler from the code this disc loaded while learning. */\n'
-            '#include "recompiler/sh4_cpu.h"\n#include <string.h>\n\n'
-            + ''.join(f'void {name}(SH4CPU *cpu);\n' for name in sorted({e[1] for e in entries}))
-            + '\ntypedef struct { uint32_t addr; void (*func)(SH4CPU *cpu); uint32_t sig, len; } LearnedEntry;\n'
-            f'static const unsigned char learned_bytes[] = {{{blob_text}}};\n'
-            'static const LearnedEntry learned_table[] = {\n' + '\n'.join(rows) + '\n    { 0, 0, 0, 0 }\n};\n'
-            f'#define LEARNED_COUNT {len(rows)}\n\n'
-            '/* Several programs may have been learned at one address: run the one\n'
-            ' * whose bytes are in RAM now. */\n'
-            'void (*phantom_learned_function(SH4CPU *cpu, uint32_t addr))(SH4CPU *cpu) {\n'
-            '    int lo = 0, hi = LEARNED_COUNT;\n'
-            '    while (lo < hi) { int mid = (lo + hi) / 2; if (learned_table[mid].addr < addr) lo = mid + 1; else hi = mid; }\n'
-            '    uint32_t off = (addr & 0x1fffffffu) - 0x0c000000u;\n'
-            '    for (int i = lo; i < LEARNED_COUNT && learned_table[i].addr == addr; i++) {\n'
-            '        const LearnedEntry *e = &learned_table[i];\n'
-            '        if (off <= cpu->ram_size && e->len <= cpu->ram_size - off &&\n'
-            '            !memcmp(cpu->ram + off, learned_bytes + e->sig, e->len)) return e->func;\n'
-            '    }\n'
-            '    return 0;\n'
-            '}\n')
-    _write_if_changed(stage / 'src/game/learned_table.c', text)
+def write_learned_table(stage: Path, entries, blocks=()):
+    """Complete parent guards for new entries; legacy three/four tuples remain supported.
+
+    blocks : les blocs appris traduits ; ceux capturés par les pages d'un
+    processus donnent leur disposition (adresse virtuelle, place, taille) à
+    phantom_learned_virtual, qui retrouve leur code quand Windows CE a posé ces
+    pages ailleurs dans un autre lancement."""
+    layouts = [(b['virtuel'], b['base'], len(b['data'])) for b in blocks if b.get('virtuel') is not None]
+    return write_table(stage, entries, layouts=layouts)
 
 
 def patch_dispatch(stage: Path):
     path = stage / 'src/game/dispatch_table.c'
     text = path.read_text(encoding='utf-8')
-    if 'phantom_learned_function' in text: return
+    if 'phantom_learned_function' in text:
+        checked = add_checked_tail_resolver(_virtual_lookup(text))
+        if checked != text:
+            path.write_text(checked, encoding='utf-8', newline='\n')
+        return
     hook = '#ifdef DCRECOMP_ABI_CHECK\n    /* SH-4 keeps'
     miss = '    else {\n        /* BIOS/Boot ROM calls and null pointers are a no-op'
     if text.count(hook) != 1 or text.count(miss) != 1:
@@ -677,11 +1192,30 @@ def patch_dispatch(stage: Path):
     plain = '    if (fn) { fn(cpu); }\n'
     if text.count(checked) != 1 or text.count(plain) != 1:
         raise RuntimeError('Table de répartition Dreamcast inattendue.')
+    # The emitter tracks the compiled key before any profile selection.
+    # An overlay selector may replace find_function's declaration, but cannot
+    # remove or reconstruct these explicit translation coordinates.
+    compiled = '    uint32_t translated_lookup = lookup;\n'
+    bootstrap = '            translated_lookup = (phys + 0xC100) | 0x80000000;\n'
+    if text.count(compiled) != 1 or text.count(bootstrap) != 1:
+        raise RuntimeError('Coordonnées de répartition Dreamcast inattendues.')
     text = text.replace('#include <stddef.h>\n', '#include <stddef.h>\n'
                         'void (*phantom_learned_function(SH4CPU *cpu, uint32_t addr))(SH4CPU *cpu);\n'
                         'void phantom_unresolved(SH4CPU *cpu);\n'
+                        'void phantom_replaced_boot(SH4CPU *cpu);\n'
+                        'int phantom_original_matches(SH4CPU *cpu, uint32_t translated, uint32_t live);\n'
                         'void phantom_stack_switched(SH4CPU *cpu, uint32_t sp0, uint32_t ret, int sp_loaded);\n', 1)
-    text = text.replace(hook, '    if (!fn) fn = phantom_learned_function(cpu, lookup);\n' + hook, 1)
+    text = text.replace(hook,
+                        '    int original_changed = fn && !phantom_original_matches(cpu, translated_lookup, lookup);\n'
+                        '    if (original_changed) fn = NULL;\n'
+                        # A rejected BOOT copy may have left its -C100 or VA
+                        # relocation. Learned code is compiled at lookup, so
+                        # always derive its coordinates afresh when selected.
+                        '    if (!fn) {\n'
+                        '        fn = phantom_learned_function(cpu, lookup);\n'
+                        '        sh4_reloc = fn && (cpu->mmucr & 1u) && (cpu->pc < 0x80000000u || cpu->pc >= 0xC0000000u) ? cpu->pc - lookup : 0;\n'
+                        '    }\n'
+                        '    if (original_changed && !fn) phantom_replaced_boot(cpu);\n' + hook, 1)
     # A call that comes back on another stack is a game thread switch.
     text = text.replace(checked, '        uint32_t sp_loads = sh4_sp_loads;\n        fn(cpu);\n'
                         '        if (cpu->r[15] != saved[7] || (sh4_sp_loads != sp_loads && cpu->pr != from))\n'
@@ -691,7 +1225,30 @@ def patch_dispatch(stage: Path):
                         '              if (cpu->r[15] != sp0 || (sh4_sp_loads != sp_loads && cpu->pr != ret))\n'
                         '                  phantom_stack_switched(cpu, sp0, ret, sh4_sp_loads != sp_loads); }\n', 1)
     text = text.replace(miss, '    else {\n        phantom_unresolved(cpu);\n' + miss[len('    else {\n'):], 1)
+    text = add_checked_tail_resolver(_virtual_lookup(text))
     path.write_text(text, encoding='utf-8', newline='\n')
+
+
+# Code appris dans une autre disposition des pages Windows CE (voir
+# emission_identity.layout_source) : même adresse virtuelle, autre place
+# physique. lookup devient la place traduite choisie, donc sh4_reloc aussi.
+LEARNED_LOOKUP = '        fn = phantom_learned_function(cpu, lookup);\n'
+VIRTUAL_LOOKUP = '        if (!fn) fn = phantom_learned_virtual(cpu, &lookup);\n'
+VIRTUAL_DECLARATION = 'void (*phantom_learned_virtual(SH4CPU *cpu, uint32_t *key))(SH4CPU *cpu);\n'
+
+
+def _virtual_lookup(text: str) -> str:
+    '''Ajoute la recherche par disposition à un répartiteur déjà relié au code
+    appris, dans sa sélection et dans la copie du résolveur terminal.'''
+    if 'phantom_learned_virtual' in text:
+        return text
+    if LEARNED_LOOKUP not in text:
+        raise RuntimeError('Table de répartition Dreamcast inattendue.')
+    text = text.replace(LEARNED_LOOKUP, LEARNED_LOOKUP + VIRTUAL_LOOKUP)
+    declaration = 'void (*phantom_learned_function(SH4CPU *cpu, uint32_t addr))(SH4CPU *cpu);\n'
+    if text.count(declaration) != 1:
+        raise RuntimeError('Table de répartition Dreamcast inattendue.')
+    return text.replace(declaration, declaration + VIRTUAL_DECLARATION, 1)
 
 
 STUB = re.compile(r'(void func_(8C[0-9A-F]{6})\(SH4CPU \*cpu\) \{\n    /\* Stub:[^\n]*\*/\n)    \(void\)cpu;\n')
@@ -703,7 +1260,9 @@ def dynamic_stubs(stage: Path):
     path = stage / 'src/game/game_stubs.c'
     if not path.is_file(): return
     text = path.read_text(encoding='utf-8')
-    text = STUB.sub(lambda m: m.group(1) + f'    cpu->pc = 0x{m.group(2)}u; sh4_call_indirect(cpu);\n', text)
+    # + sh4_reloc : le relais part de l'adresse où tourne son appelant (adresse
+    # virtuelle d'un module Windows CE, voir static_recompile._code_reloc).
+    text = STUB.sub(lambda m: m.group(1) + f'    cpu->pc = 0x{m.group(2)}u + sh4_reloc; sh4_call_indirect(cpu);\n', text)
     path.write_text(text, encoding='utf-8', newline='\n')
 
 
@@ -714,24 +1273,175 @@ def write_profile(stage: Path, irq: int | None, flags: int):
                       f'const unsigned phantom_profile_flags = {flags}u;\n')
 
 
-def learning_run(exe: Path, boot: Path, disc: Path, out: Path, seconds: int = 75) -> None:
+def _retry_cache_paths_valid(root: Path) -> bool:
+    """A retry may read existing knowledge, but only files inside its cache."""
+    state = root / 'profil.json'
+    if not state.exists():
+        return True
+    cache = root.resolve()
+    if state.resolve().parent != cache:
+        return False
+    profile = json.loads(state.read_text(encoding='utf-8'))
+    if (not isinstance(profile, dict)
+            or not isinstance(profile.get('principal', []), list)
+            or not isinstance(profile.get('blocs', []), list)):
+        return False
+    for block in profile.get('blocs', []):
+        if not isinstance(block, dict):
+            return False
+        filename = block.get('fichier', '')
+        if (not isinstance(filename, str)
+                or not re.fullmatch(r'bloc-[0-9a-f]{12}\.bin', filename)
+                or block.get('source', 'disque') not in ('disque', 'fenetre')
+                or (block.get('virtuel') is not None
+                    and not (isinstance(block['virtuel'], str)
+                             and re.fullmatch(r'0x[0-9A-Fa-f]{8}', block['virtuel'])))
+                or (root / filename).resolve().parent != cache):
+            return False
+    return True
+
+
+def _valid_learning_records(out: Path, code: bytes, known_blocks: list[dict] | None = None) -> bool:
+    """Check the current recorder's RAM ranges and files before a retry.
+
+    A process error is not progress merely because a listing exists. In
+    particular, never open a dump outside this run or count an empty/data
+    target as newly discovered executable code.
+    """
+    run = out.resolve()
+    listing = out / 'appels.txt'
+    if listing.resolve().parent != run:
+        return False
+    lines = _recorder_lines(listing)
+    found = False
+    for line in lines:
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == 'principal' and len(parts) in (2, 3):
+            target = int(parts[1], 16)
+            if len(parts) == 3 and not 0 <= int(parts[2], 16) <= 0xFFFFFFFF:
+                return False
+            off = target - 0x8C010000
+            if (target & 1 or not 0 <= off < len(code)
+                    or not plausible_entry(code, off, True)):
+                return False
+        elif parts[0] == 'bloc' and len(parts) in (7, 8):
+            target, caller, base, size = (int(value, 16) for value in parts[1:5])
+            if (not 0 <= caller <= 0xFFFFFFFF or target & 1 or base & 1
+                    or not 0x8C001000 <= base <= target < base + size <= 0x8D000000
+                    or not re.fullmatch(r'bloc-[0-9]{3}\.bin', parts[5])
+                    or parts[6] not in ('disque', 'vecteur', 'programme', 'fenetre')):
+                return False
+            virtual = None
+            if len(parts) == 8:
+                # Adresse virtuelle du début (learn.c, sous la MMU) : hors de
+                # P1/P2, même décalage dans la page que la place physique.
+                if not re.fullmatch(r'0x[0-9A-Fa-f]{8}', parts[7]):
+                    return False
+                virtual = int(parts[7], 16)
+                if (0x80000000 <= virtual < 0xC0000000 or (virtual ^ base) & 0x3FF
+                        or virtual + size > 0x100000000):
+                    return False
+            dump = (out / parts[5]).resolve()
+            if dump.parent != run:
+                return False
+            data = dump.read_bytes()
+            if len(data) != size:
+                return False
+            disc = parts[6] != 'fenetre'
+            if not disc:
+                # A return into a loaded disc program may have no prologue.
+                # As in merge_run, that is still disc code, but only when the
+                # complete captured window matches bytes already known from
+                # the disc. A partial signature alone does not grant trust.
+                for block in known_blocks or ():
+                    off = base - block['base']
+                    if (block.get('disc') and 0 <= off
+                            and off + len(data) <= len(block['data'])
+                            and block['data'][off:off + len(data)] == data):
+                        disc = True
+                        break
+            if not plausible_entry(data, target - base, disc, virtual):
+                return False
+        else:
+            return False
+        found = True
+    return found
+
+
+def _learning_progress_after_error(out: Path, boot: Path) -> int:
+    """Validate a retry against this raw boot's cache, without saving it."""
+    try:
+        from wince_boot import split_boot
+        layout = split_boot(boot.read_bytes())
+        root = cache_root(layout.raw_sha1)
+        if not _retry_cache_paths_valid(root):
+            return 0
+        learned = Learned(root)
+        if not _valid_learning_records(out, layout.code, learned.blocks):
+            return 0
+        return learned.merge_run(out, 0x8C010000 + len(layout.code))
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        # A missing/corrupt record, boot or cache cannot turn an error into
+        # a successful learning step. The caller keeps its strict failure.
+        return 0
+
+
+# Rythmes des touches pendant un essai d'apprentissage. Le premier, rapide,
+# traverse vite les écrans ; le second laisse les menus se charger : Start
+# trois fois pour les écrans titres, puis A toutes les 10 s. Des essais faits
+# au second rythme atteignaient du code que le premier ne voyait jamais
+# (Rainbow Six, Shenmue II, Jet Set Radio, 01/12/2026).
+RYTHMES_TOUCHES = (
+    dict(DCRECOMP_TEST_START_MS='12000', DCRECOMP_TEST_START_EVERY_MS='3000',
+         DCRECOMP_TEST_A_MS='14000', DCRECOMP_TEST_A_EVERY_MS='2500'),
+    dict(DCRECOMP_TEST_START_MS='15000', DCRECOMP_TEST_START_EVERY_MS='5000', DCRECOMP_TEST_START_COUNT='3',
+         DCRECOMP_TEST_A_MS='30000', DCRECOMP_TEST_A_EVERY_MS='10000'),
+)
+
+
+def learning_run(exe: Path, boot: Path, disc: Path, out: Path, seconds: int = 75, rythme: int = 0) -> None:
     """Run the game hidden, with Start and A pressed now and then."""
     if out.exists(): shutil.rmtree(out)
     out.mkdir(parents=True)
+    # Without EXACT the Windows runtime can recover a populated VMU from a
+    # sibling folder and open that player's card instead of this fresh one.
     env = dict(os.environ, PHANTOM_DC_LEARN_DIR=str(out), DCRECOMP_TEST_HIDDEN='1', SDL_AUDIODRIVER='dummy',
-               DCRECOMP_TEST_NO_CONTROLLERS='1', DCRECOMP_TEST_CONTROLLER_DESCRIPTOR='1',
-               DCRECOMP_NO_PRESENT='1', DCRECOMP_TEST_VMU=str(out / 'carte.vmu'), PHANTOM_DC_SON_ANALYSE='0',
-               DCRECOMP_TEST_START_MS='12000', DCRECOMP_TEST_START_EVERY_MS='3000',
-               DCRECOMP_TEST_A_MS='14000', DCRECOMP_TEST_A_EVERY_MS='2500',
+               DCRECOMP_TEST_NO_CONTROLLERS='1',
+               DCRECOMP_NO_PRESENT='1', DCRECOMP_TEST_VMU=str(out / 'carte.vmu'), PHANTOM_DC_VMU_EXACT='1',
+               PHANTOM_DC_SON_ANALYSE='0',
                DCRECOMP_TEST_CLOSE_MS=str(seconds * 1000))
+    for k in ('DCRECOMP_TEST_START_COUNT', 'DCRECOMP_TEST_CONTROLLER_DESCRIPTOR'): env.pop(k, None)
+    env.update(RYTHMES_TOUCHES[rythme % len(RYTHMES_TOUCHES)])
+    # Learning always uses its synthetic keyboard, independently of any
+    # controller assignments inherited from a user's game session.
+    for key in list(env):
+        if key.startswith('PHANTOM_CONTROLLER_P') and key[len('PHANTOM_CONTROLLER_P'):].isdigit():
+            env.pop(key)
+    env.update(PHANTOM_CONTROLLER_P1='keyboard', PHANTOM_CONTROLLER_P2='none',
+               PHANTOM_CONTROLLER_P3='none', PHANTOM_CONTROLLER_P4='none')
     for k in ('PHANTOM_DC_VMU', 'DCRECOMP_TEST_IRQ_ADDR'): env.pop(k, None)
+    # La mémoire du jeu à la fin de l'essai, réduite à ses suites de mots
+    # (garder_mots_memoire) pour tables_en_memoire. Une mémoire déjà demandée
+    # par l'appelant (atelier, observation) reste où il l'a demandée.
+    memoire_propre = not env.get('PHANTOM_DC_RAM')
+    memoire = out / 'memoire.bin' if memoire_propre else Path(env['PHANTOM_DC_RAM'])
+    env['PHANTOM_DC_RAM'] = str(memoire)
     with (out / 'journal.log').open('wb') as log:
         try:
             result = subprocess.run([str(exe), str(boot), str(disc)], cwd=exe.parent, env=env, stdout=log,
                                     stderr=subprocess.STDOUT, timeout=seconds + 20,
                                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            garder_mots_memoire(memoire, out / MOTS_MEMOIRE, memoire_propre)
             if os.getenv('PHANTOM_DC_STRICT_LEARN') == '1' and result.returncode:
+                progress = _learning_progress_after_error(out, boot) if result.returncode == 1 else 0
+                if progress:
+                    log.write(('[LEARN] Runtime stopped with code 1 after recording '
+                               f'{progress} new valid entries; rebuild required.\n').encode('ascii'))
+                    return
                 raise RuntimeError('Le moteur d’essai s’est arrêté avec le code ' + str(result.returncode) + '.')
         except subprocess.TimeoutExpired:
+            garder_mots_memoire(memoire, out / MOTS_MEMOIRE, memoire_propre)
             if os.getenv('PHANTOM_DC_STRICT_LEARN') == '1':
                 raise RuntimeError('Le moteur d’essai ne s’est pas fermé dans le délai prévu.')

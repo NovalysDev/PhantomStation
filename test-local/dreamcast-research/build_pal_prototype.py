@@ -46,8 +46,15 @@ def select_profile(info: dict, boot: bytes) -> str:
     if digest == PROFILE_SHA1 and os.getenv('PHANTOM_DC_RESEARCH_CRAZY_TAXI') == '1': return 'crazy_taxi_pal'
     # House of the Dead 2 too since 05/11/2026: learned, it plays past the
     # opening into the game, where its hand-written profile stopped at the car.
-    if digest == HOUSE_BOOT_SHA1 and os.getenv('PHANTOM_DC_RESEARCH_HOUSE') == '1': return 'house_pal_experimental'
-    if digest == GRANDIA_BOOT_SHA1 and os.getenv('PHANTOM_DC_RESEARCH_GRANDIA') == '1': return 'grandia_pal_experimental'
+    # These old assemblers do not merge the emitted identities of their
+    # overlays. Refuse the explicit research route before building rather than
+    # treating those native functions as unchecked non-code stubs.
+    for expected,flag in ((HOUSE_BOOT_SHA1,'PHANTOM_DC_RESEARCH_HOUSE'),
+                          (GRANDIA_BOOT_SHA1,'PHANTOM_DC_RESEARCH_GRANDIA')):
+        if digest == expected and os.getenv(flag) == '1':
+            raise ValueError('Ce profil de recherche avec programmes préassemblés n’est pas encore '
+                             'compatible avec le moteur actuel. Désactive '+flag+
+                             ' pour utiliser l’apprentissage automatique.')
     return 'generic_experimental'
 
 
@@ -126,6 +133,14 @@ def run_command(cmd, *, env, timeout=900, on_line=None):
 
 
 LEARNING_ROUNDS = 5
+# Un essai qui trouve encore du code en appelle un autre au-delà des essais
+# prévus, tant que l'apprentissage dure moins de LEARNING_EXTRA_SECONDS. Un jeu
+# Windows CE découvre les services de son système un par un : chaque essai
+# s'arrête au premier qui manque (Sega Rally 2, 2 décembre 2026 : 5 essais, 5
+# services, apprentissage arrêté alors que chaque essai, compilation comprise,
+# ne prenait que 40 s).
+LEARNING_MAX_ROUNDS = 40
+LEARNING_EXTRA_SECONDS = 20 * 60
 
 
 def compile_jobs() -> int:
@@ -154,6 +169,14 @@ def learning_rounds() -> int:
     return max(1, wanted)
 
 
+TRANSLATOR_SOURCES = (
+    'dcrecomp/tools/static_recompile.py', 'dcrecomp/tools/sh4_disasm.py',
+    'dcrecomp/tools/emission_identity.py',
+    'build_pal_prototype.py', 'wince_boot.py', 'bootstrap_copies.py',
+    'replaced_boot.py', 'bootstrap_stack.py',
+)
+
+
 def moteur_empreinte() -> str:
     """Empreinte du moteur Dreamcast et du traducteur. Un jeu construit avec une
     autre empreinte n'a pas les dernières corrections du compilateur : il est
@@ -162,8 +185,8 @@ def moteur_empreinte() -> str:
     fichiers = sorted(p for racine in (LAB / 'dcrecomp/src', LAB / 'dcrecomp/include', PROTOTYPE)
                       for p in racine.rglob('*')
                       if p.is_file() and (p.suffix in ('.c', '.h') or p.name == 'CMakeLists.txt'))
-    fichiers += [LAB / 'dcrecomp/tools/static_recompile.py', LAB / 'apprentissage.py',
-                 LAB / 'sofdec_cinema.py', LAB / 'grandia_cinema.py']
+    fichiers += [LAB / name for name in TRANSLATOR_SOURCES]
+    fichiers += [LAB / 'apprentissage.py', LAB / 'sofdec_cinema.py', LAB / 'grandia_cinema.py']
     for p in fichiers:
         h.update(p.relative_to(LAB).as_posix().encode('utf-8') + b'\0')
         h.update(p.read_bytes().replace(b'\r\n', b'\n'))
@@ -211,9 +234,12 @@ def archive_siblings(learned, image: Path, log=print) -> int:
     return added+cross
 
 
-def build_learned(image: Path, boot: bytes, boot_path: Path, info: dict, work: Path, env: dict, log) -> Path:
+def build_learned(image: Path, boot: bytes, boot_path: Path, info: dict, work: Path, env: dict, log,
+                  runtime_boot_path: Path | None = None) -> Path:
     """Build a disc with no hand-written profile, learning what it loads."""
     import apprentissage as learn
+    from bootstrap_stack import needs_stack_below_fill
+    profile_flags = 29 | (32 if needs_stack_below_fill(boot) else 0)
     irq=learn.find_katana_irq(boot)
     log('Routine d’interruption Sega reconnue sur le disque.' if irq else
         'Routine d’interruption Sega absente : le moteur utilisera celle que le jeu installe.')
@@ -221,27 +247,37 @@ def build_learned(image: Path, boot: bytes, boot_path: Path, info: dict, work: P
     played=learned.merge_sessions(0x8c010000+len(boot))
     if played: log(f'{played} point(s) d’entrée découvert(s) pendant tes parties.')
     repris=reprendre_apprentissage_des_jeux(learned,info['boot_sha1'],log)
-    if archive_siblings(learned,image,log) or repris: learned.save()
+    from bootstrap_copies import seed_copied_boot
+    copies = seed_copied_boot(learned, boot)
+    if copies:
+        log(f'{copies} entrée(s) de démarrage recopiée(s) en mémoire basse : traduction aux adresses réelles.')
+    if archive_siblings(learned,image,log) or repris or copies: learned.save()
     if learned.blocks or learned.main:
         log(f'Reprise de ce qui a été appris sur ce disque : {len(learned.blocks)} bloc(s) de code, '
             f'{len(learned.main)} entrée(s) du programme principal.')
     boot_end=0x8c010000+len(boot)
     game=work/'game'; build_dir=work/'build'; main_cache=work/'principal'
     # --stable-files : entre deux essais, seuls les fichiers C changés sont recompilés.
-    options=['--irq-on-sr','--runtime-literals','--sp-loads','--setjmp-sites','--relocatable','--stable-files']
+    options=list(LEARNING_OPTIONS)
     def recompile(binary, src, inc, base, entries):
         run_command([sys.executable,LAB/'dcrecomp/tools/static_recompile.py',binary,src,inc,
                      '--base',hex(base),'--entries',entries,*options],env=env)
     configured=False
     exe=build_dir/'pal_probe.exe'
     # A kept work folder must not reuse code from an older translator.
-    translator=hashlib.sha1((LAB/'dcrecomp/tools/static_recompile.py').read_bytes()
-                            +' '.join(options).encode()).hexdigest()
+    translator=hashlib.sha1((_translator_stamp()+hashlib.sha1(boot).hexdigest()).encode()).hexdigest()
     rounds=learning_rounds()
-    for attempt in range(rounds+1):
+    rythme=0   # rythme des touches de l'essai (apprentissage.RYTHMES_TOUCHES)
+    # Image ROM Windows CE : les fonctions de ses modules (coredll, filesys,
+    # gwes, DLL du jeu...) se lisent dans sa table, sans attendre les essais.
+    from wince_boot import module_entries
+    modules=module_entries(boot,learn._function_start(boot))
+    if modules: log(f'Windows CE : {len(modules)} fonction(s) des modules de l’image trouvée(s) d’avance.')
+    started=time.monotonic(); limit=rounds
+    for attempt in range(max(rounds,LEARNING_MAX_ROUNDS)+1):
         import sofdec_cinema
         entries=sorted(learned.main|({irq} if irq else set())|learn.block_pointers(learned.blocks,boot)
-                       |learn.code_constants(boot)|sofdec_cinema.entrees(boot))
+                       |learn.code_constants(boot)|sofdec_cinema.entrees(boot)|modules)
         entries_text=''.join(f'0x{e:08X}\n' for e in entries)
         main_dir=main_cache/hashlib.sha1((translator+entries_text).encode()).hexdigest()[:12]
         if not main_dir.exists():
@@ -268,7 +304,9 @@ def build_learned(image: Path, boot: bytes, boot_path: Path, info: dict, work: P
         sofdec_cinema.apply(stage,boot,log)
         # 1 TA buffer, 4 threads, 8 accurate P4, 16 interrupts through the
         # game's own vector (what it hangs off it only runs that way).
-        learn.write_learned_table(stage,table); learn.patch_dispatch(stage); learn.write_profile(stage,irq,29)
+        from replaced_boot import write_boot_signatures
+        write_boot_signatures(stage, boot)
+        learn.write_learned_table(stage,table,learned.blocks); learn.patch_dispatch(stage); learn.write_profile(stage,irq,profile_flags)
         (stage/'tools').mkdir()
         shutil.copy2(LAB/'dcrecomp/tools/generate_stubs.py',stage/'tools/generate_stubs.py')
         run_command([sys.executable,stage/'tools/generate_stubs.py'],env=env)
@@ -283,27 +321,46 @@ def build_learned(image: Path, boot: bytes, boot_path: Path, info: dict, work: P
         log('Compilation du moteur Windows…')
         run_command([TOOLS/'cmake.exe','--build',build_dir,'--target','pal_probe','--parallel',str(compile_jobs())],
                     env=env,timeout=5400,on_line=log)
-        if attempt == rounds: break
+        if attempt == limit: break
         for dll in (LIBCHDR,SDL_DLL): shutil.copy2(dll,build_dir/dll.name)
         log(f'Apprentissage : essai {attempt+1} du jeu en arrière-plan (environ 1 min 30)…')
         run_dir=work/f'essai-{attempt+1}'
-        learn.learning_run(exe,boot_path,image,run_dir)
+        learn.learning_run(exe,runtime_boot_path or boot_path,image,run_dir,rythme=rythme)
         new=learned.merge_run(run_dir,boot_end)
         if new: new+=archive_siblings(learned,image,log)
         learned.save()
         if not new:
+            # Un autre rythme de touches passe par d'autres menus : on
+            # l'essaie une fois avant de conclure.
+            if rythme+1 < len(learn.RYTHMES_TOUCHES):
+                rythme+=1
+                log('Rien de nouveau à ce rythme de touches : essai suivant plus lent, pour laisser les menus se charger.')
+                # Cet essai-là a toujours lieu, même s'il dépasse les essais prévus.
+                if attempt+1 == limit and limit < max(rounds,LEARNING_MAX_ROUNDS): limit+=1
+                continue
             log('Aucun nouveau code découvert : apprentissage terminé.'); break
         log(f'{new} nouveau(x) point(s) d’entrée découvert(s) ; nouvelle traduction.')
+        if attempt+1 == limit and limit < LEARNING_MAX_ROUNDS \
+                and time.monotonic()-started < LEARNING_EXTRA_SECONDS:
+            limit+=1
+            if limit == rounds+1: log('Le jeu révèle encore du code : essais supplémentaires, tant qu’il en trouve.')
     return exe
 
 
-LEARNING_OPTIONS = ['--irq-on-sr','--runtime-literals','--sp-loads','--setjmp-sites','--relocatable','--stable-files']
+# --continue-past-end : la fin d'un bloc appris est celle de sa capture, pas
+# celle du code ; sa dernière fonction continue par le répartiteur.
+LEARNING_OPTIONS = ['--irq-on-sr','--runtime-literals','--sp-loads','--setjmp-sites','--relocatable','--stable-files',
+                    '--guarded-native-calls','--continue-past-end']
 
 
 def _translator_stamp() -> str:
     """Identify the translator so a kept work folder never reuses old code."""
-    return hashlib.sha1((LAB/'dcrecomp/tools/static_recompile.py').read_bytes()
-                        + ' '.join(LEARNING_OPTIONS).encode()).hexdigest()
+    digest=hashlib.sha1()
+    for name in TRANSLATOR_SOURCES:
+        digest.update(name.encode()+b'\0')
+        digest.update((LAB/name).read_bytes().replace(b'\r\n',b'\n'))
+    digest.update(' '.join(LEARNING_OPTIONS).encode())
+    return digest.hexdigest()
 
 
 def wire_learned(learned, work, game, env, boot, log):
@@ -337,7 +394,9 @@ def wire_learned(learned, work, game, env, boot, log):
             log('Grandia II : passage des vidéos avec Start activé.')
     import sofdec_cinema
     sofdec_cinema.apply(game, boot, log)
-    learn.write_learned_table(game, table)
+    from replaced_boot import write_boot_signatures
+    write_boot_signatures(game, boot)
+    learn.write_learned_table(game, table, learned.blocks)
     learn.patch_dispatch(game)
     learn.dynamic_stubs(game)
     return len(table)
@@ -345,7 +404,7 @@ def wire_learned(learned, work, game, env, boot, log):
 
 def _build_profile(boot,boot_path,work,game,source,headers,env,log,generic,house,grandia,overlays,learned=None):
     """Build a disc whose profile was written by hand (Crazy Taxi, House)."""
-    recompile=[sys.executable,LAB/'dcrecomp/tools/static_recompile.py',boot_path,source,headers]
+    recompile=[sys.executable,LAB/'dcrecomp/tools/static_recompile.py',boot_path,source,headers,'--guarded-native-calls']
     if house:
         files=[boot]+overlays
         main_entries=pointer_entries(files,0x0c010000,0x0c010000+len(boot))
@@ -366,7 +425,7 @@ def _build_profile(boot,boot_path,work,game,source,headers,env,log,generic,house
             overlay_bin=work/f'overlay{i}.bin'; overlay_bin.write_bytes(data)
             overlay_dir=work/f'overlay{i}'
             cmd=[sys.executable,LAB/'dcrecomp/tools/static_recompile.py',overlay_bin,
-                 overlay_dir/'src/game',overlay_dir/'include/game','--base','0x8c42e800']
+                 overlay_dir/'src/game',overlay_dir/'include/game','--base','0x8c42e800','--guarded-native-calls']
             if i == 2: cmd.extend(['--entries',overlay_entries_path])
             run_command(cmd,env=env)
         profile_env=env.copy(); profile_env['PHANTOM_HOUSE_PROFILE_ROOT']=str(work)
@@ -381,7 +440,7 @@ def _build_profile(boot,boot_path,work,game,source,headers,env,log,generic,house
             entries_path=work/f'overlay{i}-entries.txt'; save_entries(entries_path,entries)
             run_command([sys.executable,LAB/'dcrecomp/tools/static_recompile.py',overlay_bin,
                          overlay_dir/'src/game',overlay_dir/'include/game',
-                         '--base',hex(base),'--entries',entries_path],env=env)
+                         '--base',hex(base),'--entries',entries_path,'--guarded-native-calls'],env=env)
         profile_env=env.copy(); profile_env['PHANTOM_DISC_PROFILE_ROOT']=str(work)
         run_command([sys.executable,PROTOTYPE/'assemble_disjoint_overlays.py'],env=profile_env)
     if not generic:
@@ -456,8 +515,15 @@ def build(image: Path, destination: Path, log=print) -> Path:
           tempfile.TemporaryDirectory(prefix='.phantom-dreamcast-',dir=destination.parent)) as temp:
         work=Path(temp); game=work/'game'; source=game/'src/game'; headers=game/'include/game'
         boot_path=work/'1ST_READ.BIN'; boot_path.write_bytes(boot)
+        from wince_boot import split_boot
+        layout = split_boot(boot)
+        code_path = boot_path
+        if layout.is_wince:
+            code_path = work / '1ST_READ-code.BIN'
+            code_path.write_bytes(layout.code)
+            log('Windows CE : descripteur séparé du code SH-4 ; identité du disque conservée.')
         if learning:
-            exe=build_learned(image,boot,boot_path,info,work,env,log)
+            exe=build_learned(image,layout.code,code_path,info,work,env,log,runtime_boot_path=boot_path)
         else:
             import apprentissage as learn
             learned=learn.Learned(learn.cache_root(info['boot_sha1']))
@@ -489,6 +555,7 @@ def build(image: Path, destination: Path, log=print) -> Path:
             run_command([output/'Crazy Taxi - prototype.exe',test],env=env,timeout=30)
         (output/'prototype.json').write_text(json.dumps({'console':'Dreamcast','titre':info['title'],
             'sha1_demarrage':info['boot_sha1'],'disque_original':str(image),'profil':profile,
+            'boot_header_bytes':len(layout.header),'boot_code_sha1':hashlib.sha1(layout.code).hexdigest(),
             'moteur':moteur_empreinte(),
             'statut':'prototype local : visuels, son, sauvegardes et intégration restent expérimentaux'},
             ensure_ascii=False,indent=2)+'\n',encoding='utf-8')

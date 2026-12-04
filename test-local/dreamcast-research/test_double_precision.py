@@ -62,6 +62,7 @@ TEMPLATE = r'''#include <stdint.h>
 #include <math.h>
 #include "recompiler/sh4_cpu.h"
 uint32_t sh4_reloc;
+void sh4_rts_completed(SH4CPU *cpu) { (void)cpu; }
 static uint8_t code[256], pile[64];
 static uint8_t *place(uint32_t a) {
     if (a >= 0x8C010000u && a < 0x8C010000u + sizeof code) return code + (a - 0x8C010000u);

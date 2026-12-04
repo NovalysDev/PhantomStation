@@ -1,0 +1,244 @@
+--- a/port/src/input.c
++++ b/port/src/input.c
+@@ -80,6 +80,7 @@
+ #include "system.h"
+ #include "config.h"
+ #include "input.h"
++#include "phantom_controller_selection.h"
+ #include "envflag.h"
+ #include "optionsoverlay.h"
+ #include "video.h"
+@@ -122,6 +123,16 @@
+ #define GE_CONT_F      0x0001  /* C-right */
+ 
+ #define MAX_PADS            4
++static int phantomRoutesActive, phantomRoutePlayers = MAX_PADS;
++static char *phantomRouteOwned[MAX_PADS];
++static const char *phantomRoutes[MAX_PADS];
++static SDL_atomic_t phantomKeyboardMask;
++static int phantomControllerKeyboard(int port)
++{
++    /* The game thread also reads mouse ownership: never expose the route
++     * strings that the input thread frees during a hot-plug refresh. */
++    return port >= 0 && port < MAX_PADS && (SDL_AtomicGet(&phantomKeyboardMask) & (1 << port)) != 0;
++}
+ #define STICK_DEADZONE      7500   /* 25 %; D546 (was 7000 = 23 %) */
+ #define STICK_MAX          80
+ 
+@@ -347,16 +358,19 @@
+ }
+ static int inputMpKbmP1(void)
+ {
++    if (phantomRoutesActive) return 0; /* Launcher routes use guest ports directly. */
+     return (mpRoute() & MPR_KBMP1) != 0;
+ }
+ /* Pads own P1 (2+ pads, not KbmP1): the keyboard/mouse block is skipped. */
+ static int inputMpPadsOwnP1(void)
+ {
++    if (phantomRoutesActive) return !phantomControllerKeyboard(0);
+     return inputMpSplit() && (mpRoute() & MPR_PADSP1) != 0;
+ }
+ static SDL_GameController *slotPad(int idx)
+ {
+     if (idx < 0 || idx >= MAX_PADS) return NULL;
++    if (phantomRoutesActive) return idx < phantomRoutePlayers ? pads[idx] : NULL;
+     if (inputMpSplit() && inputMpKbmP1()) return idx == 0 ? NULL : pads[idx - 1];
+     return pads[idx];
+ }
+@@ -718,6 +732,7 @@
+ {
+     if (idx < 0) idx = 0;
+     if (idx >= MAX_PADS) idx = MAX_PADS - 1;
++    if (phantomRoutesActive) return idx;
+     if (inputMpSplit() && inputMpKbmP1() && idx > 0) return idx - 1;
+     return idx;
+ }
+@@ -1129,11 +1144,92 @@
+     return -1;
+ }
+ 
++static void phantomRefreshControllerChoices(void)
++{
++    const char *limit = SDL_getenv("PHANTOM_MAX_PLAYERS");
++    phantomRoutePlayers = limit && limit[0] >= '1' && limit[0] <= '4' && !limit[1] ? limit[0] - '0' : MAX_PADS;
++    int active = 0;
++    for (int p = 0; p < MAX_PADS; ++p) {
++        SDL_free(phantomRouteOwned[p]); phantomRouteOwned[p] = NULL; phantomRoutes[p] = NULL;
++        if (p >= phantomRoutePlayers) continue;
++        char key[32]; snprintf(key, sizeof key, "PHANTOM_CONTROLLER_P%d", p + 1);
++        const char *value = SDL_getenv(key);
++        if (!value) continue;
++        active = 1;
++        /* SDL2 may reuse its environment buffer on the next query. */
++        phantomRouteOwned[p] = SDL_strdup(value);
++        phantomRoutes[p] = phantomRouteOwned[p] ? phantomRouteOwned[p] : "none";
++    }
++    int keyboardMask = 0;
++    for (int p = 0; p < phantomRoutePlayers; ++p)
++        if (active && phantom_controller_keyboard_allowed(phantomRoutes, phantomRoutePlayers, p)) keyboardMask |= 1 << p;
++    SDL_AtomicSet(&phantomKeyboardMask, keyboardMask);
++    /* Process launch choices stay unchanged during ordinary hot-plug. */
++    if (phantomRoutesActive != active) phantomRoutesActive = active;
++}
++
++/* Launcher routes are guest ports, without the standalone seat compaction
++ * or the keyboard-P1 offset. Never change the saved local MP preferences. */
++static void phantomOpenControllerRoutes(void)
++{
++    int count = SDL_NumJoysticks();
++    if (count < 0) count = 0;
++    PhantomControllerDevice *devices = count ? SDL_calloc((size_t)count, sizeof *devices) : NULL;
++    if (count && !devices) count = 0;
++    for (int i = 0; i < count; ++i) {
++        devices[i].index = i;
++        devices[i].instance = SDL_JoystickGetDeviceInstanceID(i);
++        devices[i].supported = SDL_IsGameController(i);
++        SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(i), devices[i].guid, sizeof devices[i].guid);
++#if SDL_VERSION_ATLEAST(2, 24, 0)
++        devices[i].path = SDL_JoystickPathForIndex(i);
++#endif
++        for (int j = 0; j < i; ++j)
++            if (!strcmp(devices[i].guid, devices[j].guid)) ++devices[i].ordinal;
++    }
++    SDL_GameController *old[MAX_PADS], *now[MAX_PADS] = {0};
++    int current[MAX_PADS], selected[MAX_PADS] = {-1,-1,-1,-1};
++    memcpy(old, pads, sizeof old);
++    for (int p = 0; p < MAX_PADS; ++p)
++        current[p] = old[p] && SDL_GameControllerGetAttached(old[p]) ? padInst[p] : -1;
++    phantom_controller_resolve(phantomRoutes, phantomRoutePlayers, devices, count, current, selected);
++    for (int p = 0; p < phantomRoutePlayers; ++p) if (selected[p] >= 0) {
++        SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(selected[p]);
++        for (int q = 0; q < MAX_PADS && !now[p]; ++q)
++            if (old[q] && SDL_GameControllerGetAttached(old[q]) && padInst[q] == id) now[p] = old[q];
++        if (!now[p]) now[p] = SDL_GameControllerOpen(selected[p]);
++    }
++    for (int q = 0; q < MAX_PADS; ++q) if (old[q]) {
++        int kept = 0;
++        for (int p = 0; p < MAX_PADS; ++p) if (now[p] == old[q]) kept = 1;
++        if (!kept) SDL_GameControllerClose(old[q]);
++    }
++    connectedMask = nRealPads = 0;
++    for (int p = 0; p < MAX_PADS; ++p) {
++        if (old[p] != now[p]) { padActPrev[p] = 0; padSelectPrev[p] = 0; padSmSX[p] = padSmSY[p] = 0; }
++        pads[p] = now[p]; padInst[p] = now[p] ? SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(now[p])) : -1;
++        padRumbleOn[p] = 0; padFamily[p] = PADFAM_XBOX;
++        if (now[p]) {
++            ++nRealPads; padDetectRumble(p); padDetectFamily(p);
++#if SDL_VERSION_ATLEAST(2, 0, 12)
++            SDL_GameControllerSetPlayerIndex(now[p], p);
++#endif
++        }
++        if (now[p] || phantomControllerKeyboard(p)) connectedMask |= 1 << p;
++    }
++    s_matchSeatMask = connectedMask; s_seatCompactOwed = 0;
++    numControllers = 0;
++    for (int p = 0; p < MAX_PADS; ++p) if (connectedMask & (1 << p)) numControllers = p + 1;
++    SDL_free(devices);
++}
++
+ /* Seat table maintenance (DNEW-mp-1, see padInst above). Called at boot and on
+  * every rescan: drops detached pads, compacts outside a match, opens any new
+  * controller into the first free seat, then rebuilds the controller mask. */
+ static void inputOpenPads(void)
+ {
++    phantomRefreshControllerChoices();
++    if (phantomRoutesActive) { phantomOpenControllerRoutes(); return; }
+     const int inMatch = inputMpSplit();
+ 
+     /* 1. drop pads that are gone (the handle of a detached pad is dead) */
+@@ -1615,7 +1711,10 @@
+         }
+         padInst[i] = -1;
+         padRumbleOn[i] = 0;   /* D401: closed */
+-    }
++        SDL_free(phantomRouteOwned[i]); phantomRouteOwned[i] = NULL; phantomRoutes[i] = NULL;
++    }
++    phantomRoutesActive = 0;
++    SDL_AtomicSet(&phantomKeyboardMask, 0);
+     if (SDL_WasInit(SDL_INIT_GAMECONTROLLER)) {
+         SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
+     }
+@@ -2100,6 +2199,12 @@
+ unsigned inputComputePad(int idx, signed char *stick_x, signed char *stick_y)
+ {
+     unsigned r;
++    if (phantomRoutesActive && (idx < 0 || idx >= phantomRoutePlayers || !(connectedMask & (1 << idx))) &&
++        !(idx == 0 && optionsOverlayIsOpen())) {
++        if (stick_x) *stick_x = 0;
++        if (stick_y) *stick_y = 0;
++        return 0;
++    }
+     if (idx > 0 && inputMpSplit() && idx >= getPlayerCount()) {   /* D416: no player owns this slot */
+         if (stick_x) *stick_x = 0;
+         if (stick_y) *stick_y = 0;
+@@ -2209,8 +2314,8 @@
+         return 0;
+     }
+ 
+-    /* ---- keyboard + mouse: controller 0 only (not when pads own P1, D416) ---- */
+-    if (idx == 0 && !inputMpPadsOwnP1()) {
++    /* ---- keyboard + mouse: selected keyboard port, or standalone controller 0 (D416) ---- */
++    if (phantomRoutesActive ? phantomControllerKeyboard(idx) : (idx == 0 && !inputMpPadsOwnP1())) {
+         const Uint8 *ks = SDL_GetKeyboardState(NULL);
+         Uint32 mb = mouseEnabled ? SDL_GetMouseState(NULL, NULL) : 0;
+         int menuMode = (current_menu != GE_MENU_RUN_STAGE &&
+@@ -2239,11 +2344,11 @@
+         reconcileGrab(menuMode);
+         /* D337 harness: scripted sustained mouse replaces the real deltas and
+          * behaves as a grabbed mouse (headless windows are never focused). */
+-        if (scriptIsActive(0)) {
++        if (scriptIsActive(idx)) {
+             scriptRefreshHolds(0);
+-            if (scriptSlots[0].mouseOn) {
+-                mouseDX = (double)scriptSlots[0].mdx;
+-                mouseDY = (double)scriptSlots[0].mdy;
++            if (scriptSlots[idx].mouseOn) {
++                mouseDX = (double)scriptSlots[idx].mdx;
++                mouseDY = (double)scriptSlots[idx].mdy;
+                 mouseGrabbed = 1;
+             }
+         }
+@@ -2367,12 +2472,12 @@
+          * interaction with NO fallback; R and pad X only reload. Their
+          * combined edges prevent a held input from repeatedly using a door.
+          * In menus/watch/tank the pad keeps native accept/cancel buttons. */
+-        SDL_GameController *slot0Pad = slotPad(0);
+-        u32 slot0Held = slot0Pad ? padActHeld(&padTabGet()->seat[padSeatForSlot(0)], padReadRaw(slot0Pad)) : 0;
++        SDL_GameController *slot0Pad = slotPad(idx);
++        u32 slot0Held = slot0Pad ? padActHeld(&padTabGet()->seat[padSeatForSlot(idx)], padReadRaw(slot0Pad)) : 0;
+         int padUse = (slot0Held & (1u << PA_USE)) != 0;       /* D469: bound actions (Jinx 1.1: A / X) */
+         int padReload = (slot0Held & (1u << PA_RELOAD)) != 0;
+-        int useNow = scriptIsActive(0) ? scriptSlots[0].use : (actHeld(ks, IA_CANCEL) || padUse);
+-        int reloadNow = scriptIsActive(0) ? scriptSlots[0].reload : (actHeld(ks, IA_RELOAD) || padReload);
++        int useNow = scriptIsActive(idx) ? scriptSlots[idx].use : (actHeld(ks, IA_CANCEL) || padUse);
++        int reloadNow = scriptIsActive(idx) ? scriptSlots[idx].reload : (actHeld(ks, IA_RELOAD) || padReload);
+         int playable = inputCanUseGameplayActions(menuMode);
+         /* D407: on the N64 the B bit also drives bondview2.c's tank
+          * handlers (board when g_BondCanEnterTank, exit while
+@@ -2412,7 +2517,7 @@
+                 bool empty = bond_interact_object();
+                 if (configGetInputLog()) sysLogPrintf(LOG_NOTE, "GE_INPUTLOG dedicated use (no target=%d)", empty);
+             }
+-        } else if ((scriptIsActive(0) ? scriptSlots[0].use : actHeld(ks, IA_CANCEL)) && !tankState) {
++        } else if ((scriptIsActive(idx) ? scriptSlots[idx].use : actHeld(ks, IA_CANCEL)) && !tankState) {
+             /* A on the pad is still native accept outside playable stages.
+              * D407: NOT in tank states -- there B must come only from the
+              * locked edge path below. This mapping is level-triggered on E;
+@@ -3675,12 +3780,14 @@
+ {
+     if (!portMouseAimPdActive() || g_CurrentPlayer == NULL)
+         return 0;
+-    if (inputMpSplit() && player_num != 0)   /* D416: the mouse owns player 0 only */
++    int mouseSlot = phantomRoutesActive ? player_num : 0;
++    if (phantomRoutesActive && !phantomControllerKeyboard(mouseSlot)) return 0;
++    if (!phantomRoutesActive && inputMpSplit() && player_num != 0)   /* D416 standalone mouse owner */
+         return 0;
+     /* Game thread: never AIMS (s_slot belongs to the poll thread). The mouse
+      * lives on slot 0 (D422). */
+-    if (tx) *tx = (f32) (s_aimSt[0].crossX / GEPD_CROSSHAIR_LIMIT * aimRangeScale());   /* D338 */
+-    if (ty) *ty = (f32) (s_aimSt[0].crossY / GEPD_CROSSHAIR_LIMIT * aimRangeScale());
++    if (tx) *tx = (f32) (s_aimSt[mouseSlot].crossX / GEPD_CROSSHAIR_LIMIT * aimRangeScale());   /* D338 */
++    if (ty) *ty = (f32) (s_aimSt[mouseSlot].crossY / GEPD_CROSSHAIR_LIMIT * aimRangeScale());
+     return 1;
+ }
+ 

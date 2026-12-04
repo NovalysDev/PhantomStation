@@ -127,6 +127,7 @@ void platform_sleep_ms(uint32_t ms) {
 
 #include <SDL.h>
 #include <SDL_opengl.h>
+#include "platform/phantom_controller_selection.h"
 
 uint64_t platform_get_ticks_us(void);
 
@@ -452,30 +453,94 @@ static uint8_t g_key_ltrig = 0, g_key_rtrig = 0;  /* 0 = relache, 255 = a fond *
 #define PAD_TAP_MIN_MS 80u
 static uint8_t  g_pad_state[4][16];
 static uint32_t g_pad_since[4][16];
+static bool g_keyboard_ports[4];
+static bool g_pads_enumerated;
+static uint64_t g_pads_refresh_at;
 
-static void open_pad(int device_index, DCHardware *hw) {
-    if (getenv("DCRECOMP_TEST_NO_CONTROLLERS")) return;
-    if (!SDL_IsGameController(device_index)) return;
-    SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(device_index);
-    for (int i=0; i<4; ++i)
-        if (g_pads[i] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pads[i])) == id) return;
-    for (int i=0; i<4; ++i) if (!g_pads[i]) {
-        g_pads[i] = SDL_GameControllerOpen(device_index);
-        if (g_pads[i]) {
-            memset(g_pad_state[i], 0, sizeof g_pad_state[i]);
-            dc_maple_set_connected(hw, i, true);
-            printf("[INPUT] Gamepad %d: %s\n", i+1, SDL_GameControllerName(g_pads[i]));
+/* Physical device selection shared with the launcher and other cores.
+ * Explicit choices reserve their device before AUTO ports; an unavailable
+ * explicit choice leaves the port empty until that same device returns. */
+static void refresh_pads(DCHardware *hw) {
+    const char *choices[4];
+    char *owned_choices[4] = {0};
+    int current[4], selected[4];
+    SDL_GameController *next[4] = {0};
+    int count = getenv("DCRECOMP_TEST_NO_CONTROLLERS") ? 0 : SDL_NumJoysticks();
+    if (count < 0) count = 0;
+    PhantomControllerDevice *devices = count ? calloc((size_t)count, sizeof *devices) : NULL;
+    if (count && !devices) return;
+    for (int i=0; i<4; ++i) {
+        char key[32];
+        snprintf(key, sizeof key, "PHANTOM_CONTROLLER_P%d", i+1);
+        const char *value = getenv(key);
+        choices[i] = NULL;
+        if (value) {
+            size_t size = strlen(value) + 1u;
+            owned_choices[i] = malloc(size);
+            if (!owned_choices[i]) {
+                for (int p=0; p<i; ++p) free(owned_choices[p]);
+                free(devices);
+                return;
+            }
+            memcpy(owned_choices[i], value, size);
+            choices[i] = owned_choices[i];
         }
-        return;
+        current[i] = g_pads[i] && SDL_GameControllerGetAttached(g_pads[i])
+            ? SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pads[i])) : -1;
     }
+    /* Ordinals count ALL joysticks of a GUID, including unsupported ones. */
+    for (int i=0; i<count; ++i) {
+        devices[i].index = i;
+        devices[i].instance = SDL_JoystickGetDeviceInstanceID(i);
+        devices[i].supported = devices[i].instance >= 0 && SDL_IsGameController(i);
+        SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(i), devices[i].guid, sizeof devices[i].guid);
+#if SDL_VERSION_ATLEAST(2, 24, 0)
+        devices[i].path = SDL_JoystickPathForIndex(i);
+#endif
+        for (int j=0; j<i; ++j)
+            if (!strcmp(devices[j].guid, devices[i].guid)) ++devices[i].ordinal;
+    }
+    phantom_controller_resolve(choices, 4, devices, count, current, selected);
+    for (int i=0; i<4; ++i) if (selected[i] >= 0) {
+        for (int j=0; j<count; ++j) if (devices[j].index == selected[i]) {
+            for (int p=0; p<4; ++p)
+                if (g_pads[p] && current[p] == devices[j].instance) next[i] = g_pads[p];
+            break;
+        }
+        if (!next[i]) next[i] = SDL_GameControllerOpen(selected[i]);
+    }
+    for (int i=0; i<4; ++i) if (g_pads[i]) {
+        bool reused = false;
+        for (int p=0; p<4; ++p) if (next[p] == g_pads[i]) reused = true;
+        if (!reused) SDL_GameControllerClose(g_pads[i]);
+    }
+    for (int i=0; i<4; ++i) {
+        bool keyboard = phantom_controller_keyboard_allowed(choices, 4, i) != 0;
+        if (g_pads[i] != next[i] || g_keyboard_ports[i] != keyboard) {
+            MapleController *c = dc_maple_get_controller(hw, i);
+            if (c) { memset(c, 0, sizeof *c); c->buttons = 0xffff; }
+            memset(g_pad_state[i], 0, sizeof g_pad_state[i]);
+            memset(g_pad_since[i], 0, sizeof g_pad_since[i]);
+            printf("[INPUT] Port %d: %s%s\n", i+1,
+                   next[i] ? SDL_GameControllerName(next[i]) : keyboard ? "keyboard" : "none",
+                   next[i] && keyboard ? " + keyboard" : "");
+        }
+        g_pads[i] = next[i];
+        g_keyboard_ports[i] = keyboard;
+        dc_maple_set_connected(hw, i, next[i] != NULL || keyboard);
+    }
+    free(devices);
+    for (int i=0; i<4; ++i) free(owned_choices[i]);
+    g_pads_enumerated = true;
+    g_pads_refresh_at = SDL_GetTicks64();
+}
+static void open_pad(int device_index, DCHardware *hw) {
+    (void)device_index;
+    refresh_pads(hw);
 }
 static void close_pad(SDL_JoystickID id, DCHardware *hw) {
-    for (int i=0; i<4; ++i)
-        if (g_pads[i] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pads[i])) == id) {
-            SDL_GameControllerClose(g_pads[i]); g_pads[i] = NULL;
-            memset(g_pad_state[i], 0, sizeof g_pad_state[i]);
-            dc_maple_set_connected(hw, i, i == 0);
-        }
+    (void)id;
+    refresh_pads(hw);
 }
 static void poll_pads(DCHardware *hw) {
     static const struct { SDL_GameControllerButton sdl; uint16_t dc; } map[] = {
@@ -492,9 +557,9 @@ static void poll_pads(DCHardware *hw) {
             c->buttons = 0xffff; c->ltrig = c->rtrig = 0; c->joyx = c->joyy = 0;
             continue;
         }
-        c->buttons = i == 0 ? g_keyboard_buttons : 0xffff;
-        c->ltrig = i == 0 ? g_key_ltrig : 0; c->rtrig = i == 0 ? g_key_rtrig : 0;
-        c->joyx = c->joyy = 0;
+        c->buttons = g_keyboard_ports[i] ? g_keyboard_buttons : 0xffff;
+        c->ltrig = g_keyboard_ports[i] ? g_key_ltrig : 0; c->rtrig = g_keyboard_ports[i] ? g_key_rtrig : 0;
+        c->joyx = c->joyy = c->joy2x = c->joy2y = 0;
         SDL_GameController *pad = g_pads[i];
         if (!pad || !SDL_GameControllerGetAttached(pad)) continue;
         for (unsigned n=0; n<sizeof(map)/sizeof(map[0]); ++n) {
@@ -541,6 +606,55 @@ static void poll_pads(DCHardware *hw) {
     }
 }
 
+/* Fermeture automatique d'un essai (DCRECOMP_TEST_CLOSE_MS) même quand le jeu
+ * ne rend plus d'image : la fermeture normale passe par platform_poll_events,
+ * appelée entre deux images, et un jeu bloqué sur un écran noir n'y revenait
+ * jamais. L'apprentissage automatique échouait alors (« le moteur d'essai ne
+ * s'est pas fermé dans le délai prévu ») sur 102 Dalmatiens et Chicken Run
+ * (27/11/2026), les jeux mêmes qu'il devait réparer. Ce que l'essai a appris
+ * est déjà écrit au fil de l'eau (learn.c). */
+/* PHANTOM_TEST_CLOSE_CLOCK_BEGIN: exercised with a fake SDL clock. */
+static uint64_t essai_debut, essai_duree;
+static int essai_fermeture_envoyee;
+
+static void essai_delai_init(void) {
+    const char *v = getenv("DCRECOMP_TEST_CLOSE_MS");
+    long fermeture = v ? atol(v) : 0;
+    essai_duree = fermeture > 0 ? (uint64_t)fermeture : 0;
+    essai_debut = essai_duree ? SDL_GetTicks64() : 0;
+    essai_fermeture_envoyee = 0;
+}
+
+static void essai_fermer_si_ecoule(void) {
+    if (essai_duree && !essai_fermeture_envoyee &&
+        SDL_GetTicks64() - essai_debut >= essai_duree) {
+        SDL_Event close_event = {0};
+        close_event.type = SDL_QUIT;
+        SDL_PushEvent(&close_event);
+        essai_fermeture_envoyee = 1;
+    }
+}
+
+/* Appelé juste avant la fermeture forcée (generic_main.c : mémoire gardée). */
+void (*platform_fermeture_forcee_hook)(void);
+static int essai_garde(void *data) {
+    (void)data;
+    /* The first image and the watchdog thread can both start late. Count
+     * both deadlines from platform_init, never from their first execution. */
+    const uint64_t debut = essai_debut, delai = essai_duree + 8000;
+    for (;;) {
+        uint64_t ecoule = SDL_GetTicks64() - debut;
+        if (ecoule >= delai) break;
+        SDL_Delay((Uint32)(delai - ecoule));
+    }
+    printf("[TEST] fermeture forcee : le jeu ne rendait plus d'image\n");
+    if (platform_fermeture_forcee_hook) platform_fermeture_forcee_hook();
+    fflush(NULL);
+    _Exit(0);
+    return 0;
+}
+/* PHANTOM_TEST_CLOSE_CLOCK_END */
+
 int platform_init(int width, int height, const char *title) {
     /* The SDL view can be a child of PhantomStation's launcher window. */
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
@@ -548,6 +662,11 @@ int platform_init(int width, int height, const char *title) {
         fprintf(stderr, "[PLATFORM] SDL2 init failed: %s\n", SDL_GetError());
         return -1;
     }
+    essai_delai_init();
+    { if (essai_duree > 0) {   /* 8 s de grâce pour la fermeture normale */
+          SDL_Thread *garde = SDL_CreateThread(essai_garde, "essai-garde", NULL);
+          if (garde) SDL_DetachThread(garde);
+      } }
 
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
@@ -617,6 +736,8 @@ void platform_shutdown(void) {
     if (g_audio_capture) { fclose(g_audio_capture); g_audio_capture=NULL; }
     if (g_audio_device) { SDL_CloseAudioDevice(g_audio_device); g_audio_device=0; }
     for (int i=0; i<4; ++i) if (g_pads[i]) { SDL_GameControllerClose(g_pads[i]); g_pads[i]=NULL; }
+    memset(g_keyboard_ports, 0, sizeof g_keyboard_ports);
+    g_pads_enumerated = false;
     if (g_gl_context) SDL_GL_DeleteContext(g_gl_context);
     if (g_window) SDL_DestroyWindow(g_window);
     SDL_Quit();
@@ -759,12 +880,7 @@ bool platform_poll_events(DCHardware *hw) {
             g_keyboard_buttons |= CONT_DPAD_DOWN; down_pressed=0;
         }
     }
-    static int auto_close=-1, close_sent=0; static uint64_t close_started;
-    if (auto_close<0) { const char *v=getenv("DCRECOMP_TEST_CLOSE_MS");
-                       auto_close=v?atoi(v):0; close_started=SDL_GetTicks64(); }
-    if (auto_close>0 && !close_sent && SDL_GetTicks64()-close_started >= (uint64_t)auto_close) {
-        SDL_Event close_event={0}; close_event.type=SDL_QUIT; SDL_PushEvent(&close_event); close_sent=1;
-    }
+    essai_fermer_si_ecoule();
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
         switch (event.type) {
@@ -875,11 +991,8 @@ bool platform_poll_events(DCHardware *hw) {
         }
         }
     }
-    static bool enumerated = false;
-    if (!enumerated) {
-        enumerated = true;
-        for (int i=0; i<SDL_NumJoysticks(); ++i) open_pad(i,hw);
-    }
+    if (!g_pads_enumerated || SDL_GetTicks64() - g_pads_refresh_at >= 1000u)
+        refresh_pads(hw);
     SDL_GameControllerUpdate(); poll_pads(hw);
     if (g_audio_device) {
         ++g_audio_polls; platform_audio_pump();

@@ -1,8 +1,31 @@
+diff --git a/docs/RUNTIME.md b/docs/RUNTIME.md
+--- a/docs/RUNTIME.md
++++ b/docs/RUNTIME.md
+@@ -9,6 +9,20 @@
+ ```
+ 
+ ## Controls and settings
++
++For PhantomStation's N64 runtime on Windows and Linux, F2 opens settings, F11 toggles selected codes, F12 toggles fullscreen and Shift+F12 captures a screenshot. F10 is reserved for the PhantomStation problem report.
++
++PhantomStation's N64 launcher can select a device for each guest port with
++`PHANTOM_CONTROLLER_P1` through `PHANTOM_CONTROLLER_P4`: `auto`, `none`,
++`keyboard`, `path:<raw SDL joystick path>` or
++`guid:<32 hexadecimal digits>:<zero-based occurrence among all joysticks of that GUID>`.
++Explicit devices are reserved before automatic allocation. Missing selections
++stay disconnected; automatic ports keep their surviving devices when another
++pad disconnects. `none` also disables gameplay keys on that port. `keyboard`
++routes the existing keyboard bindings to that port alone; otherwise automatic
++player 1 retains the keyboard. The game's player limit still applies. These
++process choices do not rewrite the saved binding preferences, and without the
++variables the existing standalone allocation remains in effect.
+ 
+ The default controls depend on the hardware the build targets. Gameplay keys are the same everywhere; shortcuts follow the platform's keyboard. A Mac laptop's F-keys are brightness and volume keys unless fn is held, so Mac builds use Command shortcuts instead.
+ 
 diff --git a/runtimes/runtime-n64/platform/n64_input.cpp b/runtimes/runtime-n64/platform/n64_input.cpp
-index acc2f55..076da1e 100644
 --- a/runtimes/runtime-n64/platform/n64_input.cpp
 +++ b/runtimes/runtime-n64/platform/n64_input.cpp
-@@ -14,31 +14,31 @@ static const struct {
+@@ -14,31 +14,31 @@
      const char *config;
      uint16_t button;
  } k_actions[N64_ACTION_COUNT] = {
@@ -53,7 +76,7 @@ index acc2f55..076da1e 100644
  };
  
  const char *n64_action_label(int action) { return k_actions[action].label; }
-@@ -121,9 +121,9 @@ void n64_input_defaults(N64InputMap &map, N64InputPlatform platform)
+@@ -121,9 +121,9 @@
      } else {
          kb[N64_ACTION_OVERLAY][0] = key(SDL_SCANCODE_F1);
          kb[N64_ACTION_FPS][0] = key(SDL_SCANCODE_F9);
@@ -66,16 +89,17 @@ index acc2f55..076da1e 100644
      }
  
      /* Controller gameplay: the same on every controller (n64_input.h). */
-@@ -373,6 +373,6 @@ const char *n64_menu_hint(N64InputPlatform platform)
+@@ -373,6 +373,6 @@
      switch (platform) {
      case N64_PLATFORM_MAC: return "Menu: Escape or Cmd+, / controller Guide or L3";
      case N64_PLATFORM_STEAM_DECK: return "Menu: L3 (click the left stick) / Escape on a keyboard. Steam keeps the Steam button.";
 -    default: return "Menu: Escape or F10 / controller Guide or L3";
+-    }
+-}
 +    default: return "Menu: Escape or F2 / controller Guide or L3";
-     }
- }
++    }
++}
 diff --git a/runtimes/runtime-n64/platform/n64_input.h b/runtimes/runtime-n64/platform/n64_input.h
-index 79bb60b..65c184f 100644
 --- a/runtimes/runtime-n64/platform/n64_input.h
 +++ b/runtimes/runtime-n64/platform/n64_input.h
 @@ -17,7 +17,7 @@
@@ -88,7 +112,6 @@ index 79bb60b..65c184f 100644
   *               laptop's F-keys are brightness and volume keys unless fn is
   *               held
 diff --git a/runtimes/runtime-n64/platform/n64_sdl.cpp b/runtimes/runtime-n64/platform/n64_sdl.cpp
-index bf50cc6..3eacdcd 100644
 --- a/runtimes/runtime-n64/platform/n64_sdl.cpp
 +++ b/runtimes/runtime-n64/platform/n64_sdl.cpp
 @@ -36,8 +36,8 @@
@@ -102,7 +125,15 @@ index bf50cc6..3eacdcd 100644
   * Guide button always open the settings menu (the game pauses while it is
   * open); L3 does too by default, and is the way in on a Steam Deck.
   *
-@@ -63,6 +63,8 @@
+@@ -51,6 +51,7 @@
+ 
+ #define SDL_MAIN_HANDLED /* callers keep their own main() */
+ #include <SDL.h>
++#include "phantom_controller_selection.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -63,6 +64,8 @@
  #include "backends/imgui_impl_sdlrenderer2.h"
  
  #include "n64.h"
@@ -111,7 +142,7 @@ index bf50cc6..3eacdcd 100644
  #include "n64_coverage.h"
  #include "n64_input.h"
  #include "n64_recomp.h"
-@@ -229,6 +231,38 @@ struct PadState {
+@@ -229,6 +232,38 @@
      int8_t x = 0, y = 0;
  };
  
@@ -150,7 +181,7 @@ index bf50cc6..3eacdcd 100644
  /* Frontend state kept between frames. */
  struct Frontend {
      N64Machine *m = nullptr;
-@@ -239,6 +273,9 @@ struct Frontend {
+@@ -239,6 +274,9 @@
      int large_w = 0, large_h = 0;
      SDL_Rect viewport = { 0, 0, ASPECT_W, ASPECT_H };
      SDL_GameController *pad = nullptr;
@@ -160,7 +191,7 @@ index bf50cc6..3eacdcd 100644
      SDL_AudioDeviceID audio = 0;
      SDL_AudioSpec have = {};
      std::string title;
-@@ -388,17 +425,22 @@ static void save_prefs(const Frontend &f)
+@@ -388,15 +426,20 @@
  /* Controls                                                            */
  /* ------------------------------------------------------------------ */
  
@@ -177,17 +208,15 @@ index bf50cc6..3eacdcd 100644
 +    case N64_BIND_AXIS_NEGATIVE: return pad && SDL_GameControllerGetAxis(pad, (SDL_GameControllerAxis)b.code) < -16000;
      default: return false;
      }
- }
- 
++}
++
 +static bool binding_down(const Frontend &f, const N64Binding &b, const Uint8 *kb, uint8_t mods)
 +{
 +    return binding_down_for(f.pad, b, kb, mods);
-+}
-+
+ }
+ 
  static bool action_held(const Frontend &f, int action, const Uint8 *kb, uint8_t mods)
- {
-     for (int s = 0; s < 2; s++) {
-@@ -410,23 +452,23 @@ static bool action_held(const Frontend &f, int action, const Uint8 *kb, uint8_t
+@@ -410,40 +453,70 @@
  
  /* How far one binding pushes the stick in its direction: a key or button
   * all the way, an axis in proportion. */
@@ -218,36 +247,65 @@ index bf50cc6..3eacdcd 100644
          if (k > most) most = k;
          if (c > most) most = c;
      }
-@@ -434,16 +476,21 @@ static int stick_direction(const Frontend &f, int action, const Uint8 *kb, uint8
+     return most;
  }
  
++static bool launcher_controller_choices(const Frontend &f, const char **routes, std::string *storage)
++{
++    bool active = false;
++    for (int port = 0; port < f.max_players; port++) {
++        char name[32];
++        snprintf(name, sizeof name, "PHANTOM_CONTROLLER_P%d", port + 1);
++        const char *value = SDL_getenv(name);
++        /* SDL2 may reuse its getenv buffer on the very next query. */
++        storage[port] = value ? value : "";
++        routes[port] = value ? storage[port].c_str() : nullptr;
++        if (value) active = true;
++    }
++    return active;
++}
++
++static bool keyboard_on_port(const Frontend &f, int port)
++{
++    const char *routes[4];
++    std::string storage[4];
++    return launcher_controller_choices(f, routes, storage)
++        ? phantom_controller_keyboard_allowed(routes, f.max_players, port) != 0 : port == 0;
++}
++
  /* The controller as the player is holding it. The N64's Y axis is up. */
 -static PadState gameplay_input(const Frontend &f)
+-{
 +static PadState gameplay_input(const Frontend &f, int port = 0)
- {
++{
++    if (port < 0 || port >= f.max_players) return PadState{};
      const Uint8 *kb = SDL_GetKeyboardState(NULL);
      uint8_t mods = n64_mods_from_sdl(SDL_GetModState());
      PadState p;
++    bool keyboard = keyboard_on_port(f, port);
 +    SDL_GameController *pad = port == 0 ? f.pad : f.extra_pads[port - 1];
      for (int a = 0; a < N64_ACTION_GAMEPLAY_COUNT; a++) {
 -        if (!n64_action_is_stick(a) && action_held(f, a, kb, mods)) p.buttons |= n64_action_button(a);
-+        if (n64_action_is_stick(a)) continue;
-+        for (int s = 0; s < 2; s++) {
-+            if ((port == 0 && binding_down_for(pad, f.map.keyboard[a][s], kb, mods)) ||
-+                binding_down_for(pad, f.map.controller[a][s], kb, mods)) p.buttons |= n64_action_button(a);
-+        }
-     }
+-    }
 -    p.x = (int8_t)(stick_direction(f, N64_ACTION_STICK_RIGHT, kb, mods) - stick_direction(f, N64_ACTION_STICK_LEFT, kb, mods));
 -    p.y = (int8_t)(stick_direction(f, N64_ACTION_STICK_UP, kb, mods) - stick_direction(f, N64_ACTION_STICK_DOWN, kb, mods));
-+    p.x = (int8_t)(stick_direction(f, N64_ACTION_STICK_RIGHT, kb, mods, pad, port == 0) - stick_direction(f, N64_ACTION_STICK_LEFT, kb, mods, pad, port == 0));
-+    p.y = (int8_t)(stick_direction(f, N64_ACTION_STICK_UP, kb, mods, pad, port == 0) - stick_direction(f, N64_ACTION_STICK_DOWN, kb, mods, pad, port == 0));
++        if (n64_action_is_stick(a)) continue;
++        for (int s = 0; s < 2; s++) {
++            if ((keyboard && binding_down_for(pad, f.map.keyboard[a][s], kb, mods)) ||
++                binding_down_for(pad, f.map.controller[a][s], kb, mods)) p.buttons |= n64_action_button(a);
++        }
++    }
++    p.x = (int8_t)(stick_direction(f, N64_ACTION_STICK_RIGHT, kb, mods, pad, keyboard) - stick_direction(f, N64_ACTION_STICK_LEFT, kb, mods, pad, keyboard));
++    p.y = (int8_t)(stick_direction(f, N64_ACTION_STICK_UP, kb, mods, pad, keyboard) - stick_direction(f, N64_ACTION_STICK_DOWN, kb, mods, pad, keyboard));
      return p;
  }
  
-@@ -564,6 +611,104 @@ static void set_pad(Frontend &f, SDL_GameController *pad)
+@@ -562,6 +635,159 @@
+     if (f.pad && f.pad != pad) SDL_GameControllerClose(f.pad);
+     f.pad = pad;
      f.pad_profile = n64_pad_profile(pad, f.platform);
- }
- 
++}
++
 +static SDL_GameController *pad_at(const Frontend &f, int port)
 +{
 +    return port == 0 ? f.pad : f.extra_pads[port - 1];
@@ -256,12 +314,66 @@ index bf50cc6..3eacdcd 100644
 +static void update_controller_ports(Frontend &f)
 +{
 +    if (!f.m) return;
-+    f.m->controllers = 1; /* Keyboard remains available on port 1. */
-+    for (int port = 1; port < f.max_players; port++) if (pad_at(f, port)) f.m->controllers |= (uint8_t)(1u << port);
++    f.m->controllers = 0;
++    for (int port = 0; port < f.max_players; port++)
++        if (pad_at(f, port) || keyboard_on_port(f, port)) f.m->controllers |= (uint8_t)(1u << port);
++}
++
++/* Resolve all ports together: explicit devices are reserved before automatic
++ * players, and a missing explicit device leaves its guest port disconnected. */
++static bool sync_controller_routes(Frontend &f)
++{
++    const char *routes[4];
++    std::string storage[4];
++    if (!launcher_controller_choices(f, routes, storage)) return false;
++    int count = SDL_NumJoysticks();
++    if (count < 0) count = 0;
++    std::vector<PhantomControllerDevice> devices((size_t)count);
++    for (int i = 0; i < count; i++) {
++        devices[i] = {};
++        devices[i].index = i;
++        devices[i].instance = SDL_JoystickGetDeviceInstanceID(i);
++        devices[i].supported = SDL_IsGameController(i);
++        SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(i), devices[i].guid, sizeof devices[i].guid);
++#if SDL_VERSION_ATLEAST(2, 24, 0)
++        devices[i].path = SDL_JoystickPathForIndex(i);
++#endif
++        for (int j = 0; j < i; j++)
++            if (!strcmp(devices[i].guid, devices[j].guid)) ++devices[i].ordinal;
++    }
++    SDL_GameController *old[4], *now[4] = {};
++    int current[4], selected[4];
++    for (int port = 0; port < 4; port++) {
++        old[port] = pad_at(f, port);
++        current[port] = old[port] && SDL_GameControllerGetAttached(old[port])
++            ? SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(old[port])) : -1;
++    }
++    phantom_controller_resolve(routes, f.max_players, devices.data(), count, current, selected);
++    for (int port = 0; port < f.max_players; port++) if (selected[port] >= 0) {
++        SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(selected[port]);
++        for (int q = 0; q < 4 && !now[port]; q++)
++            if (old[q] && SDL_GameControllerGetAttached(old[q]) &&
++                SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(old[q])) == id) now[port] = old[q];
++        if (!now[port]) now[port] = SDL_GameControllerOpen(selected[port]);
++    }
++    for (int q = 0; q < 4; q++) if (old[q]) {
++        bool kept = false;
++        for (int port = 0; port < f.max_players; port++) if (now[port] == old[q]) kept = true;
++        if (!kept) SDL_GameControllerClose(old[q]);
++    }
++    for (int port = 0; port < 4; port++) {
++        if (f.m && old[port] != now[port]) n64_set_buttons(f.m, port, 0, 0, 0);
++        if (port == 0) f.pad = now[port];
++        else f.extra_pads[port - 1] = now[port];
++    }
++    f.pad_profile = n64_pad_profile(f.pad, f.platform);
++    update_controller_ports(f);
++    return true;
 +}
 +
 +static void add_controller(Frontend &f, int index)
 +{
++    if (sync_controller_routes(f)) return;
 +    if (index < 0 || !SDL_IsGameController(index)) return;
 +    SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(index);
 +    for (int port = 0; port < 4; port++) {
@@ -281,6 +393,7 @@ index bf50cc6..3eacdcd 100644
 +
 +static void remove_controller(Frontend &f, SDL_JoystickID id)
 +{
++    if (sync_controller_routes(f)) return;
 +    for (int port = 0; port < 4; port++) {
 +        SDL_GameController *pad = pad_at(f, port);
 +        if (!pad || SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad)) != id) continue;
@@ -344,12 +457,10 @@ index bf50cc6..3eacdcd 100644
 +    for (int i = 3; i >= 0; i--) if (devices[i] >= 0) SDL_JoystickDetachVirtual(devices[i]);
 +    n64_destroy(f.m);
 +    return ok;
-+}
-+
+ }
+ 
  /* Where the game goes on a w x h screen: always the 4:3 shape, whether the
-  * frame is 640 x 480 or a PAL 640 x 576. */
- static SDL_Rect viewport_for(int scaling, int w, int h)
-@@ -761,6 +906,11 @@ static void run_shortcuts(Frontend &f)
+@@ -761,6 +987,11 @@
      const bool baseline = f.input_resync || f.capturing;
      f.input_resync = false;
      for (int a = N64_ACTION_GAMEPLAY_COUNT; a < N64_ACTION_COUNT; a++) {
@@ -361,7 +472,7 @@ index bf50cc6..3eacdcd 100644
          const bool held = action_held(f, a, kb, mods);
          const bool pressed = (held || f.action_tapped[a]) && !f.action_down[a];
          f.action_down[a] = held;
-@@ -985,32 +1135,38 @@ static void draw_menu(Frontend &f)
+@@ -985,32 +1216,38 @@
                         f.save_path.c_str());
  
      ImGui::Separator();
@@ -377,16 +488,17 @@ index bf50cc6..3eacdcd 100644
 +        ImGui::Text("Joueur 1 : %s", name ? name : "manette sans nom");
      } else {
 -        ImGui::TextDisabled("No controller detected.");
+-    }
+-    ImGui::TextWrapped("Choose a binding, then press the new key or button. Escape or Guide cancels. Hold %s with a "
+-                       "key to bind a combination. A controller stick bound to a stick direction moves the N64 stick "
+-                       "in proportion; a key or button pushes it all the way.",
 +        ImGui::TextDisabled("Joueur 1 : clavier (aucune manette detectee)");
 +    }
 +    for (int port = 1; port < f.max_players; port++) {
 +        SDL_GameController *pad = pad_at(f, port);
 +        const char *name = pad ? SDL_GameControllerName(pad) : nullptr;
 +        ImGui::Text("Joueur %d : %s", port + 1, name ? name : "aucune manette");
-     }
--    ImGui::TextWrapped("Choose a binding, then press the new key or button. Escape or Guide cancels. Hold %s with a "
--                       "key to bind a combination. A controller stick bound to a stick direction moves the N64 stick "
--                       "in proportion; a key or button pushes it all the way.",
++    }
 +    ImGui::TextWrapped("Les manettes partagent la configuration ci-dessous.");
 +    ImGui::TextWrapped("Clique sur une touche puis appuie sur la nouvelle touche ou sur le bouton de la manette. "
 +                       "Echap ou Guide annule. Maintiens %s pour une combinaison de touches.",
@@ -415,7 +527,7 @@ index bf50cc6..3eacdcd 100644
          f.map = f.defaults;
          f.bind_note = "Controls reset to the " + std::string(platform_names[f.platform]) + " defaults.";
          f.input_resync = true;
-@@ -1301,16 +1457,25 @@ static bool menu_selftest_step(Frontend &f, MenuSelfTest &t)
+@@ -1301,16 +1538,25 @@
  
  int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char *default_rom)
  {
@@ -444,7 +556,7 @@ index bf50cc6..3eacdcd 100644
          else if (!strcmp(a, "--display-shot") && i + 1 < argc) display_shot = argv[++i];
          else if (!strcmp(a, "--display-size") && i + 1 < argc) {
              if (sscanf(argv[++i], "%dx%d", &display_w, &display_h) != 2 || display_w < 1 || display_h < 1) {
-@@ -1319,6 +1484,10 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+@@ -1319,6 +1565,10 @@
              }
          }
          else if (!strcmp(a, "--menu-selftest")) selftest.enabled = true;
@@ -455,7 +567,7 @@ index bf50cc6..3eacdcd 100644
          else if (!strcmp(a, "--menu-selftest-verify")) selftest_verify = true;
          else if (!strcmp(a, "--save-dir") && i + 1 < argc) save_dir = argv[++i];
          else if (!strcmp(a, "--fullscreen")) cli_fullscreen = true;
-@@ -1348,6 +1517,24 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+@@ -1348,6 +1598,24 @@
          fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
          return 1;
      }
@@ -480,7 +592,7 @@ index bf50cc6..3eacdcd 100644
  
      /* A ROM given on the command line wins; then the ROM compiled into the
       * program; then a default file next to the executable. */
-@@ -1394,6 +1581,9 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+@@ -1394,6 +1662,9 @@
  
      Frontend f;
      f.m = m;
@@ -490,7 +602,7 @@ index bf50cc6..3eacdcd 100644
      char save_path[1100], shot_path[1100], trace_path[1100];
      if (save_dir) make_dir(save_dir); /* fails harmlessly if it exists */
      sibling_path(save_path, sizeof save_path, save_dir, rom_path, ".sav");
-@@ -1417,6 +1607,7 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+@@ -1417,6 +1688,7 @@
      const bool learn = m->rc_program && !no_learn && !selftest.enabled;
      if (learn) n64_coverage_enable_light(m);
      f.frame_seconds = m->cart.pal ? FRAME_SECONDS_PAL : FRAME_SECONDS_NTSC;
@@ -498,7 +610,7 @@ index bf50cc6..3eacdcd 100644
  
      if (prefs_file) {
          f.prefs_path = prefs_file;
-@@ -1503,9 +1694,8 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+@@ -1503,9 +1775,8 @@
          f.audio = 0;
      }
  
@@ -510,7 +622,7 @@ index bf50cc6..3eacdcd 100644
      f.pad_profile = n64_pad_profile(f.pad, f.platform);
  
      const double freq = (double)SDL_GetPerformanceFrequency();
-@@ -1513,6 +1703,7 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+@@ -1513,6 +1784,7 @@
      uint32_t last_save_check = SDL_GetTicks();
      f.fps_since = SDL_GetTicks();
      bool running = true;
@@ -518,7 +630,7 @@ index bf50cc6..3eacdcd 100644
      static int16_t samples[4096 * 2];
      static uint8_t converted[65536];
      uint64_t stat_dry = 0, stat_sum = 0, stat_n = 0, stat_pushed = 0;
-@@ -1527,11 +1718,26 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+@@ -1527,11 +1799,26 @@
               * not think a key stays down). */
              if (!(f.capturing && (ev.type == SDL_KEYDOWN || ev.type == SDL_TEXTINPUT))) ImGui_ImplSDL2_ProcessEvent(&ev);
              if (handle_capture(f, ev)) continue;
@@ -549,7 +661,7 @@ index bf50cc6..3eacdcd 100644
              } else if (ev.type == SDL_CONTROLLERBUTTONDOWN && ev.cbutton.button == SDL_CONTROLLER_BUTTON_GUIDE) {
                  set_menu(f, !f.show_menu);
              } else if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
-@@ -1581,10 +1787,15 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+@@ -1581,10 +1868,15 @@
              if (f.stick_from_menu && in.x == 0 && in.y == 0) f.stick_from_menu = false;
              if (f.stick_from_menu) in.x = in.y = 0;
              n64_set_buttons(m, 0, in.buttons, in.x, in.y);
@@ -565,7 +677,7 @@ index bf50cc6..3eacdcd 100644
              f.interpreted_last_frame = m->cpu.interpreted - interpreted;
              if (limit_frames > 0 && (long)m->frame_count >= limit_frames) running = false;
              f.fps_frames++;
-@@ -1692,6 +1903,7 @@ int n64_sdl_main(int argc, char **argv, const N64RcProgram *program, const char
+@@ -1692,6 +1984,7 @@
      ImGui_ImplSDL2_Shutdown();
      ImGui::DestroyContext();
      if (f.pad) SDL_GameControllerClose(f.pad);
@@ -573,11 +685,145 @@ index bf50cc6..3eacdcd 100644
      if (stream) SDL_FreeAudioStream(stream);
      if (f.audio) SDL_CloseAudioDevice(f.audio);
      SDL_DestroyTexture(f.tex);
+diff --git a/runtimes/runtime-n64/platform/phantom_controller_selection.h b/runtimes/runtime-n64/platform/phantom_controller_selection.h
+new file mode 100644
+--- /dev/null
++++ b/runtimes/runtime-n64/platform/phantom_controller_selection.h
+@@ -0,0 +1,130 @@
++/* Shared physical-controller selection policy. C99 and C++ compatible.
++ * SDL adapters enumerate ALL joysticks before filtering supported devices:
++ * ordinal is the zero-based occurrence of a GUID in that complete list.
++ * A missing explicit device leaves its port empty; it never becomes auto. */
++#ifndef PHANTOM_CONTROLLER_SELECTION_H
++#define PHANTOM_CONTROLLER_SELECTION_H
++#include <limits.h>
++#include <string.h>
++
++typedef struct PhantomControllerDevice {
++    int index;
++    const char *path;
++    char guid[33];
++    int ordinal;
++    int instance;
++    int supported;
++} PhantomControllerDevice;
++
++enum PhantomControllerChoice {
++    PHANTOM_CONTROLLER_AUTO,
++    PHANTOM_CONTROLLER_NONE,
++    PHANTOM_CONTROLLER_KEYBOARD,
++    PHANTOM_CONTROLLER_EXPLICIT,
++    PHANTOM_CONTROLLER_INVALID
++};
++
++static inline int phantom_controller_hex(int c) {
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++    return -1;
++}
++
++static inline int phantom_controller_guid_token(const char *choice, int *ordinal) {
++    const char *p;
++    int i, value = 0;
++    if (!choice || strncmp(choice, "guid:", 5)) return 0;
++    p = choice + 5;
++    for (i = 0; i < 32; ++i)
++        if (!p[i] || phantom_controller_hex((unsigned char)p[i]) < 0) return 0;
++    if (p[32] != ':' || !p[33]) return 0;
++    for (p += 33; *p; ++p) {
++        if (*p < '0' || *p > '9' || value > (INT_MAX - (*p - '0')) / 10) return 0;
++        value = value * 10 + (*p - '0');
++    }
++    if (ordinal) *ordinal = value;
++    return 1;
++}
++
++static inline int phantom_controller_choice_kind(const char *choice) {
++    if (!choice || !choice[0] || !strcmp(choice, "auto")) return PHANTOM_CONTROLLER_AUTO;
++    if (!strcmp(choice, "none")) return PHANTOM_CONTROLLER_NONE;
++    if (!strcmp(choice, "keyboard")) return PHANTOM_CONTROLLER_KEYBOARD;
++    if ((!strncmp(choice, "path:", 5) && choice[5]) ||
++        phantom_controller_guid_token(choice, 0)) return PHANTOM_CONTROLLER_EXPLICIT;
++    return PHANTOM_CONTROLLER_INVALID;
++}
++
++static inline int phantom_controller_matches(const char *choice, const PhantomControllerDevice *device) {
++    int i, ordinal;
++    if (!device || !device->supported || !choice) return 0;
++    if (!strncmp(choice, "path:", 5))
++        return device->path && !strcmp(choice + 5, device->path);
++    if (!phantom_controller_guid_token(choice, &ordinal) || ordinal != device->ordinal) return 0;
++    for (i = 0; i < 32; ++i)
++        if (!device->guid[i] || phantom_controller_hex((unsigned char)choice[i + 5]) !=
++            phantom_controller_hex((unsigned char)device->guid[i])) return 0;
++    return device->guid[32] == '\0';
++}
++
++static inline int phantom_controller_claimed(const int *selected, int ports, int index) {
++    int p;
++    for (p = 0; p < ports; ++p) if (selected[p] == index) return 1;
++    return 0;
++}
++
++static inline void phantom_controller_resolve(
++        const char *const *choices, int ports,
++        const PhantomControllerDevice *devices, int count,
++        const int *current_instances, int *selected_indices) {
++    int p, d;
++    if (!selected_indices || ports < 0) return;
++    for (p = 0; p < ports; ++p) selected_indices[p] = -1;
++    if (!devices || count <= 0) return;
++    /* Reserve explicit choices before any automatic allocation. */
++    for (p = 0; p < ports; ++p) {
++        const char *choice = choices ? choices[p] : 0;
++        if (phantom_controller_choice_kind(choice) != PHANTOM_CONTROLLER_EXPLICIT) continue;
++        for (d = 0; d < count; ++d)
++            if (devices[d].index >= 0 && phantom_controller_matches(choice, &devices[d]) &&
++                !phantom_controller_claimed(selected_indices, ports, devices[d].index)) {
++                selected_indices[p] = devices[d].index;
++                break;
++            }
++    }
++    /* Preserve every surviving auto assignment before filling empty ports. */
++    if (current_instances) for (p = 0; p < ports; ++p) {
++        if (phantom_controller_choice_kind(choices ? choices[p] : 0) != PHANTOM_CONTROLLER_AUTO ||
++            current_instances[p] < 0) continue;
++        for (d = 0; d < count; ++d)
++            if (devices[d].supported && devices[d].index >= 0 &&
++                devices[d].instance == current_instances[p] &&
++                !phantom_controller_claimed(selected_indices, ports, devices[d].index)) {
++                selected_indices[p] = devices[d].index;
++                break;
++            }
++    }
++    for (p = 0; p < ports; ++p) {
++        if (selected_indices[p] >= 0 ||
++            phantom_controller_choice_kind(choices ? choices[p] : 0) != PHANTOM_CONTROLLER_AUTO) continue;
++        for (d = 0; d < count; ++d)
++            if (devices[d].supported && devices[d].index >= 0 &&
++                !phantom_controller_claimed(selected_indices, ports, devices[d].index)) {
++                selected_indices[p] = devices[d].index;
++                break;
++            }
++    }
++}
++
++static inline int phantom_controller_keyboard_allowed(const char *const *choices, int ports, int port) {
++    int p, kind;
++    if (port < 0 || port >= ports) return 0;
++    kind = phantom_controller_choice_kind(choices ? choices[port] : 0);
++    if (kind != PHANTOM_CONTROLLER_KEYBOARD && !(port == 0 && kind == PHANTOM_CONTROLLER_AUTO)) return 0;
++    for (p = 0; p < ports; ++p)
++        if (p != port && phantom_controller_choice_kind(choices ? choices[p] : 0) == PHANTOM_CONTROLLER_KEYBOARD &&
++            (kind == PHANTOM_CONTROLLER_AUTO || p < port)) return 0;
++    return 1;
++}
++#endif
 diff --git a/runtimes/runtime-n64/src/n64_recomp.c b/runtimes/runtime-n64/src/n64_recomp.c
-index d19b05a..5bca249 100644
 --- a/runtimes/runtime-n64/src/n64_recomp.c
 +++ b/runtimes/runtime-n64/src/n64_recomp.c
-@@ -108,6 +108,29 @@ bool n64_rc_install(N64Machine *m, const N64RcProgram *p)
+@@ -108,6 +108,29 @@
      return true;
  }
  
@@ -607,7 +853,7 @@ index d19b05a..5bca249 100644
  N64RcFunc n64_rc_lookup(N64Machine *m, uint64_t pc)
  {
      const N64RcProgram *p = m->rc_program;
-@@ -127,6 +150,10 @@ N64RcFunc n64_rc_lookup(N64Machine *m, uint64_t pc)
+@@ -127,6 +150,10 @@
              }
              const N64RcBlock *blk = &p->blocks[e->block];
              if (paddr >= blk->paddr && paddr < blk->paddr + blk->size) {
@@ -620,7 +866,6 @@ index d19b05a..5bca249 100644
                          memcmp(m->rdram + blk->paddr, blk->bytes, blk->size) == 0)
 diff --git a/tests/n64/n64_recomp_tlb_test.c b/tests/n64/n64_recomp_tlb_test.c
 new file mode 100644
-index 0000000..24d3c12
 --- /dev/null
 +++ b/tests/n64/n64_recomp_tlb_test.c
 @@ -0,0 +1,47 @@
@@ -672,7 +917,6 @@ index 0000000..24d3c12
 +    return 0;
 +}
 diff --git a/tests/n64/recomp.cmake b/tests/n64/recomp.cmake
-index cb7795a..d42762e 100644
 --- a/tests/n64/recomp.cmake
 +++ b/tests/n64/recomp.cmake
 @@ -2,6 +2,9 @@

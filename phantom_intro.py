@@ -3,6 +3,7 @@ import time
 import tkinter as tk
 from tkinter import ttk
 from pathlib import Path
+import phantom_startup_sound as startup_audio
 import winsound
 
 from PIL import Image, ImageDraw, ImageOps, ImageTk
@@ -168,7 +169,7 @@ class PhantomIntro:
                 activeforeground='white', relief='flat', padx=12, pady=6)
         self.canvas.create_window(self.width-15, self.height-12, anchor='se', window=self.close_button)
         try:
-            winsound.PlaySound(str(startup_sound or ASSETS / 'son-demarrage.wav'), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+            winsound.PlaySound(str(startup_audio.preview_path(startup_sound)), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
         except (RuntimeError, OSError):
             pass
         self.draw()
@@ -238,8 +239,6 @@ class PhantomIntro:
             self.progressbar.configure(style='PhantomError.Horizontal.TProgressbar')
             try:
                 winsound.PlaySound(None, 0)
-                winsound.PlaySound(str(ASSETS / 'son-erreur-ps2.wav'),
-                                   winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
             except (RuntimeError, OSError):
                 pass
         self.canvas.delete('playstation-word')

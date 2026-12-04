@@ -12,6 +12,7 @@
 #include <string.h>
 #include <windows.h>
 #include <shellapi.h>
+#include "wince_boot.h"
 
 int pal_chd_open_stream(FILE *stream);
 int pal_chd_switch_stream(FILE *stream);
@@ -34,11 +35,14 @@ extern const unsigned phantom_profile_flags;
 #define PROFILE_THREADS 4u
 #define PROFILE_ACCURATE_P4 8u
 #define PROFILE_EXCEPTIONS 16u
+#define PROFILE_STACK_BELOW_FILL 32u
 void phantom_threads_enable(void);
 
 static uint32_t test_irq_address, test_gd_address, test_adx_address;
 
 void (*phantom_learned_function(SH4CPU *cpu, uint32_t addr))(SH4CPU *cpu);
+int sh4_is_translated(uint32_t addr);   /* dispatch_table.c, généré */
+static int g_wince;                     /* programme de démarrage Windows CE */
 void phantom_unresolved(SH4CPU *cpu);
 
 /* Holly's three interrupt outputs reach the SH-4 as IRL 9, 11 and 13:
@@ -49,20 +53,33 @@ static int exception_irq(SH4CPU *cpu) {
     unsigned prio = level == 13 ? 6 : level == 11 ? 4 : 2;
     uint32_t intevt = level == 13 ? 0x320u : level == 11 ? 0x360u : 0x3A0u;
     uint32_t vector = cpu->vbr + 0x600u;
-    if (!cpu->vbr || !phantom_learned_function(cpu, vector)) {
+    /* Appris, ou, pour Windows CE, traduit avec le programme (vecteur
+     * 0x8C012710 du noyau). Le raccourci de vbr_irq ne change pas de banc de
+     * registres : le gestionnaire de Windows CE y lisait INTEVT par r7 du
+     * banc 1 et trouvait la valeur du programme interrompu (Sega Rally 2,
+     * adresse 0x2C). Les autres jeux gardent le chemin avec lequel ils
+     * marchent. */
+    if (!cpu->vbr || !((g_wince && sh4_is_translated((vector & 0x1fffffffu) | 0x80000000u))
+                       || phantom_learned_function(cpu, vector))) {
         /* Not installed or not translated yet: say so, so learning picks it
          * up, and fall back to the library's dispatcher. */
         if (cpu->vbr) { uint32_t pc = cpu->pc; cpu->pc = vector; phantom_unresolved(cpu); cpu->pc = pc; }
         return 0;
     }
     if (((cpu->sr & SR_IMASK) >> 4) >= prio) return 1;
+    /* Les masques sont lus dans le matériel émulé, pas par sh4_read32 : sous
+     * Windows CE l'interruption arrive souvent en mode utilisateur, MMU en
+     * service, où l'accès à P2 est refusé ; la trace arrêtait le jeu
+     * (« bad-address address=A05F6930 », 03/12/2026). Les 64 premières
+     * interruptions de chaque niveau sont aussi affichées. */
     { static unsigned long n[3]; static int trace = -1;
       if (trace < 0) trace = getenv("PHANTOM_DC_P4_TRACE") != NULL;
       int k = level == 13 ? 0 : level == 11 ? 1 : 2;
-      if (trace && (++n[k] & 0x3FF) == 1)
+      if (trace && ((++n[k] & 0x3FF) == 1 || n[k] <= 64)) {
+          DCHardware *hw = sh4_get_hardware();
           fprintf(stderr, "[EXC] %lu x INTEVT %03X istnrm=%08X iml6=%08X iml4=%08X iml2=%08X\n", n[k], intevt,
-                  dc_hw_get_istnrm(sh4_get_hardware()), sh4_read32(cpu, 0xA05F6930), sh4_read32(cpu, 0xA05F6920),
-                  sh4_read32(cpu, 0xA05F6910)); }
+                  dc_hw_get_istnrm(hw), dc_hw_read32(hw, SB_IML6NRM), dc_hw_read32(hw, SB_IML4NRM),
+                  dc_hw_read32(hw, SB_IML2NRM)); } }
     sh4_set_intevt(intevt);
     sh4_take_exception(cpu, vector);
     return 1;
@@ -110,13 +127,14 @@ static void test_irq(SH4CPU *cpu) {
  * then and prints where it is. The in-engine samplers only run on guest
  * memory accesses, so a loop without any is otherwise invisible. */
 #include <dbghelp.h>
+#include "watchdog_symbols.h"
 static HANDLE g_game_thread;
 static const SH4CPU *g_watch_cpu;
 static DWORD WINAPI watchdog(void *param) {
     DWORD ms = (DWORD)(uintptr_t)param;
     HANDLE process = GetCurrentProcess();
     /* PHANTOM_DC_WATCHDOG_FROM_MS : commencer tard (mesurer l'action, pas le
-     * démarrage). PHANTOM_DC_WATCHDOG_PROFILE=1 : la pile native seulement,
+     * démarrage). PHANTOM_DC_WATCHDOG_PROFILE=1 : le RIP natif seulement,
      * pour compter où part le temps. Tout s'affiche une fois le jeu reparti :
      * afficher pendant qu'il est suspendu bloquait les deux s'il tenait la
      * console. Les symboles se chargent après l'attente : sur un programme de
@@ -124,43 +142,137 @@ static DWORD WINAPI watchdog(void *param) {
     const char *from = getenv("PHANTOM_DC_WATCHDOG_FROM_MS");
     int profile = getenv("PHANTOM_DC_WATCHDOG_PROFILE") != NULL;
     if (from) Sleep((DWORD)strtoul(from, NULL, 0));
-    SymInitialize(process, NULL, TRUE);
+    SymSetOptions(SymGetOptions() | SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
+    int symbols_ready = SymInitialize(process, NULL, TRUE);
+    watchdog_load_coff();
+    fprintf(stderr, "[WATCHDOG-SYMBOLS] dbghelp=%d coff=%zu image_base=0x%016llX\n",
+            symbols_ready, g_watch_symbol_count, (unsigned long long)g_watch_image_base);
+    /* This is an instruction sample, not a native stack trace. Unwinding with
+     * DbgHelp while the target is suspended can deadlock if it owns the heap
+     * or loader lock. Never inspect a live stack after resuming it either. */
+    fprintf(stderr, "[WATCHDOG-SAMPLE] native=instruction-only stack=unavailable\n");
     for (;;) {
         Sleep(ms);
-        uint64_t pcs[24]; int n = 0;
-        if (SuspendThread(g_game_thread) == (DWORD)-1) continue;
-        CONTEXT ctx = {0}; ctx.ContextFlags = CONTEXT_FULL;
-        if (GetThreadContext(g_game_thread, &ctx)) {
-            STACKFRAME64 f = {0};
-            f.AddrPC.Offset = ctx.Rip; f.AddrPC.Mode = AddrModeFlat;
-            f.AddrStack.Offset = ctx.Rsp; f.AddrStack.Mode = AddrModeFlat;
-            f.AddrFrame.Offset = ctx.Rbp; f.AddrFrame.Mode = AddrModeFlat;
-            while (n < 24 && StackWalk64(IMAGE_FILE_MACHINE_AMD64, process, g_game_thread, &f, &ctx,
-                                         NULL, SymFunctionTableAccess64, SymGetModuleBase64, NULL))
-                pcs[n++] = f.AddrPC.Offset;
-        }
+        CONTEXT ctx = {0}; ctx.ContextFlags = CONTEXT_CONTROL;
         SH4CPU c = {0};
-        if (g_watch_cpu && !profile) memcpy(&c, g_watch_cpu, sizeof c);
-        ResumeThread(g_game_thread);
+        const SH4CPU *watched_cpu;
+        int have_context;
+        DWORD previous = SuspendThread(g_game_thread);
+        if (previous == (DWORD)-1) continue;
+        have_context = GetThreadContext(g_game_thread, &ctx);
+        watched_cpu = g_watch_cpu;
+        if (watched_cpu && !profile) {
+            /* Scalar volatile reads cannot turn into a library memcpy call.
+             * Only the displayed registers are needed, not CPU RAM pointers. */
+            const volatile SH4CPU *cpu = watched_cpu;
+            for (int i = 0; i < 16; ++i) c.r[i] = cpu->r[i];
+            c.pc = cpu->pc; c.pr = cpu->pr; c.sr = cpu->sr;
+        }
+        if (ResumeThread(g_game_thread) == (DWORD)-1) return 1;
+        /* Undo only our suspension. Another debugger may still own one. */
+        if (previous) continue;
         fprintf(stderr, "[WATCHDOG]");
-        for (int i = 0; i < n; i++) fprintf(stderr, " 0x%016llX", (unsigned long long)pcs[i]);
+        if (have_context && ctx.Rip)
+            fprintf(stderr, " 0x%016llX", (unsigned long long)ctx.Rip);
         fprintf(stderr, "\n");
+        /* All module/symbol lookup, allocation and output is after resume. */
+        if (have_context && ctx.Rip) watchdog_print_frame(process, 0, ctx.Rip);
         if (profile) continue;
         void dcrecomp_dump_calltrace(int count);
         dcrecomp_dump_calltrace(12);
-        if (g_watch_cpu)
+        if (watched_cpu)
             fprintf(stderr, "[WATCHDOG-CPU] pc=%08X pr=%08X sr=%08X r0=%08X r4=%08X r10=%08X r11=%08X r12=%08X r13=%08X r14=%08X r15=%08X\n",
                     c.pc, c.pr, c.sr, c.r[0], c.r[4], c.r[10], c.r[11], c.r[12], c.r[13], c.r[14], c.r[15]);
     }
     return 0;
 }
 
+/* Le jeu n'envoie plus que des images vides : où il attend, et les dernières
+ * fonctions appelées, dans le journal de la partie (pvr2_ta_attente_prolongee). */
+static void noter_attente(void) {
+    const SH4CPU *c = g_watch_cpu;
+    printf("[ATTENTE] le jeu ne dessine plus rien depuis 5 s");
+    if (c) printf(" : pc=%08X pr=%08X r0=%08X r4=%08X r14=%08X r15=%08X sr=%08X",
+                  c->pc, c->pr, c->r[0], c->r[4], c->r[14], c->r[15], c->sr);
+    printf("\n");
+    void dcrecomp_dump_calltrace(int count);
+    dcrecomp_dump_calltrace(40);
+    fflush(stdout);
+}
+
+/* Arrêt sur un défaut de traduction : les derniers appels, pour voir d'où
+ * venait l'adresse fausse. */
+static void mmu_fatale(SH4CPU *cpu) {
+    (void)cpu;
+    void dcrecomp_dump_calltrace(int count);
+    fflush(stderr);
+    dcrecomp_dump_calltrace(64);
+    fflush(stdout);
+}
+
+/* Windows CE : la table des pages lue sans rien changer, comme la parcourt le
+ * gestionnaire de défaut de TLB du noyau (VBR+0x400), pour les gardes des
+ * fonctions traduites. Une garde vérifie tout le code qu'une entrée peut
+ * atteindre ; une page de ce code présente dans la table mais pas encore
+ * dans le TLB la faisait refuser, et il ne restait rien à exécuter : Sega
+ * Rally 2, 0x01E12B12 dans coredll, sept registres empilés puis sortie comme
+ * un RTS, pile fausse jusqu'au saut dans la pile (02/12/2026).
+ *
+ * Le gestionnaire lit TTB (table des sections ; l'entrée 0 est celle du
+ * processus courant), le bloc (adresse>>16 & 0x1FF, adresse du noyau), la
+ * clé d'accès du thread courant (r4 du banc 1, +20) contre celle du bloc,
+ * puis l'entrée de page (adresse>>12 & 15 ; bit 0 : présente ; PTEL = entrée
+ * moins 1). Ce parcours n'est fait que si le gestionnaire installé est
+ * exactement celui-ci ; sinon la page reste inconnue, comme avant. */
+static const uint16_t g_wince_defaut_tlb[] = {
+    0x5173,0x5072,0x4111,0x8B23,0x4119,0x6213,0x4129,0x4101,0x4108,0x001E,
+    0x6123,0x932B,0x4119,0x2139,0x4108,0x011E,0x5345,0x4111,0x8D31,0x6023,
+    0x5210,0x710C,0x2328,0x892C,0x4009,0xC93C,0x001E,0xC801,0x8927,0x6103,
+    0x70FF,0xE3E3,0x413D,0x171D,0x1701,0x0038 };
+/* Adresse du noyau (P1/P2) lue en mémoire principale. */
+static int wince_lire(const SH4CPU *c, uint32_t adresse, unsigned taille, uint32_t *valeur) {
+    uint32_t p = adresse & 0x1FFFFFFFu;
+    if ((adresse & 0xC0000000u) != 0x80000000u || (adresse & (taille - 1u)) || p < 0x0C000000u
+            || p - 0x0C000000u > c->ram_size - taille) return 0;
+    *valeur = 0; memcpy(valeur, c->ram + (p - 0x0C000000u), taille);
+    return 1;
+}
+static int wince_page(SH4CPU *c, uint32_t adresse, uint32_t *physique) {
+    if (!c || !c->ram || (adresse & 0x80000000u)) return 0; /* noyau : autre chemin du gestionnaire */
+    uint32_t mot, section, bloc, verrou, cle, entree;
+    for (unsigned i = 0; i < sizeof g_wince_defaut_tlb / sizeof *g_wince_defaut_tlb; i++)
+        if (!wince_lire(c, c->vbr + 0x400u + 2u * i, 2, &mot) || mot != g_wince_defaut_tlb[i]) return 0;
+    if (!wince_lire(c, c->vbr + 0x470u, 2, &mot) || mot != 0x01FFu) return 0;
+    /* Le banc 1 est r[] quand SR.RB vaut 1 (sh4_cpu.c, swap_banks). */
+    uint32_t thread = (c->sr & SR_RB) ? c->r[4] : c->r_bank[4];
+    if (!wince_lire(c, c->ttb + (adresse >> 25) * 4u, 4, &section)
+            || !wince_lire(c, section + ((adresse >> 16) & 0x1FFu) * 4u, 4, &bloc)
+            || !(bloc & 0x80000000u) || !wince_lire(c, bloc, 4, &verrou)
+            || !wince_lire(c, thread + 20u, 4, &cle) || !(verrou & cle)
+            || !wince_lire(c, bloc + 12u + ((adresse >> 12) & 15u) * 4u, 4, &entree)
+            || !(entree & 1u)) return 0;
+    uint32_t ptel = entree - 1u;
+    if (!(ptel & 0x100u)) return 0;                     /* V : sinon nouveau défaut */
+    static const uint32_t tailles[4] = {1024u, 4096u, 65536u, 1048576u};
+    uint32_t taille = tailles[((ptel >> 6) & 2u) | ((ptel >> 4) & 1u)]; /* SZ1, SZ0 */
+    *physique = (ptel & 0x1FFFFC00u & ~(taille - 1u)) | (adresse & (taille - 1u));
+    return 1;
+}
+
 /* Atelier : PHANTOM_DC_AICA_RAM=fichier garde la mémoire de la puce son à la fin. */
 static const SH4CPU *g_cpu_sortie;
 static void garder_memoire_son(void) {
+    if (!g_cpu_sortie) return;
     const char *f = getenv("PHANTOM_DC_AICA_RAM");
-    if (!f || !g_cpu_sortie || !g_cpu_sortie->aica_ram) return;
-    FILE *o = fopen(f, "wb"); if (o) { fwrite(g_cpu_sortie->aica_ram, 1, DC_AICA_SIZE, o); fclose(o); }
+    if (f && g_cpu_sortie->aica_ram) {
+        FILE *o = fopen(f, "wb"); if (o) { fwrite(g_cpu_sortie->aica_ram, 1, DC_AICA_SIZE, o); fclose(o); }
+    }
+    /* Atelier : PHANTOM_DC_RAM=fichier garde la mémoire principale, pour lire
+     * hors ligne les tables d'un système (processus et tâches de Windows CE). */
+    const char *r = getenv("PHANTOM_DC_RAM");
+    if (r && g_cpu_sortie->ram) {
+        FILE *m = fopen(r, "wb"); if (m) { fwrite(g_cpu_sortie->ram, 1, g_cpu_sortie->ram_size, m); fclose(m); }
+    }
 }
 
 int main(int argc, char **argv) {
@@ -191,7 +303,8 @@ int main(int argc, char **argv) {
     SH4CPU cpu;
     g_watch_cpu = &cpu;
     sh4_init_ex(&cpu, DC_RAM_SIZE_16MB);
-    g_cpu_sortie = &cpu; atexit(garder_memoire_son);
+    g_cpu_sortie = &cpu; atexit(garder_memoire_son); platform_fermeture_forcee_hook = garder_memoire_son;
+    pvr2_ta_attente_prolongee = noter_attente;
     dc_ralentis_surveiller(&cpu);   /* ralentissements et gels, notés à chaque partie */
     DCHardware *hw = dc_hw_init();
     if (!hw) return 1;
@@ -202,15 +315,23 @@ int main(int argc, char **argv) {
     }
     int driver_size = pal_chd_root_file("AICADRV.BIN", cpu.aica_ram, DC_AICA_SIZE);
     fprintf(stderr,"[GENERIC] optional AICA driver: %d bytes\n",driver_size);
-    size_t size = fread(cpu.ram + 0x10000, 1, DC_RAM_SIZE_16MB - 0x10000, boot);
+    size_t size = 0;
+    int boot_header = phantom_load_boot(boot, cpu.ram, DC_RAM_SIZE_16MB, &size);
     fclose(boot);
-    if (!size) { fprintf(stderr,"empty boot\n"); return 1; }
+    if (boot_header < 0 || !size) { fprintf(stderr,"invalid boot layout\n"); return 1; }
+    if (boot_header) fprintf(stderr,"[BOOT] Windows CE: descriptor at 8CE01000, code at 8C010000 (%zu bytes)\n", size);
+    sh4_set_instruction_exceptions(boot_header != 0);
+    sh4_mmu_fatal_hook = mmu_fatale;
+    g_wince = boot_header != 0;
     phantom_learn_set_boot((uint32_t)size);
     if ((phantom_profile_flags & PROFILE_TA_BUFFER) && !getenv("DCRECOMP_TEST_TA_BUFFER"))
         _putenv("DCRECOMP_TEST_TA_BUFFER=1");
     if (phantom_profile_flags & PROFILE_IRQ_NESTING) sh4_set_irq_nesting(1);
     if (phantom_profile_flags & PROFILE_THREADS) phantom_threads_enable();
     if (phantom_profile_flags & PROFILE_ACCURATE_P4) sh4_set_accurate_p4(1);
+    /* Les bancs de registres ne sont exacts qu'avec le modèle P4 complet. */
+    { extern int (*sh4_mmu_walk_hook)(SH4CPU *, uint32_t, uint32_t *);
+      if (g_wince && (phantom_profile_flags & PROFILE_ACCURATE_P4)) sh4_mmu_walk_hook = wince_page; }
     /* Holly interrupts through the game's own vector rather than straight to
      * the library dispatcher: what the game hangs off its vector (Grandia II's
      * server tasks, its preemptive thread switch) only runs that way.
@@ -222,6 +343,9 @@ int main(int argc, char **argv) {
      * grew down through VBR+0x100..0x800, where Katana keeps its interrupt
      * handler table - deep calls overwrote Grandia II's timer handler. */
     if (phantom_profile_flags & PROFILE_ACCURATE_P4) cpu.r[15]=0x8c00f400;
+    /* A proven Katana startup fills C000..F400 with SEGA, overwriting a
+     * saved PR below F400. Start below that fill and below the IRQ table. */
+    if (phantom_profile_flags & PROFILE_STACK_BELOW_FILL) cpu.r[15]=0x8c00c000;
     cpu.r[2]=0x8c000000; cpu.sr=0x700000f0; cpu.fpscr=0x00040001; cpu.pr=0;
     sh4_bios_install_vectors(&cpu);
     /* What the boot ROM leaves at 0x8C000070 (SYSINFO): the five system bytes

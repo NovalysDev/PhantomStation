@@ -17,6 +17,7 @@ import uuid
 import wave
 import zipfile
 from pathlib import Path
+import phantom_startup_sound as startup_audio
 from phantom_portable import configure_portable_tools, safe_build_path
 
 from PIL import Image
@@ -196,12 +197,12 @@ def n64_default_codes(cartridge, work, log):
         return None
 
 
-def build_nintendo_stub(platform, icon, output, work, background=None):
+def build_nintendo_stub(platform, icon, output, work, background=None, startup_sound=None):
     assets = BASE / 'assets'
     if platform not in ('NES', 'SNES', 'N64'):
         raise ValueError('Console Nintendo inconnue : ' + str(platform))
     logo = assets / ('logo-' + platform.lower() + '.png')
-    sound = assets / ('son-demarrage-' + platform.lower() + '.wav')
+    sound = Path(startup_sound) if startup_sound is not None else startup_audio.sound_path(platform)
     if not logo.is_file() or not sound.is_file():
         raise RuntimeError('Logo ou musique Nintendo manquant pour ' + platform + '.')
     original = (BASE / 'unique_launcher.cs').read_text(encoding='utf-8-sig')
@@ -274,7 +275,7 @@ def build(platform, rom, name, output, icon=None, background=None, log=print, pl
         cartridge = read_n64_rom(rom)
         if players not in (1, 2, 3, 4):
             raise ValueError('Choisis entre 1 et 4 joueurs pour la N64.')
-        if cartridge.sha1 == GOLDENEYE_PAL_SHA1:
+        if cartridge.sha1 == GOLDENEYE_PAL_SHA1 and (N64_ENGINE / 'runtime' / 'ge007.pal.x86_64.exe').is_file():
             if players != 4:
                 raise ValueError('GoldenEye Europe utilise un portage particulier : choisis 4 joueurs ici, puis le nombre de participants dans le menu du jeu.')
             return build_goldeneye_pal(rom, name, output, icon, background, log)

@@ -2,7 +2,7 @@
 
 [English](FEATURES.en.md) · [Installation et versions d’essai](../README.md) · [Contribuer](../CONTRIBUTING.md)
 
-Ce guide décrit les sources du **29 novembre 2026**. PhantomStation réunit plusieurs moteurs de recompilation et portages dans une interface Windows français/anglais : **PlayStation, PlayStation 2, NES, Super Nintendo, Nintendo 64 et Dreamcast**. Vous fournissez vos propres images de jeux.
+Ce guide décrit les sources du **4 décembre 2026**. PhantomStation réunit plusieurs moteurs de recompilation et portages dans une interface Windows français/anglais : **PlayStation, PlayStation 2, NES, Super Nintendo, Nintendo 64 et Dreamcast**. Vous fournissez vos propres images de jeux.
 
 Le projet reste expérimental. Une compilation réussie, un écran de démarrage ou une courte partie ne prouvent pas qu’un jeu est jouable jusqu’à la fin. Les fonctions dépendent du moteur, du jeu et de sa révision. **Un ancien EXE conserve les fonctions et raccourcis de son moteur jusqu’à sa reconstruction** ; mettre à jour la bibliothèque ne reconstruit pas tous vos jeux.
 
@@ -62,6 +62,18 @@ Le dossier par défaut des programmes est `Documents\PhantomStation\Jeux`, organ
 Sur PS1, **Changer de page 1 à 16** concerne une banque de la carte par défaut : ce ne sont pas les douze emplacements de sauvegarde d’état. Les sauvegardes normales sur carte, les états rapides et l’historique Rewind sont trois fonctions différentes. D’anciens paquets peuvent demander une reconstruction pour accepter les cartes sélectionnées dans la bibliothèque.
 
 Depuis la bibliothèque, **Retour au compilateur** conserve la session ; **Retour au jeu** la réaffiche. **Quitter le jeu/Fermer le lanceur** demande une fermeture puis peut arrêter le groupe de programmes si la demande n’aboutit pas. Avec le frontend actuel, les fenêtres **Dreamcast restent séparées de Tk**, afin qu’un moteur figé ne partage pas sa file d’entrée avec l’interface. Cela ne corrige pas à lui seul un écran noir du jeu.
+
+## Manettes physiques et sons de démarrage
+
+Ouvre **Paramètres → Manettes et ports…**, sélectionne la console et affecte chaque joueur à **Automatique**, **Clavier**, **Aucun périphérique** ou une manette détectée. Les périphériques USB et Bluetooth sont listés ensemble lorsqu’ils sont reconnus par Windows et SDL. **Actualiser les manettes** relit la liste ; **Enregistrer** conserve un choix indépendant pour chaque console. Il s’applique au prochain lancement depuis la bibliothèque. Sans affectation enregistrée, les anciennes préférences du moteur restent utilisées.
+
+Les choix explicites sont réservés en premier. Le mode automatique utilise les manettes restantes sans attribuer le même périphérique à deux ports. Une manette explicitement choisie mais absente laisse son port vide ; elle ne se transforme pas en choix automatique. Un rebranchement peut rétablir l’affectation. Un changement USB/Bluetooth, de slot Windows ou d’ordre entre manettes identiques peut demander de refaire le choix. Un chemin comme `XInput#0` désigne un slot Windows et ne garantit pas une identité physique permanente. Deux modèles identiques sans chemin stable sont distingués par leur ordre parmi les mêmes GUID : contrôle les ports après leur reconnexion.
+
+La PS1 utilise un inventaire **SDL3**, distinct de l’inventaire SDL2 des autres parcours. Une détection PS1 indisponible est signalée ; elle ne sélectionne pas une manette provenant du mauvais inventaire. **Les jeux anciens doivent être reconstruits** pour intégrer ces routes natives. Ce choix n’ajoute pas de joueur, de multitap ou de multijoueur à un moteur ou à un jeu qui ne les prend pas en charge ; les affectations de touches restent propres au moteur.
+
+Les sons de démarrage d’origine sont **actifs par défaut**. La case dans les paramètres permet d’activer ou de désactiver leur lecture sans retirer les fichiers. Les anciens EXE autonomes conservent leur son intégré. Les fichiers audio gardent leurs conditions et leur provenance propres.
+
+Cette mise à jour concerne les sources ; le ZIP portable v1.0.10 reste antérieur. [État des vérifications et blocages connus](VALIDATION-2026-12-04.md).
 
 ## PlayStation (PS1)
 

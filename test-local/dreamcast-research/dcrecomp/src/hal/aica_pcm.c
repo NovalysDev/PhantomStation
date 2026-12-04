@@ -44,6 +44,8 @@ typedef struct {
 
 static Voie voies[CHANNELS];
 static unsigned g_mvol = 15, g_mono;
+static void (*g_external_source)(int16_t stereo[2]);
+void aica_pcm_set_external(void (*read_frame)(int16_t stereo[2])) { g_external_source = read_frame; }
 
 /* A short aggregate per 10 s helps distinguish input decoder clipping,
  * an overloaded mix and audio dropouts without recording voices. */
@@ -472,7 +474,7 @@ static int16_t limite(int64_t v) {
 
 static struct {
     int32_t temp[128], mems[32], mixs[16];
-    int16_t efreg[16];
+    int16_t efreg[16], exts[2];
     uint32_t mdec_ct;
 } g_dsp = { .mdec_ct = 1 };
 
@@ -540,7 +542,8 @@ static void dsp_pas(const uint32_t *r, uint8_t *ram) {
 
         if (ira <= 0x1F) inputs = g_dsp.mems[ira];
         else if (ira <= 0x2F) inputs = g_dsp.mixs[ira - 0x20] * 16;   /* MIXS : 20 bits */
-        else inputs = 0;                                              /* EXTS (CD audio) : absent */
+        else if (ira <= 0x31) inputs = (int32_t)g_dsp.exts[ira-0x30] * 256;
+        else inputs = 0;
 
         if (i1 & 0x40) g_dsp.mems[(i1 >> 1) & 0x1F] = memval[step & 3];   /* IWT */
 
@@ -607,6 +610,19 @@ void aica_pcm_mix(uint32_t *r, const uint8_t *ram, int16_t *out, size_t frames) 
       } }
     for (size_t i = 0; i < frames; ++i) {
         int64_t left = 0, right = 0;
+        int16_t external[2] = {0, 0};
+        if (g_external_source) g_external_source(external);
+        g_dsp.exts[0] = external[0]; g_dsp.exts[1] = external[1];
+        /* CD audio has two direct volume/pan registers, after the 16 DSP
+         * outputs. It also feeds the DSP EXTS inputs, before master volume. */
+        for (unsigned channel = 0; channel < 2; channel++) {
+            uint32_t route = r[DSP_SORTIES + 16 + channel];
+            unsigned level = (route >> 8) & 15u, pan = route & 31u;
+            int64_t full = ((int64_t)external[channel] * volume_lut[level]) >> 15;
+            int64_t side = (full * volume_lut[15u-(pan & 15u)]) >> 15;
+            if (pan & 0x10) { left += full; right += side; }
+            else { left += side; right += full; }
+        }
         if (dsp) memset(g_dsp.mixs, 0, sizeof g_dsp.mixs);
         if (g_trace_mix) memset(g_part, 0, sizeof g_part);
         for (int ch = 0; ch < CHANNELS; ++ch) {

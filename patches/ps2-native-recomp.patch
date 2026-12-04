@@ -1,8 +1,7 @@
 diff --git a/host/keymap.cpp b/host/keymap.cpp
-index 32fc9b7ee279920b969b4fb35eab23a23687839f..055792930c144fa0936b3e7f2a828f2da932a409 100644
 --- a/host/keymap.cpp
 +++ b/host/keymap.cpp
-@@ -140,7 +140,7 @@ std::string with_look(const std::string &file_text, int look) {
+@@ -140,7 +140,7 @@
  }
  
  bool is_reserved(int input) {
@@ -11,7 +10,7 @@ index 32fc9b7ee279920b969b4fb35eab23a23687839f..055792930c144fa0936b3e7f2a828f2d
  }
  
  Config defaults() {
-@@ -273,7 +273,7 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
+@@ -273,7 +273,7 @@
              if (!lookup(token, input)) {
                  bad("'" + token + "' is not a key or mouse button, that one is ignored");
              } else if (is_reserved(input)) {
@@ -20,7 +19,7 @@ index 32fc9b7ee279920b969b4fb35eab23a23687839f..055792930c144fa0936b3e7f2a828f2d
              } else if (std::find(inputs.begin(), inputs.end(), input) == inputs.end()) {
                  inputs.push_back(input);
              }
-@@ -308,7 +308,7 @@ std::string default_file_text() {
+@@ -308,7 +308,7 @@
          "# Keys are written the English way: Space, Enter, Esc, Tab, Left Shift, Left Ctrl, Backspace, Up, Down, A, B, 1, 2, ...\n"
          "# and mean the place on the keyboard, whatever is printed there: on a German keyboard 'Z' is the key labelled Y.\n"
          "# Mouse: Left Mouse, Right Mouse, Middle Mouse, Mouse X1 and Mouse X2 (the two side buttons), Wheel Up, Wheel Down.\n"
@@ -29,7 +28,7 @@ index 32fc9b7ee279920b969b4fb35eab23a23687839f..055792930c144fa0936b3e7f2a828f2d
          "# A line that cannot be read is ignored and written to the log (logs folder); the rest still works.\n"
          "\n";
      for (int a = 0; a < ActionCount; ++a) {
-@@ -355,7 +355,7 @@ std::string card_text(const Config &c) {
+@@ -355,7 +355,7 @@
      line("Select", list(c, Select));
      line("D-pad (menus)", list(c, DpadUp) + ", " + list(c, DpadDown) + ", " + list(c, DpadLeft) + ", " + list(c, DpadRight));
      line("L3, R3 (sticks pressed in)", list(c, L3) + ", " + list(c, R3));
@@ -38,8 +37,19 @@ index 32fc9b7ee279920b969b4fb35eab23a23687839f..055792930c144fa0936b3e7f2a828f2d
      t += "F2 picture look, now: " + std::string(look_name(c.look < 0 ? kDefaultLook : c.look)) + " (sharp + smooth edges, sharp, crisp, crisp + smooth edges, soft, soft + smooth edges)\n";
      t += "This card: F1 or " + list(c, Help) + ". On some laptops the F keys need Fn held down; the buttons below work without it.\n";
      return t;
+diff --git a/host/keymap.hpp b/host/keymap.hpp
+--- a/host/keymap.hpp
++++ b/host/keymap.hpp
+@@ -53,7 +53,7 @@
+ std::string input_name(int input);              // "Left Shift", "Left Mouse"
+ std::string default_file_text();                // keys.ini as written on the first start
+ std::string card_text(const Config &config);    // the lines of the F1 card
+-// the program's own keys cannot be given to the game: F1, F2, F5, F8, F9, F11
++// the program's own keys cannot be given to the game: F1, F2, F5, F8, F9, F11, F12
+ bool is_reserved(int input);
+ 
+ }  // namespace keymap
 diff --git a/host/pad_test.cpp b/host/pad_test.cpp
-index bed07ee0bd1f73b9dbb831c9296db7097d744d4e..00383262a550bb5523dc9ded9ed8ed858fd76845 100644
 --- a/host/pad_test.cpp
 +++ b/host/pad_test.cpp
 @@ -22,6 +22,8 @@
@@ -51,7 +61,7 @@ index bed07ee0bd1f73b9dbb831c9296db7097d744d4e..00383262a550bb5523dc9ded9ed8ed85
  namespace {
  
  int g_checks = 0, g_failed = 0;
-@@ -40,6 +42,7 @@ void check(bool ok, const char *format, ...) {
+@@ -40,6 +42,7 @@
  // One exchange with the controller in `port` (0 or 1) as the IOP's pad driver makes it: the command bytes go into the SIO2
  // FIFO and the same number of bytes comes back.
  std::vector<std::uint8_t> exchange(int port, std::vector<std::uint8_t> command) {
@@ -59,7 +69,7 @@ index bed07ee0bd1f73b9dbb831c9296db7097d744d4e..00383262a550bb5523dc9ded9ed8ed85
      namespace sio2 = ps2::iop::sio2;
      sio2::write(0x1F808268u, 0xCu);
      const auto n = static_cast<std::uint32_t>(command.size());
-@@ -312,6 +315,24 @@ int main() {
+@@ -312,6 +315,24 @@
          check(buttons(poll_state(0)) == 0 && poll_state(0)[1] == 0x79, "port 1 is not disturbed");
      }
  
@@ -84,11 +94,234 @@ index bed07ee0bd1f73b9dbb831c9296db7097d744d4e..00383262a550bb5523dc9ded9ed8ed85
      unplug(0);
      poll_input();
      std::printf("pad test: %d checks, %d failed\n", g_checks, g_failed);
+diff --git a/host/phantom_controller_selection.h b/host/phantom_controller_selection.h
+new file mode 100644
+--- /dev/null
++++ b/host/phantom_controller_selection.h
+@@ -0,0 +1,130 @@
++/* Shared physical-controller selection policy. C99 and C++ compatible.
++ * SDL adapters enumerate ALL joysticks before filtering supported devices:
++ * ordinal is the zero-based occurrence of a GUID in that complete list.
++ * A missing explicit device leaves its port empty; it never becomes auto. */
++#ifndef PHANTOM_CONTROLLER_SELECTION_H
++#define PHANTOM_CONTROLLER_SELECTION_H
++#include <limits.h>
++#include <string.h>
++
++typedef struct PhantomControllerDevice {
++    int index;
++    const char *path;
++    char guid[33];
++    int ordinal;
++    int instance;
++    int supported;
++} PhantomControllerDevice;
++
++enum PhantomControllerChoice {
++    PHANTOM_CONTROLLER_AUTO,
++    PHANTOM_CONTROLLER_NONE,
++    PHANTOM_CONTROLLER_KEYBOARD,
++    PHANTOM_CONTROLLER_EXPLICIT,
++    PHANTOM_CONTROLLER_INVALID
++};
++
++static inline int phantom_controller_hex(int c) {
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++    return -1;
++}
++
++static inline int phantom_controller_guid_token(const char *choice, int *ordinal) {
++    const char *p;
++    int i, value = 0;
++    if (!choice || strncmp(choice, "guid:", 5)) return 0;
++    p = choice + 5;
++    for (i = 0; i < 32; ++i)
++        if (!p[i] || phantom_controller_hex((unsigned char)p[i]) < 0) return 0;
++    if (p[32] != ':' || !p[33]) return 0;
++    for (p += 33; *p; ++p) {
++        if (*p < '0' || *p > '9' || value > (INT_MAX - (*p - '0')) / 10) return 0;
++        value = value * 10 + (*p - '0');
++    }
++    if (ordinal) *ordinal = value;
++    return 1;
++}
++
++static inline int phantom_controller_choice_kind(const char *choice) {
++    if (!choice || !choice[0] || !strcmp(choice, "auto")) return PHANTOM_CONTROLLER_AUTO;
++    if (!strcmp(choice, "none")) return PHANTOM_CONTROLLER_NONE;
++    if (!strcmp(choice, "keyboard")) return PHANTOM_CONTROLLER_KEYBOARD;
++    if ((!strncmp(choice, "path:", 5) && choice[5]) ||
++        phantom_controller_guid_token(choice, 0)) return PHANTOM_CONTROLLER_EXPLICIT;
++    return PHANTOM_CONTROLLER_INVALID;
++}
++
++static inline int phantom_controller_matches(const char *choice, const PhantomControllerDevice *device) {
++    int i, ordinal;
++    if (!device || !device->supported || !choice) return 0;
++    if (!strncmp(choice, "path:", 5))
++        return device->path && !strcmp(choice + 5, device->path);
++    if (!phantom_controller_guid_token(choice, &ordinal) || ordinal != device->ordinal) return 0;
++    for (i = 0; i < 32; ++i)
++        if (!device->guid[i] || phantom_controller_hex((unsigned char)choice[i + 5]) !=
++            phantom_controller_hex((unsigned char)device->guid[i])) return 0;
++    return device->guid[32] == '\0';
++}
++
++static inline int phantom_controller_claimed(const int *selected, int ports, int index) {
++    int p;
++    for (p = 0; p < ports; ++p) if (selected[p] == index) return 1;
++    return 0;
++}
++
++static inline void phantom_controller_resolve(
++        const char *const *choices, int ports,
++        const PhantomControllerDevice *devices, int count,
++        const int *current_instances, int *selected_indices) {
++    int p, d;
++    if (!selected_indices || ports < 0) return;
++    for (p = 0; p < ports; ++p) selected_indices[p] = -1;
++    if (!devices || count <= 0) return;
++    /* Reserve explicit choices before any automatic allocation. */
++    for (p = 0; p < ports; ++p) {
++        const char *choice = choices ? choices[p] : 0;
++        if (phantom_controller_choice_kind(choice) != PHANTOM_CONTROLLER_EXPLICIT) continue;
++        for (d = 0; d < count; ++d)
++            if (devices[d].index >= 0 && phantom_controller_matches(choice, &devices[d]) &&
++                !phantom_controller_claimed(selected_indices, ports, devices[d].index)) {
++                selected_indices[p] = devices[d].index;
++                break;
++            }
++    }
++    /* Preserve every surviving auto assignment before filling empty ports. */
++    if (current_instances) for (p = 0; p < ports; ++p) {
++        if (phantom_controller_choice_kind(choices ? choices[p] : 0) != PHANTOM_CONTROLLER_AUTO ||
++            current_instances[p] < 0) continue;
++        for (d = 0; d < count; ++d)
++            if (devices[d].supported && devices[d].index >= 0 &&
++                devices[d].instance == current_instances[p] &&
++                !phantom_controller_claimed(selected_indices, ports, devices[d].index)) {
++                selected_indices[p] = devices[d].index;
++                break;
++            }
++    }
++    for (p = 0; p < ports; ++p) {
++        if (selected_indices[p] >= 0 ||
++            phantom_controller_choice_kind(choices ? choices[p] : 0) != PHANTOM_CONTROLLER_AUTO) continue;
++        for (d = 0; d < count; ++d)
++            if (devices[d].supported && devices[d].index >= 0 &&
++                !phantom_controller_claimed(selected_indices, ports, devices[d].index)) {
++                selected_indices[p] = devices[d].index;
++                break;
++            }
++    }
++}
++
++static inline int phantom_controller_keyboard_allowed(const char *const *choices, int ports, int port) {
++    int p, kind;
++    if (port < 0 || port >= ports) return 0;
++    kind = phantom_controller_choice_kind(choices ? choices[port] : 0);
++    if (kind != PHANTOM_CONTROLLER_KEYBOARD && !(port == 0 && kind == PHANTOM_CONTROLLER_AUTO)) return 0;
++    for (p = 0; p < ports; ++p)
++        if (p != port && phantom_controller_choice_kind(choices ? choices[p] : 0) == PHANTOM_CONTROLLER_KEYBOARD &&
++            (kind == PHANTOM_CONTROLLER_AUTO || p < port)) return 0;
++    return 1;
++}
++#endif
+diff --git a/host/phantom_ps2_controllers.hpp b/host/phantom_ps2_controllers.hpp
+new file mode 100644
+--- /dev/null
++++ b/host/phantom_ps2_controllers.hpp
+@@ -0,0 +1,68 @@
++/* The window owns the handles; this adapter only applies explicit app routes. */
++#pragma once
++#include "phantom_controller_selection.h"
++
++static bool phantom_pad_choices(const char **choices, std::string *storage) {
++    bool configured = false;
++    for (int p = 0; p < 2; ++p) {
++        const char *value = SDL_getenv(p ? "PHANTOM_CONTROLLER_P2" : "PHANTOM_CONTROLLER_P1");
++        configured = configured || value != nullptr;
++        if (value) storage[p] = value; // SDL2/Windows reuses its getenv buffer.
++        choices[p] = value ? storage[p].c_str() : nullptr;
++    }
++    return configured;
++}
++
++static bool phantom_refresh_selected_pads() {
++    const char *choices[2];
++    std::string storage[2];
++    if (!phantom_pad_choices(choices, storage)) return false;
++    const char *limit = SDL_getenv("PHANTOM_MAX_PLAYERS");
++    if (limit && !std::strcmp(limit, "1")) choices[1] = "none";
++    const char *test_only = SDL_getenv("PHANTOM_TEST_VIRTUAL_ONLY");
++    const bool virtual_only = test_only && !std::strcmp(test_only, "1");
++    std::vector<PhantomControllerDevice> devices;
++    const int count = SDL_NumJoysticks();
++    devices.reserve(count > 0 ? count : 0);
++    for (int i = 0; i < count; ++i) {
++        PhantomControllerDevice device{};
++        device.index = i;
++        device.instance = static_cast<int>(SDL_JoystickGetDeviceInstanceID(i));
++#if SDL_VERSION_ATLEAST(2, 24, 0)
++        device.path = SDL_JoystickPathForIndex(i);
++#endif
++        SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(i), device.guid, sizeof(device.guid));
++        for (const auto &earlier : devices)
++            if (!std::strcmp(earlier.guid, device.guid)) ++device.ordinal;
++        device.supported = SDL_IsGameController(i) &&
++            !(virtual_only && !SDL_JoystickIsVirtual(i));
++        devices.push_back(device);
++    }
++    int current[2], selected[2];
++    for (int p = 0; p < 2; ++p)
++        current[p] = g_pads[p] && SDL_GameControllerGetAttached(g_pads[p])
++            ? static_cast<int>(SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pads[p]))) : -1;
++    phantom_controller_resolve(choices, 2, devices.data(), count, current, selected);
++    for (int p = 0; p < 2; ++p) {
++        if (g_pads[p] && (selected[p] < 0 || current[p] < 0 ||
++            current[p] != static_cast<int>(SDL_JoystickGetDeviceInstanceID(selected[p])))) {
++            SDL_GameControllerClose(g_pads[p]);
++            g_pads[p] = nullptr;
++        }
++    }
++    for (int p = 0; p < 2; ++p) {
++        if (selected[p] < 0 || g_pads[p]) continue;
++        g_pads[p] = SDL_GameControllerOpen(selected[p]);
++        if (g_pads[p]) std::fprintf(stderr, "[pad] selected %s in port %d\n", or_unknown(SDL_GameControllerName(g_pads[p])), p + 1);
++    }
++    return true;
++}
++
++static bool phantom_pad_keyboard_allowed(int port) {
++    const char *choices[2];
++    std::string storage[2];
++    if (!phantom_pad_choices(choices, storage)) return port == 0;
++    const char *limit = SDL_getenv("PHANTOM_MAX_PLAYERS");
++    if (limit && !std::strcmp(limit, "1")) choices[1] = "none";
++    return phantom_controller_keyboard_allowed(choices, 2, port) != 0;
++}
 diff --git a/host/window.cpp b/host/window.cpp
-index b9d4aba3afa66edac09f8953464a4303d0678be8..0621f688e722af4a429b0283370cc359aceab650 100644
 --- a/host/window.cpp
 +++ b/host/window.cpp
-@@ -129,9 +129,11 @@ std::atomic<int> g_beep_request{0};
+@@ -38,6 +38,7 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <string>
+ #include <thread>
+ #include <vector>
+@@ -47,6 +48,7 @@
+ #include "ps2/os.hpp"
+ #include "ps2/video.hpp"
+ #include "stretch.hpp"
++#include "phantom_controller_selection.h"
+ 
+ namespace {
+ 
+@@ -129,9 +131,11 @@
  bool g_beep_on = true;
  
  void refresh_title() {
@@ -103,10 +336,15 @@ index b9d4aba3afa66edac09f8953464a4303d0678be8..0621f688e722af4a429b0283370cc359
      SDL_SetWindowTitle(g_window, title.c_str());
  }
  
-@@ -244,10 +246,14 @@ const char *or_unknown(const char *name) { return name ? name : "a controller";
+@@ -242,12 +246,19 @@
  
+ const char *or_unknown(const char *name) { return name ? name : "a controller"; }
+ 
++#include "phantom_ps2_controllers.hpp"
++
  // a new controller takes the first free port, the second one plugs in player 2
  void open_pad(int device) {
++    if (phantom_refresh_selected_pads()) return;
 +    const char *test_only = std::getenv("PHANTOM_TEST_VIRTUAL_ONLY");
 +    if (test_only && std::string(test_only) == "1" && !SDL_JoystickIsVirtual(device)) return;
      const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(device);
@@ -119,7 +357,38 @@ index b9d4aba3afa66edac09f8953464a4303d0678be8..0621f688e722af4a429b0283370cc359
          if (!g_pads[port]) {
              g_pads[port] = SDL_GameControllerOpen(device);
              if (g_pads[port]) std::fprintf(stderr, "[pad] %s (%s) in port %d\n", or_unknown(SDL_GameControllerName(g_pads[port])), pad_kind(g_pads[port]), port + 1);
-@@ -836,12 +842,14 @@ void poll() {
+@@ -265,6 +276,7 @@
+         SDL_GameControllerClose(pad);
+         pad = nullptr;
+     }
++    phantom_refresh_selected_pads();
+ }
+ 
+ // --- PS2_PAD_SCRIPT: virtual controllers, to test without hardware ---
+@@ -707,15 +719,19 @@
+ 
+ void poll_port(int port) {
+     static bool plugged[2] = {};
++    static bool known[2] = {};
+     SDL_GameController *pad = g_pads[port];
+-    if (port > 0 && plugged[port] != (pad != nullptr)) {
+-        plugged[port] = pad != nullptr;
++    const bool keyboard = phantom_pad_keyboard_allowed(port);
++    const bool connected = keyboard || pad != nullptr;
++    if (!known[port] || plugged[port] != connected) {
++        known[port] = true;
++        plugged[port] = connected;
+         ps2::set_pad_connected(port, plugged[port]);
+     }
+     std::uint16_t pressed = 0;
+     std::uint8_t l2 = 0xFF, r2 = 0xFF;
+     std::uint8_t lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
+-    if (port == 0) read_keyboard(pressed, lx, ly, rx, ry);
++    if (keyboard) read_keyboard(pressed, lx, ly, rx, ry);
+     if (pad) {
+         for (const PadBinding &b : kPadButtons)
+             if (SDL_GameControllerGetButton(pad, b.button)) pressed |= b.mask;
+@@ -836,12 +852,14 @@
              ps2::flush_memory_card();  // right away: a save made a moment ago must not wait for the emulation to wind down
              ps2::halt("window closed");
          }
@@ -136,10 +405,9 @@ index b9d4aba3afa66edac09f8953464a4303d0678be8..0621f688e722af4a429b0283370cc359
              if (e.key.keysym.scancode == SDL_SCANCODE_F1 || std::find(help.begin(), help.end(), static_cast<int>(e.key.keysym.scancode)) != help.end())
                  show_key_card((std::string("key ") + SDL_GetScancodeName(e.key.keysym.scancode) + " went down").c_str());
 diff --git a/runtime/include/ps2/system.hpp b/runtime/include/ps2/system.hpp
-index 628497e9b88297d692717907787a924d563b900c..f7503f24466c852227d3c2cb6b97ad6c65a17198 100644
 --- a/runtime/include/ps2/system.hpp
 +++ b/runtime/include/ps2/system.hpp
-@@ -151,6 +151,7 @@ bool copy_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uin
+@@ -151,6 +151,7 @@
  bool parse_press(const std::string &spec, Press &press);
  bool parse_axis(const std::string &spec, AxisPress &press);
  bool load_patches(const std::string &path);
@@ -148,10 +416,9 @@ index 628497e9b88297d692717907787a924d563b900c..f7503f24466c852227d3c2cb6b97ad6c
  void browser_yield();
  std::uint64_t frames_run();
 diff --git a/runtime/src/iop/sio2.cpp b/runtime/src/iop/sio2.cpp
-index e81fba4c570735fedc4e1133b7c8b73e6a26fb03..24c68957b389ec4e6cafdfec03774a89db6fd6db 100644
 --- a/runtime/src/iop/sio2.cpp
 +++ b/runtime/src/iop/sio2.cpp
-@@ -86,6 +86,7 @@ Pad g_pads[2];
+@@ -86,6 +86,7 @@
  bool g_plugged[2] = {true, false};
  Feel g_feel[2];
  Card g_card;
@@ -159,7 +426,7 @@ index e81fba4c570735fedc4e1133b7c8b73e6a26fb03..24c68957b389ec4e6cafdfec03774a89
  Dma g_dma[2];
  
  void no_device() { g_stat |= 0xC000u | (0x10000u << (g_index & 15u)); }
-@@ -284,12 +285,10 @@ CardFile read_card_file(const std::string &file, std::vector<std::uint8_t> &data
+@@ -284,12 +285,10 @@
  // A card file that is there but cannot be used is never taken as a blank card: the game would offer to format it, and the
  // formatted card would then be written over the file and the saves in it would be gone. Such a file is left exactly as it is,
  // and the run uses a fresh card beside it ("<name>.fresh.ps2", loaded if an earlier run made it), so the game can still save.
@@ -174,7 +441,7 @@ index e81fba4c570735fedc4e1133b7c8b73e6a26fb03..24c68957b389ec4e6cafdfec03774a89
      const std::string fresh = beside(named, "fresh");
      std::vector<std::uint8_t> data;
      std::string why;
-@@ -301,7 +300,7 @@ void load_card() {
+@@ -301,7 +300,7 @@
          c.file = fresh;
          got = read_card_file(fresh, data, why);
          if (got == CardFile::bad) {
@@ -183,21 +450,23 @@ index e81fba4c570735fedc4e1133b7c8b73e6a26fb03..24c68957b389ec4e6cafdfec03774a89
              return;
          }
      } else if (exists(fresh)) {
-@@ -315,11 +314,10 @@ void load_card() {
+@@ -315,11 +314,10 @@
      if (got == CardFile::good) c.data.swap(data);
      else c.data.assign(kCardBytes, 0xFF);
      c.present = true;
 -    std::fprintf(stderr, "[mc] card in slot 1: %s%s\n", c.file.c_str(), got == CardFile::missing ? " (new, unformatted)" : "");
-+    std::fprintf(stderr, "[mc] card in slot %d: %s%s\n", slot, c.file.c_str(), got == CardFile::missing ? " (new, unformatted)" : "");
- }
- 
+-}
+-
 -void memory_card(std::size_t at, std::uint32_t out_size) {
 -    Card &c = g_card;
++    std::fprintf(stderr, "[mc] card in slot %d: %s%s\n", slot, c.file.c_str(), got == CardFile::missing ? " (new, unformatted)" : "");
++}
++
 +void memory_card(Card &c, std::size_t at, std::uint32_t out_size) {
      std::lock_guard<std::mutex> hold(c.lock);
      const std::vector<std::uint8_t> in(g_in.begin(), g_in.end());
      if (!c.present || in.size() < 2 || in[0] != 0x81) {
-@@ -420,7 +418,7 @@ void process() {
+@@ -420,7 +418,7 @@
      for (std::uint32_t i = 0; i < out_size; ++i) g_out.push_back(0xFF);
      if (g_index == 0) g_stat = 0x1100u;
      const std::uint32_t device = g_ctrl2[port];
@@ -206,7 +475,7 @@ index e81fba4c570735fedc4e1133b7c8b73e6a26fb03..24c68957b389ec4e6cafdfec03774a89
      else if (device == 0x5FFFFu || device == 0x00030064u || port >= 2) no_device();
      else controller(port, at, out_size);
      g_in.clear();
-@@ -475,7 +473,8 @@ void reset() {
+@@ -475,7 +473,8 @@
          f.rumble.store(0);
      }
      g_dma[0] = g_dma[1] = Dma{};
@@ -216,7 +485,7 @@ index e81fba4c570735fedc4e1133b7c8b73e6a26fb03..24c68957b389ec4e6cafdfec03774a89
  }
  
  namespace {
-@@ -516,8 +515,7 @@ void test_hook(Card &c) {
+@@ -516,8 +515,7 @@
  // Writes the card file if the game changed the card since the last write. In a hurry (Ctrl+C, the console or terminal closing)
  // the card lock is waited for only a moment; a card command that still holds it is in the middle of changing a page, so then
  // the file is not written at all and keeps the last whole card.
@@ -226,7 +495,7 @@ index e81fba4c570735fedc4e1133b7c8b73e6a26fb03..24c68957b389ec4e6cafdfec03774a89
      if (!c.present || !c.dirty || c.file.empty()) return;
      std::unique_lock<std::mutex> hold(c.lock, std::defer_lock);
      if (!hurry) hold.lock();
-@@ -544,23 +542,25 @@ void write_card(bool hurry) {
+@@ -544,22 +542,24 @@
  
  // every frame: the file is written 50 frames after the card was last changed (a game writes it in many small steps)
  void flush_cards() {
@@ -253,12 +522,11 @@ index e81fba4c570735fedc4e1133b7c8b73e6a26fb03..24c68957b389ec4e6cafdfec03774a89
          c.reported = used;
          std::fprintf(stderr, "[mc] card use so far: %llu page reads, %llu page writes, %llu block erases\n", static_cast<unsigned long long>(c.reads),
                       static_cast<unsigned long long>(c.writes), static_cast<unsigned long long>(c.erases));
-     }
 +    }
+     }
  }
  
- // After a crash. The card file is written 50 frames (under a second) after the game's last card write, so a card that changed
-@@ -570,8 +570,7 @@ void flush_cards_now(bool hurry) {
+@@ -570,8 +570,7 @@
  // middle of a page), and nothing is written without it. Nothing is printed here (the crashed thread may hold the lock of stderr):
  // returns 0 when the card had not changed, 1 when the copy was written (`where` is its name), 2 when the card was busy, 3 when
  // the copy could not be written.
@@ -268,20 +536,20 @@ index e81fba4c570735fedc4e1133b7c8b73e6a26fb03..24c68957b389ec4e6cafdfec03774a89
      if (!c.present || !c.dirty || c.crash_file.empty()) return 0;
      std::unique_lock<std::mutex> hold(c.lock, std::defer_lock);
      for (int i = 0; i < 100 && !hold.try_lock(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-@@ -581,6 +580,12 @@ int save_card_after_crash(const char **where) {
+@@ -579,6 +578,12 @@
+     if (!os::replace_file(c.crash_file, c.data.data(), c.data.size())) return 3;
+     if (where) *where = c.crash_file.c_str();
      return 1;
- }
- 
++}
++
 +int save_card_after_crash(const char **where) {
 +    const int first = save_one_card_after_crash(g_card, where);
 +    const int second = save_one_card_after_crash(g_card2, first == 1 ? nullptr : where);
 +    return (first == 3 || second == 3) ? 3 : (first == 2 || second == 2) ? 2 : (first == 1 || second == 1) ? 1 : 0;
-+}
-+
+ }
+ 
  // A copy of the card as the game sees it now: the file is written 50 frames after a change, so it can be behind. With wait false the
- // card is given up after a moment when a card command holds it (the report of a hanging game must not hang too).
- bool card_image(std::vector<std::uint8_t> &out, bool wait) {
-@@ -693,6 +698,13 @@ void state(ps2::state::Stream &s) {
+@@ -693,6 +698,13 @@
      s.pod(g_dma);
      s.size(g_card.address);
      s.pod(g_card.term);
@@ -296,10 +564,9 @@ index e81fba4c570735fedc4e1133b7c8b73e6a26fb03..24c68957b389ec4e6cafdfec03774a89
  
  }
 diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
-index 291555af014bb9c7c85ed5a310b59b59503481c0..dd5a8e923ce0bc030f7842e2e71d562d56bec88d 100644
 --- a/runtime/src/system.cpp
 +++ b/runtime/src/system.cpp
-@@ -54,6 +54,13 @@ namespace ps2 {
+@@ -54,6 +54,13 @@
  
  Cpu g_cpu;
  Options g_options;
@@ -313,7 +580,7 @@ index 291555af014bb9c7c85ed5a310b59b59503481c0..dd5a8e923ce0bc030f7842e2e71d562d
  
  // What the game's controller port gets: the pad state of one port as the host tells it. The host (window thread) writes g_pad_in at any
  // time; the emulation takes it over once per frame (latch_pads), so a run is the same however the host's timing falls. The recording
-@@ -228,6 +235,7 @@ void time_frames() {
+@@ -228,6 +235,7 @@
  }
  
  void apply_patches(bool boot) {
@@ -321,7 +588,7 @@ index 291555af014bb9c7c85ed5a310b59b59503481c0..dd5a8e923ce0bc030f7842e2e71d562d
      for (const Patch &p : g_options.patches) {
          if (boot ? p.place == 1 : p.place == 0) continue;
          switch (p.bytes) {
-@@ -325,6 +333,9 @@ void idle(Cpu &c) {
+@@ -325,6 +333,9 @@
  
  }
  
@@ -331,7 +598,7 @@ index 291555af014bb9c7c85ed5a310b59b59503481c0..dd5a8e923ce0bc030f7842e2e71d562d
  void save_context(const Cpu &c, ThreadContext &t) {
      std::memcpy(t.r, c.r, sizeof t.r);
      t.hi = c.hi;
-@@ -403,7 +414,7 @@ std::uint32_t video_options() { return g_video_options.load(std::memory_order_re
+@@ -403,7 +414,7 @@
  namespace {
  
  constexpr char kStateMagic[8] = {'P', 'S', '2', 'S', 'T', 'A', 'T', 'E'};
@@ -340,7 +607,7 @@ index 291555af014bb9c7c85ed5a310b59b59503481c0..dd5a8e923ce0bc030f7842e2e71d562d
  
  std::function<void()> event_action(int id, std::uint64_t at) {
      if (id == hw::kEventVblank) return vblank;
-@@ -430,8 +441,8 @@ void machine_state(state::Stream &s) {
+@@ -430,8 +441,8 @@
      if (std::memcmp(magic, kStateMagic, sizeof magic) != 0) throw std::runtime_error("not a state file");
      // Our version 4 differs from upstream's 4 (Cpu and thread layouts); 5 adds upstream's waiting HLE RPC replies; 6 adds the disc stream
      // of the IOP (sceCdSt*, where it is and whether it runs), so a state saved while a film or a music stream plays goes on streaming;
@@ -353,7 +620,6 @@ index 291555af014bb9c7c85ed5a310b59b59503481c0..dd5a8e923ce0bc030f7842e2e71d562d
      s.pod(g_cpu);
 diff --git a/scripts/learn_cache.py b/scripts/learn_cache.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..2b840bddda93d8aebb44018a9a84e4999def99da
 --- /dev/null
 +++ b/scripts/learn_cache.py
 @@ -0,0 +1,111 @@
@@ -469,10 +735,9 @@ index 0000000000000000000000000000000000000000..2b840bddda93d8aebb44018a9a84e499
 +if __name__ == '__main__':
 +    main(sys.argv[1:])
 diff --git a/scripts/port.sh b/scripts/port.sh
-index e68a5ae6a0bf44f051188975efbcd0ce7ee92523..e26d80cb4bd90fdf07b768da2d86c39b3acd6265 100644
 --- a/scripts/port.sh
 +++ b/scripts/port.sh
-@@ -33,6 +33,10 @@ options:
+@@ -33,6 +33,10 @@
    --widescreen       tell the game the TV is 16:9 and show the picture that
                       shape; the exploring runs and the line to play with get it
                       too, and a patch section made for a 16:9 screen turns it on
@@ -483,12 +748,11 @@ index e68a5ae6a0bf44f051188975efbcd0ce7ee92523..e26d80cb4bd90fdf07b768da2d86c39b
  EOF
  }
  
-@@ -171,8 +175,16 @@ fi
+@@ -171,8 +175,16 @@
  
  translate() { "$tools/eerecomp" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${toggles[@]}" --out "$generated" | tail -1; }
  
--echo "== [3/6] machine code to C++"
- touch "$game/entries.txt"
++touch "$game/entries.txt"
 +# PS2_LEARN_CACHE=<folder>: what earlier ports of this disc explored and what playing their builds met, kept by the boot
 +# program's SHA-1 (scripts/learn_cache.py). A port that starts from it explores only what is still unknown.
 +learned=
@@ -497,11 +761,12 @@ index e68a5ae6a0bf44f051188975efbcd0ce7ee92523..e26d80cb4bd90fdf07b768da2d86c39b
 +  "${py[@]}" -I "$here/learn_cache.py" restore "$learned" "$game"
 +fi
 +
-+echo "== [3/6] machine code to C++"
+ echo "== [3/6] machine code to C++"
+-touch "$game/entries.txt"
  translate
  
  ninja_jobs=
-@@ -231,6 +243,7 @@ EOF
+@@ -231,6 +243,7 @@
  else
    echo "skipped"
  fi
@@ -510,7 +775,6 @@ index e68a5ae6a0bf44f051188975efbcd0ce7ee92523..e26d80cb4bd90fdf07b768da2d86c39b
  echo "== [5/6] vector unit programs"
  if compgen -G "$game/vu1/*.bin" > /dev/null; then
 diff --git a/tests/save_files.cpp b/tests/save_files.cpp
-index 505ebec0af87312d86e2822be7dfb8de30f668b2..35497b25bf970111565e6f51f634acd8b2ecb2ea 100644
 --- a/tests/save_files.cpp
 +++ b/tests/save_files.cpp
 @@ -5,6 +5,7 @@
@@ -521,7 +785,7 @@ index 505ebec0af87312d86e2822be7dfb8de30f668b2..35497b25bf970111565e6f51f634acd8
  #include "ps2/system.hpp"
  
  #include <cstdio>
-@@ -92,6 +93,32 @@ int child(const char *mode, const fs::path &p) {
+@@ -92,6 +93,32 @@
  // as if the game had saved, then end the run the usual way (the card file is written) or as after a crash.
  int run_child(const std::string &mode, const std::string &card) {
      ps2::g_options.memcard_path = card;
@@ -554,7 +818,7 @@ index 505ebec0af87312d86e2822be7dfb8de30f668b2..35497b25bf970111565e6f51f634acd8
      ps2::os::set_env("PS2_TEST_CARD_DIRTY", "0");
      if (mode == "cut-card" || mode == "cut-file") ps2::os::set_env("PS2_TEST_CUT_BEFORE_RENAME", "1");
      if (mode == "cut-file") {
-@@ -125,6 +152,20 @@ void bad_card(const char *what, const Bytes &content) {
+@@ -125,6 +152,20 @@
  }
  
  void card_cases() {

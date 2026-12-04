@@ -1,6 +1,7 @@
 """Construction et emballage expérimental d'un jeu PS2 dans PhantomStation."""
-import base64, hashlib, io, json, os, re, shutil, struct, subprocess, tempfile, threading, time, tomllib, urllib.parse, urllib.request, uuid, zipfile
+import base64, hashlib, io, json, os, re, shutil, struct, subprocess, tempfile, threading, time, tomllib, urllib.parse, urllib.request, uuid, wave, zipfile
 from pathlib import Path
+import phantom_startup_sound as startup_audio
 from PIL import Image
 from emballer import _decode_cover
 
@@ -337,12 +338,12 @@ def find_ps2_codes(serial, elf, log):
     return unique, sources
 
 
-def build_stub(icon, output, temp, background=None):
+def build_stub(icon, output, temp, background=None, startup_sound=None):
     from phantom_intro import visible_ps2_logo
     visible_logo = temp / 'logo-ps2-lisible.png'
     with Image.open(BASE / 'assets/logo-ps2.png') as logo:
         visible_ps2_logo(logo).save(visible_logo)
-    ps2_sound = BASE / 'assets/son-demarrage-ps2.wav'
+    ps2_sound = Path(startup_sound) if startup_sound is not None else startup_audio.sound_path('PS2')
     if not ps2_sound.is_file():
         raise RuntimeError('Son de démarrage PS2 introuvable. Sélectionne un fichier WAV PS2 dans le compilateur.')
     original = (BASE / 'unique_launcher.cs').read_text(encoding='utf-8-sig')
@@ -446,21 +447,34 @@ try { $s.CopyTo($f) } finally { $f.Dispose(); $s.Dispose() }'''
                         if (candidate.stat().st_size < background.stat().st_size and
                                 ImageChops.difference(original.convert('RGBA'), optimized.convert('RGBA')).getbbox() is None):
                             background = candidate
+        # A second compiler process can change the personal WAV while this
+        # launcher is prepared. Hash and embed one immutable, validated snapshot,
+        # never a later re-read of the preference or replaceable source path.
+        audio_snapshot = work / 'son-demarrage.wav'
+        with startup_audio.sound_path(platform).open('rb') as sound:
+            audio_bytes = sound.read(startup_audio.MAX_BYTES + 1)
+        if len(audio_bytes) > startup_audio.MAX_BYTES:
+            raise ValueError('Le son de démarrage dépasse 10 Mo.')
+        audio_snapshot.write_bytes(audio_bytes)
+        try:
+            startup_audio._validate(audio_snapshot)
+        except (wave.Error, EOFError) as exc:
+            raise ValueError('Le son de démarrage a changé ou est invalide.') from exc
         digest = hashlib.sha256()
         digest.update(b'compact-v1' if compact else b'ordinary-v1')
         if dc_profile is not None: digest.update(dc_profile.encode('ascii'))
-        inputs = [old_stub, icon, BASE/'unique_launcher.cs', BASE/'phantom_ps2.py', BASE/'emballer.py']
+        inputs = [old_stub, icon, BASE/'unique_launcher.cs', BASE/'phantom_ps2.py', BASE/'emballer.py', BASE/'phantom_startup_sound.py']
         if platform == 'PS2':
             inputs += [BASE/'phantom_ps2_launcher.cs', BASE/'phantom_ps2_settings.cs',
-                       BASE/'phantom_embedded_game.cs', BASE/'assets/logo-ps2.png', BASE/'assets/son-demarrage-ps2.wav']
+                       BASE/'phantom_embedded_game.cs', BASE/'assets/logo-ps2.png', audio_snapshot]
         elif platform in ('NES', 'SNES', 'N64'):
             inputs += [BASE/'phantom_nintendo.py', BASE/'phantom_nintendo_launcher.cs', BASE/'phantom_goldeneye_profile.cs', BASE/'phantom_embedded_game.cs',
-                       BASE/'assets'/('logo-' + platform.lower() + '.png'), BASE/'assets'/('son-demarrage-' + platform.lower() + '.wav')]
+                       BASE/'assets'/('logo-' + platform.lower() + '.png'), audio_snapshot]
         elif platform == 'DC':
             inputs += [BASE/'phantom_dreamcast.py', BASE/'phantom_dreamcast_launcher.cs', BASE/'phantom_dreamcast_vmu.cs', BASE/'phantom_embedded_game.cs',
-                       BASE/'assets/logo-dreamcast.png', BASE/'assets/son-demarrage-dreamcast.wav']
+                       BASE/'assets/logo-dreamcast.png', audio_snapshot]
         else:
-            inputs += [BASE/'assets/playstation-logo.png', BASE/'assets/son-demarrage.wav']
+            inputs += [BASE/'assets/playstation-logo.png', audio_snapshot]
         for item in inputs:
             with item.open('rb') as stream: digest.update(hashlib.file_digest(stream, 'sha256').digest())
         cache = Path(os.environ.get('LOCALAPPDATA', Path.home()/'AppData/Local')) / 'PhantomStation' / 'Lanceurs-compatibles'
@@ -469,18 +483,18 @@ try { $s.CopyTo($f) } finally { $f.Dispose(); $s.Dispose() }'''
         if not launcher.is_file():
             built = work / 'lanceur.exe'
             if platform == 'PS2':
-                build_stub(icon, built, work, background)
+                build_stub(icon, built, work, background, startup_sound=audio_snapshot)
             elif platform in ('NES', 'SNES', 'N64'):
                 from phantom_nintendo import build_nintendo_stub
-                build_nintendo_stub(platform, icon, built, work, background)
+                build_nintendo_stub(platform, icon, built, work, background, startup_sound=audio_snapshot)
             elif platform == 'DC':
-                from phantom_dreamcast import build_stub
-                build_stub(icon, built, work, background,
+                from phantom_dreamcast import build_stub as build_dreamcast_stub
+                build_dreamcast_stub(icon, built, work, background,
                            generic=dc_profile != 'crazy_taxi_pal',
-                           house=dc_profile == 'house_pal_experimental')
+                           house=dc_profile == 'house_pal_experimental', startup_sound=audio_snapshot)
             else:
                 from emballer import _build_stub
-                _build_stub(icon, built, background)
+                _build_stub(icon, built, background, startup_sound=audio_snapshot)
             temporary = cache / (launcher.name + '.' + uuid.uuid4().hex + '.tmp')
             try:
                 shutil.copyfile(built, temporary)

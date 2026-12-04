@@ -3,6 +3,8 @@ import ctypes
 from ctypes import wintypes
 import os
 import subprocess
+import _winapi
+import threading
 import uuid
 import zipfile
 import tkinter as tk
@@ -41,6 +43,8 @@ kernel32.SetInformationJobObject.argtypes = (HANDLE, ctypes.c_int, ctypes.c_void
 kernel32.SetInformationJobObject.restype = wintypes.BOOL
 kernel32.TerminateJobObject.argtypes = (HANDLE, wintypes.UINT)
 kernel32.TerminateJobObject.restype = wintypes.BOOL
+kernel32.ResumeThread.argtypes = (HANDLE,)
+kernel32.ResumeThread.restype = wintypes.DWORD
 
 
 class _LimitesDeBase(ctypes.Structure):
@@ -65,6 +69,85 @@ def _fermer_avec_phantomstation(job):
 
 # Un jeu qui n'a pas quitté après « Quitter le jeu » est arrêté de force.
 DELAI_FERMETURE_FORCEE = 6.0
+
+
+class _GameProcess:
+    """Le processus du lanceur, sans tubes ; les handles restent possédés ici."""
+    def __init__(self, handle, pid, args):
+        self._handle, self.pid, self.args = handle, pid, args
+        self.returncode = None
+
+    def poll(self):
+        if self.returncode is None:
+            if self._handle is None:
+                raise ValueError('Le suivi du processus est fermé.')
+            if _winapi.WaitForSingleObject(self._handle, 0) == _winapi.WAIT_OBJECT_0:
+                self.returncode = _winapi.GetExitCodeProcess(self._handle)
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            if self._handle is None:
+                raise ValueError('Le suivi du processus est fermé.')
+            delay = _winapi.INFINITE if timeout is None else max(0, int(timeout * 1000))
+            if _winapi.WaitForSingleObject(self._handle, delay) == _winapi.WAIT_TIMEOUT:
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            self.returncode = _winapi.GetExitCodeProcess(self._handle)
+        return self.returncode
+
+    def terminate(self):
+        if self.poll() is None:
+            try:
+                _winapi.TerminateProcess(self._handle, 1)
+            except PermissionError:
+                if self.poll() is None:
+                    raise
+
+    kill = terminate
+
+    def close(self):
+        if self._handle is not None:
+            handle, self._handle = self._handle, None
+            _winapi.CloseHandle(handle)
+
+    def __del__(self, _close=_winapi.CloseHandle):
+        handle = getattr(self, '_handle', None)
+        if handle is not None:
+            self._handle = None
+            _close(handle)
+
+
+def _launch_in_job(command, cwd, environment, job, creationflags=0):
+    """Rattacher le lanceur avant sa première instruction et tout enfant.
+
+    Popen ferme le handle du thread initial avant de rendre la main. Utiliser
+    ici la même API CreateProcess de CPython le garde jusqu'à ResumeThread.
+    Aucun polling ni attente de fin de processus sur le thread de l'interface.
+    """
+    command = [os.fspath(part) for part in command]
+    handle, thread, pid, _ = _winapi.CreateProcess(
+        command[0], subprocess.list2cmdline(command), None, None, False,
+        creationflags | 0x00000004, environment, os.fspath(cwd), subprocess.STARTUPINFO())
+    try:
+        if not kernel32.AssignProcessToJobObject(job, HANDLE(handle)):
+            raise OSError(ctypes.get_last_error(), 'Impossible de suivre les fenêtres de ce jeu.')
+        resumed = kernel32.ResumeThread(HANDLE(thread))
+        if resumed != 1:
+            raise OSError(ctypes.get_last_error(), 'Impossible de démarrer le lanceur du jeu.')
+        return _GameProcess(handle, pid, command)
+    except BaseException:
+        # Le thread n'a pas démarré : aucun descendant à retrouver. Terminer
+        # est asynchrone ; ne pas attendre un processus depuis Tk.
+        try:
+            _winapi.TerminateProcess(handle, 1)
+        except OSError:
+            if _winapi.WaitForSingleObject(handle, 0) != _winapi.WAIT_OBJECT_0:
+                raise   # ne pas masquer un échec d'arrêt d'un processus vivant
+        finally:
+            _winapi.CloseHandle(handle)
+        raise
+    finally:
+        _winapi.CloseHandle(thread)
 
 
 def dreamcast_disc_count(exe):
@@ -94,6 +177,9 @@ class GameInCompiler:
         self.separate_window = False
         self._game_pids = set()
         self._attached_windows = {}
+        self._window_generation = 0
+        self._window_operation = None
+        self._pending_resize = None
         self._finish_state = None
         self.finish_after_id = None
         self.last_close = 0
@@ -132,10 +218,13 @@ class GameInCompiler:
         from cartes_memoire import launch_environment, backup_selected
         info = game_info(exe, include_cover=False)
         self.game_info = info
+        import phantom_controllers
+        environment = phantom_controllers.apply_launch_environment(environment, info['platform'])
         # Cross-process SetParent attaches the game's input queue to Tk's.
         # A stuck Dreamcast engine then freezes the compiler too (AppHangXProcB1).
         # Keep all Dreamcast launcher/engine windows independent of Tk.
         self.separate_window = info.get('platform') == 'DC'
+        self._cancel_window_operation()
         self._game_pids = set()
         self._attached_windows = {}
         from diagnostic_debug import launch_environment as debug_environment
@@ -194,9 +283,7 @@ class GameInCompiler:
             raise OSError(error, 'Impossible de garantir la fermeture des programmes du jeu.')
         self.closing_since = None
         try:
-            self.process = subprocess.Popen([str(actual)], cwd=str(exe.parent), env=environment)
-            if not kernel32.AssignProcessToJobObject(self.job, HANDLE(int(self.process._handle))):
-                raise OSError(ctypes.get_last_error(), 'Impossible de suivre les fenêtres de ce jeu.')
+            self.process = _launch_in_job([str(actual)], exe.parent, environment, self.job)
         except Exception:
             if self.process is not None and self.process.poll() is None:
                 self.process.terminate()
@@ -272,9 +359,21 @@ class GameInCompiler:
     def resize(self):
         if self.separate_window or self.closing or self._finish_state is not None:
             return
-        if self.child and user32.IsWindow(self.child):
-            user32.SetWindowPos(self.child, None, 0, 0, max(1, self.surface.winfo_width()),
-                                max(1, self.surface.winfo_height()), 0x4014)
+        hwnd = self.child
+        if not hwnd and self._window_operation and self._window_operation['kind'] == 'attach':
+            hwnd = self._window_operation['hwnd']
+        if hwnd and user32.IsWindow(hwnd):
+            pid = self._window_pid(hwnd)
+            if pid not in self._game_pids:
+                return
+            request = (self._window_generation, self.job, hwnd, pid, self.surface.winfo_id(),
+                       max(1, self.surface.winfo_width()), max(1, self.surface.winfo_height()))
+            if self._window_operation is not None:
+                # Configure events can arrive faster than the foreign process
+                # responds. Keep only the most recent size, never another thread.
+                self._pending_resize = request
+            else:
+                self._begin_window_operation('resize', request)
 
     @staticmethod
     def _window_pid(hwnd):
@@ -285,29 +384,112 @@ class GameInCompiler:
     def _attach(self, hwnd):
         if self.separate_window or self.closing or self._finish_state is not None:
             return False
+        if self._window_operation is not None:
+            return False
         target = self.surface.winfo_id()
         if not user32.IsWindow(hwnd) or not user32.IsWindow(target):
             return False
         pid = self._window_pid(hwnd)
         if pid == os.getpid() or pid not in self._game_pids:
             return False
-        old_style = user32.GetWindowLongW(hwnd, -16)
-        user32.SetWindowLongW(hwnd, -16, (old_style & ~0x80CF0000) | 0x44000000)
-        user32.SetParent(hwnd, target)
-        if user32.GetParent(hwnd) != target:
-            # A preparing/intro window can disappear between EnumWindows and
-            # SetParent. Keep looking for its successor instead of closing the
-            # session or reporting a stale HWND as an error.
-            if user32.IsWindow(hwnd):
-                user32.SetWindowLongW(hwnd, -16, old_style)
+        request = (self._window_generation, self.job, hwnd, pid, target,
+                   max(1, self.surface.winfo_width()), max(1, self.surface.winfo_height()))
+        return self._begin_window_operation('attach', request)
+
+    def _cancel_window_operation(self):
+        self._window_generation += 1
+        self._pending_resize = None
+        if self._window_operation is not None:
+            self._window_operation['cancel'].set()
+
+    def _begin_window_operation(self, kind, request):
+        """Never wait for a foreign window's message queue on the Tk thread.
+
+        Only one daemon operation may be in flight, even across sessions. A
+        stuck operation cannot create a stream of waiting threads. Tk owns all
+        widget access and applies results from _poll; the worker uses Win32 only.
+        SetParent still couples native input queues, so Dreamcast stays external.
+        """
+        if self._window_operation is not None:
             return False
-        self.child = hwnd
-        self._attached_windows[hwnd] = pid
-        self.resize()
-        user32.SetWindowPos(hwnd, None, 0, 0, max(1, self.surface.winfo_width()),
-                            max(1, self.surface.winfo_height()), 0x4054)
-        self._refresh_mode(force=True)
+        generation, job, hwnd, pid, target, width, height = request
+        if not job or generation != self._window_generation or self.closing or self._finish_state is not None:
+            return False
+        operation = {'kind': kind, 'generation': generation, 'job': job, 'hwnd': hwnd,
+                     'pid': pid, 'target': target, 'size': (width, height), 'previous': self.child,
+                     'cancel': threading.Event(), 'done': threading.Event(), 'success': False}
+        self._window_operation = operation
+        native = user32
+
+        def owner(window):
+            value = wintypes.DWORD()
+            native.GetWindowThreadProcessId(window, ctypes.byref(value))
+            return value.value
+
+        def current():
+            return (not operation['cancel'].is_set() and self._window_generation == generation
+                    and self.job == job and self.process is not None and not self.closing
+                    and self._finish_state is None and native.IsWindow(hwnd) and owner(hwnd) == pid
+                    and native.IsWindow(target) and owner(target) == os.getpid())
+
+        def mutate():
+            try:
+                if not current(): return
+                if kind == 'attach':
+                    old_style = native.GetWindowLongW(hwnd, -16)
+                    if not current(): return
+                    native.SetWindowLongW(hwnd, -16, (old_style & ~0x80CF0000) | 0x44000000)
+                    if not current(): return
+                    native.SetParent(hwnd, target)
+                    if not current(): return
+                    if native.GetParent(hwnd) != target:
+                        if current(): native.SetWindowLongW(hwnd, -16, old_style)
+                        return
+                elif native.GetParent(hwnd) != target:
+                    return
+                if not current(): return
+                native.SetWindowPos(hwnd, None, 0, 0, width, height, 0x4054 if kind == 'attach' else 0x4014)
+                operation['success'] = current() and native.GetParent(hwnd) == target
+            except Exception as exc:
+                # A disappearing HWND or failed native operation must not stop
+                # polling or strand the session. The next poll can try again.
+                operation['error'] = exc
+            finally:
+                operation['done'].set()
+
+        worker = threading.Thread(target=mutate, name='Phantom-window', daemon=True)
+        operation['thread'] = worker
+        try:
+            worker.start()
+        except (RuntimeError, OSError):
+            self._window_operation = None
+            # Resource pressure may prevent a worker from starting. Keep the
+            # session and Quit action live; a later poll can retry attachment.
+            return False
         return True
+
+    def _drain_window_operation(self):
+        operation = self._window_operation
+        if operation is None or not operation['done'].is_set():
+            return
+        self._window_operation = None
+        current = (operation['generation'] == self._window_generation and operation['job'] == self.job
+                   and not operation['cancel'].is_set() and not self.closing and self._finish_state is None
+                   and self.process is not None and self.overlay is not None
+                   and self.surface.winfo_id() == operation['target'])
+        hwnd, pid = operation['hwnd'], operation['pid']
+        if (current and operation['success'] and user32.IsWindow(hwnd) and self._window_pid(hwnd) == pid
+                and pid in self._game_pids and user32.GetParent(hwnd) == operation['target']):
+            if operation['kind'] == 'attach':
+                previous = operation['previous']
+                if previous and previous != hwnd:
+                    self.windows.append(previous)
+                self.child = hwnd
+                self._attached_windows[hwnd] = pid
+                self._refresh_mode(force=True)
+        pending, self._pending_resize = self._pending_resize, None
+        if pending and current and pending[2] == self.child and pending[3] in self._game_pids:
+            self._begin_window_operation('resize', pending)
 
     def _poll(self):
         self.after_id = None
@@ -316,6 +498,7 @@ class GameInCompiler:
         try:
             pids = self._processes()
             self._game_pids = set(pids) - {os.getpid()}
+            self._drain_window_operation()
             if self.report_hotkey:
                 self.report_hotkey.update_pids(pids)
                 if self.report_hotkey.consume() and not self.report_open:
@@ -362,9 +545,7 @@ class GameInCompiler:
                 if candidates:
                     # Une fenêtre du jeu (erreur, réglages) ne reste pas cachée.
                     if self.hidden and not self.closing: self.show_game()
-                    previous = self.child
-                    if self._attach(candidates[0]):
-                        self.windows.append(previous)
+                    self._attach(candidates[0])
             else:
                 candidates = self._windows(pids)
                 if candidates:
@@ -685,6 +866,7 @@ class GameInCompiler:
         self._finish_state = (self.game_info, self.trial_hash, self.trial_log_stamp,
                               self.trial_token, self.debug_active, completed)
         self.closing = True
+        self._cancel_window_operation()
         if self.report_hotkey is not None:
             self.report_hotkey.close()
             self.report_hotkey = None
@@ -710,7 +892,14 @@ class GameInCompiler:
         attached_alive = any(user32.IsWindow(hwnd) and self._window_pid(hwnd) == pid
                              and user32.GetParent(hwnd) == target
                              for hwnd, pid in self._attached_windows.items())
-        if attached_alive:
+        # A worker may have parented a window before Tk consumes its result, or
+        # still be inside SetParent. Wait for that owned window to disappear as
+        # well, without joining the worker or destroying its host underneath it.
+        operation = self._window_operation
+        pending_alive = (operation is not None and operation['target'] == target
+                         and user32.IsWindow(operation['hwnd'])
+                         and self._window_pid(operation['hwnd']) == operation['pid'])
+        if attached_alive or pending_alive:
             try:
                 self.finish_after_id = self.root.after(50, self._finish_after_windows)
             except tk.TclError:
@@ -728,6 +917,9 @@ class GameInCompiler:
             try: self.overlay.destroy()
             except tk.TclError: pass
             self.overlay = None
+        close = getattr(self.process, 'close', None)
+        if close is not None:
+            close()
         self.process = None; self.child = None; self.windows = []; self.closing = False
         self._game_pids = set(); self._attached_windows = {}; self._finish_state = None
         self.playing = None; self.quit_button = None

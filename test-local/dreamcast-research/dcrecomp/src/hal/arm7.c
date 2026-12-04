@@ -30,6 +30,12 @@
 
 static uint8_t  *g_ram;
 static uint32_t  g_ram_mask;
+/* Atelier (PHANTOM_DC_ARM7_PLANTAGE) : les 4000 premiers sauts depuis la
+ * dernière relance, pour voir par où le programme son démarre. */
+#define ARM7_SAUTS 4000
+static uint32_t g_saut_de[ARM7_SAUTS], g_saut_vers[ARM7_SAUTS], g_saut_lr[ARM7_SAUTS], g_saut_sp[ARM7_SAUTS], g_saut_cpsr[ARM7_SAUTS];
+static unsigned g_sauts, g_relances;
+static uint32_t g_pc_attendu;
 
 /* Which AICA register is the driver sitting on? A sound driver that stops
  * making progress is nearly always polling one that never changes. */
@@ -360,8 +366,17 @@ void arm7_set_reset(ARM7 *cpu, bool held) {
     if (cpu->running)
         return;
     /* Out of reset the ARM starts at the reset vector in supervisor mode with
-     * both interrupt lines masked, and the driver enables them itself. */
+     * both interrupt lines masked, and the driver enables them itself.
+     * Tout l'état repart de zéro, registres de chaque mode et SPSR compris :
+     * gardés d'un programme son à l'autre, ils ramenaient au nouveau une
+     * adresse de retour de l'ancien. 102 Dalmatiens (27/11/2026) relance trois
+     * fois l'ARM ; la troisième repartait sur 0x24024334 et le son se taisait. */
     memset(cpu->r, 0, sizeof cpu->r);
+    memset(cpu->bank_usr, 0, sizeof cpu->bank_usr); memset(cpu->bank_fiq, 0, sizeof cpu->bank_fiq);
+    memset(cpu->bank_svc, 0, sizeof cpu->bank_svc); memset(cpu->bank_abt, 0, sizeof cpu->bank_abt);
+    memset(cpu->bank_irq, 0, sizeof cpu->bank_irq); memset(cpu->bank_und, 0, sizeof cpu->bank_und);
+    cpu->spsr = cpu->spsr_fiq = cpu->spsr_svc = cpu->spsr_abt = cpu->spsr_irq = cpu->spsr_und = 0;
+    g_sauts = 0; g_relances++; g_pc_attendu = 0;
     cpu->cpsr = ARM7_MODE_SVC | ARM7_I | ARM7_F;
     cpu->r[15] = 0;
     cpu->running = true;
@@ -373,6 +388,53 @@ void arm7_set_fiq(ARM7 *cpu, bool asserted) {
     g_fiq_line = asserted;
 }
 
+/* Les dernières instructions exécutées, affichées une fois quand le programme
+ * son part hors de sa mémoire : 102 Dalmatiens (27/11/2026) perdait tout son
+ * après l'introduction, l'ARM exécutant n'importe quoi en 0x638C937C. */
+#define ARM7_HIST 4096
+static uint32_t g_hist_pc[ARM7_HIST], g_hist_op[ARM7_HIST], g_hist_sp[ARM7_HIST], g_hist_cpsr[ARM7_HIST];
+static unsigned g_hist_n;
+static int g_hors_signale;
+
+static void signaler_hors_memoire(const ARM7 *cpu, uint32_t addr) {
+    if (g_hors_signale++) return;
+    printf("[ARM7] programme son hors de sa memoire : pc=%08X lr=%08X sp=%08X cpsr=%08X ; dernieres instructions :\n",
+           addr, cpu->r[14], cpu->r[13], cpu->cpsr);
+    unsigned n = g_hist_n < 64 ? g_hist_n : 64;
+    for (unsigned i = n; i > 0; i--) {
+        unsigned k = (g_hist_n - i) % ARM7_HIST;
+        printf("   %08X  %08X\n", g_hist_pc[k], g_hist_op[k]);
+    }
+    /* Atelier : PHANTOM_DC_ARM7_PLANTAGE=préfixe garde tout l'historique (pc,
+     * instruction, sp, cpsr) et les 64 premiers Ko de la mémoire son. */
+    const char *f = getenv("PHANTOM_DC_ARM7_PLANTAGE");
+    if (f && *f) {
+        char nom[1024];
+        snprintf(nom, sizeof nom, "%s-historique.txt", f);
+        FILE *h = fopen(nom, "w");
+        if (h) {
+            unsigned m = g_hist_n < ARM7_HIST ? g_hist_n : ARM7_HIST;
+            for (unsigned i = m; i > 0; i--) {
+                unsigned k = (g_hist_n - i) % ARM7_HIST;
+                fprintf(h, "%08X %08X sp=%08X cpsr=%08X\n", g_hist_pc[k], g_hist_op[k], g_hist_sp[k], g_hist_cpsr[k]);
+            }
+            fclose(h);
+        }
+        snprintf(nom, sizeof nom, "%s-memoire.bin", f);
+        h = fopen(nom, "wb");
+        if (h) { fwrite(g_ram, 1, 65536, h); fclose(h); }
+        snprintf(nom, sizeof nom, "%s-sauts.txt", f);
+        h = fopen(nom, "w");
+        if (h) {
+            fprintf(h, "relance %u, %u sauts notes\n", g_relances, g_sauts);
+            for (unsigned i = 0; i < g_sauts && i < ARM7_SAUTS; i++)
+                fprintf(h, "%08X -> %08X lr=%08X sp=%08X cpsr=%08X\n", g_saut_de[i], g_saut_vers[i], g_saut_lr[i], g_saut_sp[i], g_saut_cpsr[i]);
+            fclose(h);
+        }
+    }
+    fflush(stdout);
+}
+
 static void step(ARM7 *cpu) {
     if (g_fiq_line && !(cpu->cpsr & ARM7_F)) {
         take_fiq(cpu);
@@ -380,7 +442,16 @@ static void step(ARM7 *cpu) {
     }
 
     uint32_t addr = cpu->r[15] & ~3u;
+    if (addr > g_ram_mask && !g_hors_signale) signaler_hors_memoire(cpu, addr);
     uint32_t op = arm7_read32(addr);
+    { unsigned k = g_hist_n % ARM7_HIST;
+      g_hist_pc[k] = addr; g_hist_op[k] = op; g_hist_sp[k] = cpu->r[13]; g_hist_cpsr[k] = cpu->cpsr; g_hist_n++; }
+    if (addr != g_pc_attendu && g_sauts < ARM7_SAUTS) {
+        unsigned i = g_sauts++;
+        g_saut_de[i] = g_pc_attendu - 4; g_saut_vers[i] = addr; g_saut_lr[i] = cpu->r[14];
+        g_saut_sp[i] = cpu->r[13]; g_saut_cpsr[i] = cpu->cpsr;
+    }
+    g_pc_attendu = addr + 4;
     cpu->r[15] = addr + 8;          /* what this instruction sees */
     cpu->instructions++;
 

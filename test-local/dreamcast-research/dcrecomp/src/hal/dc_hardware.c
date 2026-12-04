@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Dreamcast Hardware Abstraction Layer Implementation
  *
  * Maps Dreamcast hardware registers and subsystems to modern equivalents.
@@ -38,6 +38,7 @@ struct DCHardware {
     /* Maple (controller) state */
     MapleController controllers[4];
     bool controller_connected[4];
+    bool maple_pending_reset; /* MSYS bit 12: wait for MSHTCL before next trigger */
 
     /* AICA state */
     bool aica_arm_running;
@@ -61,6 +62,49 @@ static inline uint32_t hw_reg_idx(uint32_t addr) {
     return 0;
 }
 
+/* Maple DMA trigger control. The WinCE driver used by Sega Rally 2 enables
+ * VBlank triggering (MDTSEL=1) instead of writing MDST for each transfer.
+ * MSYS bit 12 makes that trigger one-shot until MSHTCL bit 0 rearms it.
+ * See Flycast core/hw/maple/maple_if.cpp: maple_vblank/MSHTCL_Write. */
+static void maple_start_dma(DCHardware *hw) {
+    if (!(hw->hw_regs[hw_reg_idx(MAPLE_MDEN)] & 1u)) return;
+    hw->hw_regs[hw_reg_idx(MAPLE_MDST)] = 1u;
+    dc_maple_dma(hw, hw->hw_regs[hw_reg_idx(MAPLE_DMA_ADDR)]);
+    hw->hw_regs[hw_reg_idx(MAPLE_MDST)] = 0;
+    hw->sb_istnrm |= 1u << 12; /* Maple DMA complete */
+}
+
+static bool maple_write_control(DCHardware *hw, uint32_t phys, uint32_t val) {
+    switch (phys) {
+    case MAPLE_MDEN:
+        hw->hw_regs[hw_reg_idx(MAPLE_MDEN)] = val & 1u;
+        return true;
+    case MAPLE_MDST:
+        if (val & 1u) maple_start_dma(hw);
+        return true;
+    case MAPLE_MSHTCL:
+        if (val & 1u) hw->maple_pending_reset = false;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void maple_vblank(DCHardware *hw) {
+    if (!(hw->hw_regs[hw_reg_idx(MAPLE_MDEN)] & 1u)) return;
+    if (hw->hw_regs[hw_reg_idx(MAPLE_MDTSEL)] != 1u) {
+        hw->maple_pending_reset = false;
+        return;
+    }
+    if (hw->maple_pending_reset) return;
+    maple_start_dma(hw);
+    if (hw->hw_regs[hw_reg_idx(MAPLE_MSYS)] & (1u << 12))
+        hw->maple_pending_reset = true;
+}
+/* End Maple DMA trigger control. */
+
+static void yuv_reset(DCHardware *hw);
+
 DCHardware* dc_hw_init(void) {
     DCHardware *hw = (DCHardware *)calloc(1, sizeof(DCHardware));
     if (!hw) return NULL;
@@ -79,6 +123,8 @@ DCHardware* dc_hw_init(void) {
     hw->controllers[0].rtrig = 0;
     hw->controllers[0].joyx = 0;
     hw->controllers[0].joyy = 0;
+
+    yuv_reset(hw);
 
     printf("[HAL] Dreamcast hardware initialized\n");
     return hw;
@@ -179,6 +225,15 @@ uint32_t dc_hw_read32(DCHardware *hw, uint32_t addr) {
 
     case PVR_FB_ADDR2:
         return hw->pvr_fb_addr2;
+
+    case 0x005F6880:
+        /* SB_TFREM, room left in the TA FIFO in 32-byte units: 8 when it is
+         * empty. Display lists reach the TA as they are written, so the FIFO
+         * never fills here, as SB_FFST below also says. Read as 0 (full), the
+         * renderer of Sega Rally 2 waited forever for 8 before sending its
+         * first block (0x01B37FF6, 16 million reads every two seconds, no
+         * picture, 03/12/2026). */
+        return 8;
 
     case 0x005F688C: { /* SB_FFST - FIFO Status (always report empty/ready) */
         static int ffst_log = 0;
@@ -379,6 +434,79 @@ static uint64_t render_time_us(void) {
     return (uint64_t)us;
 }
 
+/* Interruptions de balayage de Holly (SPG). VBlank-in (bit 3 d'ISTNRM)
+ * tombe au top d'image du moteur ; VBlank-out (bit 4) et H-Blank-in (bit 5)
+ * tombent à la ligne que le jeu programme, dans le temps de l'image :
+ * SPG_VBLANK_INT (ligne du VBlank-in bits 0-9, du VBlank-out bits 16-25),
+ * SPG_HBLANK_INT (ligne bits 0-9, mode bits 12-13 : 0 à cette ligne, 1
+ * toutes les N lignes, 2 à chaque ligne), SPG_LOAD (lignes par image moins
+ * une, bits 16-25). Le moteur ne levait que le bit 3 : la bascule d'image de
+ * Sega Rally 2 (bibliothèque graphique Windows CE) attend un H-Blank puis un
+ * VBlank-in, et restait figée après la première image (03/12/2026).
+ *
+ * Modes 1 et 2 : une fois par image, la ligne qui suit le VBlank-in ; le bit
+ * reste levé jusqu'à ce que le jeu l'efface, et une interruption par ligne
+ * coûterait cher au moteur pour un usage qu'aucun jeu connu n'a. Registres
+ * jamais écrits (le moteur se passe du BIOS) : ligne 0, avec le VBlank-in,
+ * sur 525 lignes. Ce qui reste dû au top suivant (top avancé pour rattraper
+ * une lecture du disque) tombe avec lui. DCRECOMP_VBLANK_POLLS (rythme
+ * répétable, sans horloge) : tout tombe au top. */
+#define SPG_HBLANK_INT_REG 0x005F80C8
+#define SPG_VBLANK_INT_REG 0x005F80CC
+#define SPG_LOAD_REG       0x005F80D8
+#define SPG_IMAGE_US       16000u   /* une image : le top du moteur, 16 ms */
+
+/* Échéance de chaque interruption dans l'image en cours, 0 : aucune. */
+static uint64_t g_spg_due_us[2];
+static const uint32_t g_spg_bit[2] = { 1u << 4, 1u << 5 };   /* VBlank-out, H-Blank-in */
+
+/* Délai entre le VBlank-in et l'interruption (0 : VBlank-out, 1 : H-Blank-in),
+ * en microsecondes ; -1 si elle ne tombe pas dans l'image. */
+static int64_t spg_delay_us(const DCHardware *hw, int which) {
+    uint32_t total = ((hw->hw_regs[hw_reg_idx(SPG_LOAD_REG)] >> 16) & 0x3FFu) + 1u;
+    uint32_t vint = hw->hw_regs[hw_reg_idx(SPG_VBLANK_INT_REG)];
+    uint32_t hint = hw->hw_regs[hw_reg_idx(SPG_HBLANK_INT_REG)];
+    if (total < 2u) total = 525u;
+    uint32_t start = (vint & 0x3FFu) % total, line;
+    if (which == 0)
+        line = (vint >> 16) & 0x3FFu;
+    else switch ((hint >> 12) & 3u) {
+        case 0: line = hint & 0x3FFu; break;
+        case 1: case 2: line = (start + 1u) % total; break;
+        default: return -1;
+    }
+    if (line >= total) return -1;
+    return (int64_t)((uint64_t)((line + total - start) % total) * SPG_IMAGE_US / total);
+}
+
+/* Au top d'image : ce qui restait dû de l'image précédente tombe, puis les
+ * échéances de la nouvelle image sont posées. */
+static void spg_image_start(DCHardware *hw) {
+    static int immediate = -1;
+    if (immediate < 0) { const char *e = getenv("DCRECOMP_VBLANK_POLLS"); immediate = e && atoi(e) > 0; }
+    uint64_t now = 0;
+    for (int i = 0; i < 2; i++) {
+        if (g_spg_due_us[i]) hw->sb_istnrm |= g_spg_bit[i];
+        g_spg_due_us[i] = 0;
+        int64_t delay = spg_delay_us(hw, i);
+        if (delay < 0) continue;
+        if (delay == 0 || immediate) { hw->sb_istnrm |= g_spg_bit[i]; continue; }
+        if (!now) now = platform_get_ticks_us();
+        g_spg_due_us[i] = now + (uint64_t)delay;
+    }
+}
+
+void dc_spg_poll(DCHardware *hw) {
+    if (!hw || !(g_spg_due_us[0] | g_spg_due_us[1])) return;
+    uint64_t now = platform_get_ticks_us();
+    for (int i = 0; i < 2; i++)
+        if (g_spg_due_us[i] && now >= g_spg_due_us[i]) {
+            g_spg_due_us[i] = 0;
+            hw->sb_istnrm |= g_spg_bit[i];
+        }
+}
+/* Fin des interruptions de balayage. */
+
 void dc_g2_retire_finished(DCHardware *hw) {
     if (!hw) return;
     if (g_render_done_us && platform_get_ticks_us() >= g_render_done_us) {
@@ -505,6 +633,15 @@ static void yuv_init(DCHardware *hw) {
     hw->hw_regs[hw_reg_idx(TA_YUV_TEX_CNT)] = 0;
 }
 
+/* Reset registers describe a valid 1x1-block converter too. Set up that
+ * state before any FIFO/DMA data arrives, and discard the previous hardware
+ * instance's partial block and movie-activity counters. */
+static void yuv_reset(DCHardware *hw) {
+    g_yuv_pictures = 0;
+    g_yuv_last_picture_us = 0;
+    yuv_init(hw);
+}
+
 /* One macroblock: U and V at half resolution (8x8, or 8x16 for YUV422
  * input), then Y as four 8x8 blocks, left to right and top to bottom. The
  * output is a pair of texels per U/V sample: U Y0 V Y1. */
@@ -617,16 +754,7 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
         printf("[PVR-DMA] write 0x%08X = 0x%08X\n", phys, val);
     }
 
-    /* SB_MDST - Maple DMA start/status */
-    if (phys == 0x005F6C18) {
-        if (val & 1) {
-            uint32_t mdstar = hw->hw_regs[hw_reg_idx(0x005F6C04)];
-            dc_maple_dma(hw, mdstar);
-            hw->hw_regs[hw_reg_idx(0x005F6C18)] = 0;
-            hw->sb_istnrm |= (1 << 12); /* Maple DMA complete */
-        }
-        return;
-    }
+    if (maple_write_control(hw, phys, val)) return;
 
     switch (phys) {
     case PVR_SOFTRESET:
@@ -1347,10 +1475,17 @@ void dc_aica_reg_write(uint32_t off, uint32_t val) {
          * de secours du pilote (0x3FAC, 0x4070) : le « bourdon » et le son de
          * sélection faux. 65536 instructions = environ 23 ms de la console ;
          * l'effacement de Grandia est fini après 16000.
+         * 102 Dalmatiens (27/11/2026) en demande plus : sa routine de copie
+         * écrit les sons sur la pile du pilote (0xAFE0) dès 200 000
+         * instructions, avant la fin de son initialisation ; l'adresse de
+         * retour écrasée envoyait l'ARM dans le vide et le son se taisait
+         * après l'introduction. 262144 : plus de plantage, et même son pour
+         * Grandia II, House of the Dead 2, Rayman 2, Re-Volt et Alone in
+         * the Dark (comparés à 65536).
          * PHANTOM_DC_ARM7_DEPART règle l'avance (0 = aucune). */
         { static long depart = -1;
           if (depart < 0) { const char *e = getenv("PHANTOM_DC_ARM7_DEPART");
-                            depart = e ? atol(e) : 65536; if (depart < 0) depart = 0; }
+                            depart = e ? atol(e) : 262144; if (depart < 0) depart = 0; }
           if (depart > 0) {
               g_in_arm7 = 1;
               arm7_run(&g_arm7, (int)depart);
@@ -1421,7 +1556,10 @@ void dc_pvr_wait_vblank(DCHardware *hw) {
                                  DC_SCREEN_W, DC_SCREEN_H) > 0)
         platform_swap_buffers();
     platform_poll_events(hw);
-    /* Set VBLANK interrupt */
+    maple_vblank(hw);
+    /* Set VBLANK interrupt, with the other scan interrupts of the image that
+     * starts (interruptions de balayage, plus haut). */
+    spg_image_start(hw);
     hw->sb_istnrm |= (1 << 3); /* VBlank-IN */
 }
 
@@ -1548,7 +1686,19 @@ void dc_maple_dma(DCHardware *hw, uint32_t mdstar) {
                     details[16]=0xff; details[17]=0;
                     memset(details+18,' ',90);
                     memcpy(details+18,"PhantomStation VMU",18);
-                } else if (getenv("DCRECOMP_TEST_FULL_VMU") && nwords >= 1 && p_data[1] == 0x04000000u) {
+                } else if (nwords >= 1 && p_data[1] == 0x08000000u) {
+                    /* Horloge et bipeur de la VMU, annoncés par le descripteur.
+                     * Shenmue fait biper la carte (SETCOND) au démarrage :
+                     * refusé, il la croyait défaillante et proposait de jouer
+                     * « sans VM », sans jamais y écrire (01/12/2026). GETCOND
+                     * rend les quatre boutons de la VMU relâchés. */
+                    if (command == 0x0e) resp[0]=head|0x07u;
+                    else if (command == 0x09) { resp[0]=head|0x08u|(2u<<24); resp[1]=0x08000000u; resp[2]=0x000000ffu; }
+                    else resp[0]=head|0xfeu;
+                } else if (nwords >= 1 && p_data[1] == 0x04000000u) {
+                    /* Écran de la VMU, annoncé par le descripteur : ses écritures
+                     * sont acceptées et relues (autrefois seulement avec
+                     * DCRECOMP_TEST_FULL_VMU ; refusées, Shenmue écartait la carte). */
                     static uint8_t lcd[192];
                     if (command == 0x0a && nwords >= 2 && p_data[2] == 0) {
                         resp[0]=head|0x08u|(2u<<24); resp[1]=0x04000000u;
@@ -1594,37 +1744,25 @@ void dc_maple_dma(DCHardware *hw, uint32_t mdstar) {
                 MapleController *ctrl = &hw->controllers[port];
                 switch (command) {
                 case 0x01: { /* MDC_DeviceRequest - get device info */
-                    if (getenv("DCRECOMP_TEST_CONTROLLER_DESCRIPTOR")) {
-                        memset(resp, 0, 29 * 4);
-                        resp[0] = 0x05 | (src_addr << 8) | (dst_addr << 16) | (28u << 24);
-                        resp[1] = 0x01000000u;
-                        resp[2] = 0xfe060f00u;
-                        uint8_t *details = (uint8_t *)&resp[1];
-                        details[16] = 0xff; details[17] = 0;
-                        memset(details + 18, ' ', 90);
-                        memcpy(details + 18, "Dreamcast Controller", 20);
-                        details[108] = 0xae; details[109] = 0x01;
-                        details[110] = 0xf4; details[111] = 0x01;
-                        break;
-                    }
-                    /* MDRS_DeviceStatus (0x05), 28 words of device info */
-                    resp[0] = 0x05 | (src_addr << 8) | (dst_addr << 16) | (0x1C << 24);
-                    /* Function types: controller (bit 0) */
-                    resp[1] = 0x01000000; /* ft0 = Controller */
-                    resp[2] = 0x00000000; /* ft1 = none */
-                    resp[3] = 0x00000000; /* ft2 = none */
-                    /* Function definition block 0: controller capabilities
-                     * Bits[31:24] = 0xFF = all standard buttons
-                     * Bits[23:20] = 0x0  = R trigger present
-                     * Bits[19:16] = 0x6  = L trigger + analog axes */
-                    resp[4] = 0xFE060000;
-                    resp[5] = 0x00000000;
-                    resp[6] = 0x00000000;
-                    /* Product name (30 bytes) + license (60 bytes) + current */
-                    memset(&resp[7], 0x20, 84);
-                    memcpy(&resp[7], "Dreamcast Controller          ", 30);
-                    memcpy(&resp[15], "Produced By or Under License From SEGA ENTERPRISES,LTD.   ", 58);
-                    resp[29] = 0x01AE; /* standby 430mA / max 430mA */
+                    /* One header word and exactly 112 payload bytes, for all
+                     * launches. Flycast maple_devs.cpp, Sega controller:
+                     * functions, function_data[3], area/connector, name[30],
+                     * license[60], standby/max currents (little endian).
+                     * The old default layout misplaced those fields and
+                     * wrote resp[29], beyond the announced 28-word payload. */
+                    static const char name[] = "Dreamcast Controller";
+                    static const char license[] = "Produced By or Under License From SEGA ENTERPRISES,LTD.";
+                    memset(resp, 0, 29u * sizeof *resp);
+                    resp[0] = 0x05 | (src_addr << 8) | (dst_addr << 16) | (28u << 24);
+                    resp[1] = 0x01000000u;
+                    resp[2] = 0xfe060f00u;
+                    uint8_t *details = (uint8_t *)&resp[1];
+                    details[16] = 0xff; /* all regions; connector is zero */
+                    memset(details + 18, ' ', 90);
+                    memcpy(details + 18, name, sizeof name - 1u);
+                    memcpy(details + 48, license, sizeof license - 1u);
+                    details[108] = 0xae; details[109] = 0x01; /* 43 mA standby */
+                    details[110] = 0xf4; details[111] = 0x01; /* 50 mA maximum */
                     break;
                 }
 
@@ -1989,6 +2127,13 @@ void dc_gdrom_signal_command_end(DCHardware *hw, int dma) {
     if (dma) hw->sb_istnrm |= (1u << 14);
 }
 
+/* Fin d'un transfert DMA d'une lecture en flux (fonction 6 du BIOS GD-ROM) :
+ * seulement l'interruption de fin de DMA G1, la commande continue. */
+void dc_gdrom_signal_dma_end(DCHardware *hw) {
+    if (!hw) return;
+    hw->sb_istnrm |= (1u << 14);
+}
+
 /* The AICA signals the SH-4 the same way the drive does: an external
  * interrupt, SB_ISTEXT bit 1, summarised into SB_ISTNRM bit 30. */
 void dc_hw_signal_aica(DCHardware *hw) {
@@ -2025,6 +2170,10 @@ void dc_aica_surveille(const char *qui, uint32_t off, uint32_t len, uint32_t val
     if (!dc_aica_surveille_actif || n >= 600) return;
     off &= 0x1FFFFFu;
     if (off + len <= (uint32_t)cible || off >= (uint32_t)cible + 32u) return;
+    /* PHANTOM_DC_AICA_WATCH_SAUF_ARM : seulement les écritures venues d'ailleurs
+     * (SH-4, DMA) ; celles de l'ARM sur sa propre pile remplissaient le relevé. */
+    { static int sauf_arm = -1; if (sauf_arm < 0) sauf_arm = getenv("PHANTOM_DC_AICA_WATCH_SAUF_ARM") != NULL;
+      if (sauf_arm && !strncmp(qui, "ARM7", 4)) return; }
     n++;
     printf("[AICA-WATCH] %s off=%06X len=%u val=%08X t=%llums arm=%llu\n", qui, off, len, val,
            (unsigned long long)platform_get_ticks_ms(), (unsigned long long)dc_aica_arm_instructions());

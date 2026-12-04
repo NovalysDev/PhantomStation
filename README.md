@@ -8,6 +8,8 @@ PhantomStation brings several existing recompilation and native-port projects in
 
 > **Test release:** all supported consoles can have bugs. Dreamcast support has been added and remains especially experimental. Press **F10** to report an issue.
 
+> **Source update — 4 December 2026:** the controller-routing and stability fixes below concern the development source. The v1.0.10 portable download is an older test package and has not been replaced by this update. [Validation and remaining limitations](docs/VALIDATION-2026-12-04.md).
+
 ## Interface preview
 
 The interface is available in **French and English**. PS2 and Dreamcast can reuse observations and newly discovered code in later builds of the same disc; this does not automatically fix every error. **F10** opens the application's confirmed problem-report flow. Reproducible bug reports and code contributions are welcome through [Issues](https://github.com/NovalysDev/PhantomStation/issues) and [pull requests](CONTRIBUTING.md).
@@ -23,6 +25,10 @@ These screenshots show a local development interface. The five non-Dreamcast vie
 | ![NES library illustration](docs/screenshots/library-nes.png) | ![SNES library illustration](docs/screenshots/library-snes.png) |
 | Nintendo 64 | Dreamcast |
 | ![N64 library illustration](docs/screenshots/library-n64.png) | ![Existing Dreamcast packages](docs/screenshots/library-dreamcast.png) |
+
+![Actual controller and player-port settings](docs/screenshots/controller-ports.jpg)
+
+Actual settings dialog: keyboard on PS1 port 1 and the detected Xbox controller on port 2. This is a genuine interface capture, showing configuration rather than gameplay validation.
 
 ## Which download should I choose?
 
@@ -86,6 +92,10 @@ Archives such as `.7z` must be extracted first (“Compile a whole folder…” 
 
 ### Controllers and settings
 
+Open **Settings → Controllers and ports…**, choose a console, then assign each player **Automatic**, **Keyboard**, **No device** or a detected physical controller. USB and Bluetooth controllers appear together when Windows and the engine's SDL backend recognize them. Save the assignments and relaunch the game from the library. Without saved assignments for a console, its existing engine preferences are retained.
+
+Explicit devices are reserved before automatic allocation and a physical pad is assigned to one port. A missing selected device leaves its port empty; it is not replaced by a different controller. Reconnecting can restore it. Windows/XInput paths can identify a current slot rather than a permanent physical serial number; switching USB/Bluetooth or reordering identical devices may require assigning them again. Identical models without a stable device path use their GUID and occurrence order, so verify their ports after reconnection. These routes require rebuilt game runtimes; the menu alone does not update an old EXE or enable multiplayer unsupported by a game. PS1 uses its own SDL3 inventory to match that engine's device identities. Button mapping and player limits remain engine-specific.
+
 The creation interface currently allows up to four configured players for PS1/N64, five for supported Super Nintendo multitap games, and two for NES/PS2. This does not add multiplayer to a single-player game. NES and PS2 multitap support is not currently implemented in the integrated engines. GoldenEye's dedicated port uses its own multiplayer menu. The Dreamcast engine can detect up to four compatible controllers, but the current creation selector is limited to one player and multiplayer has not been verified across games. Joining with Start depends on the game and its multiplayer mode.
 
 Generic N64 controller mappings are configurable and shared between player slots. Video, audio and cheat settings differ by runtime. Generic N64 cheats support simple 8-bit and 16-bit direct-write codes; conditional, encrypted and multi-line formats are not implemented. NES/SNES cheat menus are not implemented.
@@ -104,13 +114,15 @@ The library can create, import, name and rename memory cards; the label is store
 
 Some optional features use network services: cover lookup can send the game name, optional cheat lookup requests publicly hosted catalogues, and update checks contact the configured update server. The error-report feature transmits a report only when the player selects its send action; the report can contain local file paths. Review the implementation and endpoints before deploying a release.
 
+Startup sounds are enabled by default and can be disabled in Settings. Each console uses its supplied sound; choosing a personal WAV is optional. The shared introduction and launchers updated through PhantomStation follow this setting. An existing standalone game executable retains its embedded sound. Startup audio assets retain their separate provenance and are not relicensed by the software license.
+
 ## Source snapshot: what is and is not included
 
 This repository contains PhantomStation's front-end and packaging source, selected project-owned artwork, references to upstream versions, and patches for locally modified upstream projects. It intentionally excludes:
 
 - Game ROMs, ISO/BIN/CUE images, compiled game packages and generated game data.
 - User saves, settings, reports, personal files, build caches and downloaded toolchains.
-- Third-party startup/error recordings, the N64 logo asset, downloaded game covers, cheat databases and other assets whose redistribution needs separate review.
+- The N64 logo asset, downloaded game covers, cheat databases and other omitted assets whose redistribution needs separate review.
 - Compiled engines and several generated resources. The OpenBIOS-derived source is provided with its third-party license; no BIOS binary is included.
 
 Consequently, **a clean checkout is not yet an immediately working installation**. Supplying or rebuilding the omitted assets, licensed dependencies, compilers and runtime binaries is part of the remaining work. Do not publish an installation package until those dependencies and their redistribution terms have been reviewed.
@@ -141,10 +153,12 @@ The relevant dependency versions are recorded in `docs/upstream-revisions.json`.
 | PS2 native recomp | [exoteric33/ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp) | `patches/ps2-native-recomp.patch` |
 | RetroRecomp | [ArthurReboulSalze/RetroRecomp](https://github.com/ArthurReboulSalze/RetroRecomp) | `patches/retrorecomp.patch` |
 | Native Console | [RedReaper1515/native-console](https://github.com/RedReaper1515/native-console) | `patches/native-console.patch` |
-| GoldenEye PC port | [jkdansereau/goldeneye-pc-port](https://github.com/jkdansereau/goldeneye-pc-port) | `patches/goldeneye-pc-pal.patch` |
+| GoldenEye PC port | [jkdansereau/goldeneye-pc-port](https://github.com/jkdansereau/goldeneye-pc-port) | `patches/goldeneye-pc-pal.patch` and `patches/goldeneye-controller-routes.patch` |
 | dcrecomp | [sp00nznet/dcrecomp](https://github.com/sp00nznet/dcrecomp) | Modified source under `test-local/dreamcast-research/dcrecomp` (GPL-2.0) |
 
-For each dependency, clone its upstream repository into the path expected by the application, check out the revision listed in the JSON file, then inspect and apply the corresponding patch with `git apply --check` followed by `git apply`. Native Console belongs under `n64-recomp-lab/moteur-n64-commun`. These steps restore source modifications only; toolchain setup, game-independent assets and runtime builds are still needed. GoldenEye's local generated game assets and prebuilt runtime are deliberately absent. Dreamcast also needs separately obtained GLEW, libchdr, SDL2, build tools and startup assets; generated game data and binaries are excluded.
+For each dependency, clone its upstream repository into the path expected by the application, check out the revision listed in the JSON file, then inspect and apply the corresponding patch with `git apply --check` followed by `git apply`. Native Console belongs under `n64-recomp-lab/moteur-n64-commun`. These steps restore source modifications only; toolchain setup, game-independent assets and runtime builds are still needed. GoldenEye's local generated game assets and prebuilt runtime are deliberately absent. Dreamcast also needs separately obtained GLEW, libchdr, SDL2, build tools; generated game data and binaries are excluded.
+
+The optional GoldenEye controller source adapter is separate from the PAL patch. After preparing its pinned source checkout, run `python outils/appliquer_routes_goldeneye.py --checkout <checkout> --check`, then repeat without `--check` before building with the port's own tools. This applies the input patch and copies the shared policy header; it does not build the port, provide game assets or modify a prebuilt runtime. Existing dedicated GoldenEye packages need a rebuilt engine to consume the new assignments.
 
 The current development environment uses Windows, Python with Tkinter, Pillow and CustomTkinter, Git, CMake/Ninja and C/C++ toolchains, plus the respective engine dependencies. The Python packages used directly by the front end are listed in `requirements.txt`. Exact build instructions and a reproducible dependency installer remain to be completed.
 

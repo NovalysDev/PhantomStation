@@ -29,17 +29,24 @@
 #define BIOS_VEC_ROMFONT   0x8C0000B4u
 #define BIOS_VEC_FLASHROM  0x8C0000B8u
 #define BIOS_VEC_GDROM     0x8C0000BCu
+#define BIOS_VEC_GDROM2    0x8C0000C0u
+/* The second GD-ROM vector uses the same ABI: r6=0 selects GD-ROM, -1
+ * manages superfunctions, 1..7 call guest handlers; r7 is the selector.
+ * Some games also call its BIOS entry point directly. */
+#define BIOS_ENTRY_GDROM2  0x8C0010F0u
 
 #define BIOS_VEC_FIRST     BIOS_VEC_SYSINFO
 #define BIOS_VEC_LAST      BIOS_VEC_GDROM
+/* Vecteur « divers », à part : r4 = 2 vérifie le disque (en-tête relu en
+ * 0x8C008100, où le jeu compare son numéro de produit). */
+#define BIOS_VEC_MISC      0x8C0000E0u
 
-/* Point each vector at itself, so a call through the table arrives at an
- * address sh4_bios_syscall() recognises. Call once after loading the game. */
+/* Install recognisable entry points. GDROM2 points at BIOS_ENTRY_GDROM2,
+ * which is also accepted when called directly. Call after loading the game. */
 void sh4_bios_install_vectors(SH4CPU *cpu);
 
-/* Service a call that landed on a vector address. Returns true if it handled
- * it, false if the address was not a BIOS vector - in which case the caller
- * should carry on with normal dispatch. */
+/* Service a call to a vector or supported BIOS entry point, including its
+ * physical/P1/P2 aliases. Returns false for normal guest code. */
 bool sh4_bios_syscall(SH4CPU *cpu);
 
 /* Where flashrom reads come from. Without this, reads return zeros, which most

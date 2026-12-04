@@ -2,7 +2,7 @@
 
 [Français](FEATURES.fr.md) · [Installation and test releases](../README.md) · [Contributing](../CONTRIBUTING.md)
 
-This guide describes the source as of **29 November 2026**. PhantomStation brings several recompilation engines and ports into one French/English Windows interface: **PlayStation, PlayStation 2, NES, Super Nintendo, Nintendo 64 and Dreamcast**. You supply your own game images.
+This guide describes the source as of **4 December 2026**. PhantomStation brings several recompilation engines and ports into one French/English Windows interface: **PlayStation, PlayStation 2, NES, Super Nintendo, Nintendo 64 and Dreamcast**. You supply your own game images.
 
 The project remains experimental. A successful build, boot screen or short play session does not establish that a game can be completed. Features depend on the engine, game and revision. **An existing game EXE keeps its engine features and shortcuts until rebuilt**; updating the library does not rebuild every game.
 
@@ -62,6 +62,18 @@ The default program folder is `Documents\PhantomStation\Jeux`, organized by cons
 On PS1, **Change page 1–16** selects a bank of the default card, not one of the twelve save-state slots. Normal memory-card saves, quick states and Rewind history are different functions. Older packages may require rebuilding before they can use cards selected in the library.
 
 From the library, **Return to compiler** keeps the session running; **Return to game** shows it again. **Quit game/Close launcher** requests closure and can stop the game process group if that request does not complete. In the current frontend, **Dreamcast windows stay separate from Tk**, so a stuck engine does not share the interface's input queue. This change alone does not repair a game's black screen.
+
+## Physical controllers and startup sounds
+
+Open **Settings → Controllers and ports…**, select the console and assign each player **Automatic**, **Keyboard**, **No device** or a detected pad. USB and Bluetooth devices appear together when Windows and SDL recognize them. **Refresh controllers** reads the device list again; **Save** stores an independent choice for each console. Assignments apply on the next launch from the library. With no saved assignments, the engine's existing preferences remain in use.
+
+Explicit choices are reserved first. Automatic allocation uses the remaining pads without assigning the same physical device to two ports. A missing explicitly selected pad leaves its port empty and does not become an automatic choice. Reconnecting can restore the assignment. Switching USB/Bluetooth, changing a Windows slot or reordering identical pads can require assigning them again. A path such as `XInput#0` identifies a Windows slot and does not guarantee permanent physical identity. Identical models without a stable path are distinguished by their occurrence among matching GUIDs; check their ports after reconnecting them.
+
+PS1 uses a separate **SDL3** inventory, matching its engine rather than the SDL2 inventory used elsewhere. An unavailable PS1 inventory is reported instead of choosing a device from the wrong backend. **Older game runtimes must be rebuilt** to include these native routes. This choice does not add players, multitap or multiplayer unsupported by an engine or game; button mappings remain engine-specific.
+
+The original startup sounds are **enabled by default**. The Settings checkbox disables or enables playback while retaining the files. Older standalone executables keep their embedded sound. Audio assets retain their separate provenance and licensing terms.
+
+This update concerns the source; the v1.0.10 portable ZIP is an older package. [Validation status and known blockers](VALIDATION-2026-12-04.md).
 
 ## PlayStation (PS1)
 

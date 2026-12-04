@@ -83,6 +83,7 @@ typedef struct {
 #define MAPLE_MDEN      0x005F6C14  /* SB_MDEN - DMA enable */
 #define MAPLE_MDST      0x005F6C18  /* SB_MDST - DMA start/status */
 #define MAPLE_MSYS      0x005F6C80  /* SB_MSYS - Maple system control */
+#define MAPLE_MSHTCL    0x005F6C88  /* SB_MSHTCL - hardware trigger clear */
 #define MAPLE_MMSEL     0x005F6C8C  /* SB_MMSEL - Maple multi-select */
 
 /* Controller button masks */
@@ -204,6 +205,10 @@ uint32_t dc_aica_reg_peek(uint32_t off);
 void dc_aica_reg_write(uint32_t off, uint32_t val);
 
 void dc_pvr_wait_vblank(DCHardware *hw);
+/* VBlank-out et H-Blank-in de Holly, à la ligne que le jeu programme dans
+ * l'image commencée au dernier dc_pvr_wait_vblank. Lit l'horloge seulement
+ * quand l'un d'eux est attendu. */
+void dc_spg_poll(DCHardware *hw);
 /* Relevé du rythme (PHANTOM_DC_RYTHME) : note un événement à la microseconde. */
 void dc_rythme(const char *quoi);
 
@@ -243,6 +248,7 @@ int dc_aica_channel_playing(unsigned ch);
 void dc_gdrom_init(DCHardware *hw);
 void dc_gdrom_signal_complete(DCHardware *hw);
 void dc_gdrom_signal_command_end(DCHardware *hw, int dma);
+void dc_gdrom_signal_dma_end(DCHardware *hw);
 int dc_gdrom_read_sectors(DCHardware *hw, uint32_t lba, uint32_t count, void *buf);
 
 #endif /* DC_HARDWARE_H */

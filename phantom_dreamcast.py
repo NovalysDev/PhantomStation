@@ -1,4 +1,5 @@
 from pathlib import Path
+import phantom_startup_sound as startup_audio
 import base64,hashlib,importlib.util,json,os,re,subprocess,tempfile,time,uuid,urllib.error,urllib.request,urllib.parse,zipfile,argparse,sys
 from phantom_nintendo import BASE,CSC,make_art
 from detection_doublons import SOURCE_ENTRY,encoded_source
@@ -184,7 +185,7 @@ def chercher_codes(titre,demarrage=None,log=print):
         if connu and (CODES_DOSSIER/connu).is_file(): return CODES_DOSSIER/connu
     return None
 
-def build_stub(icon,output,work,background=None,generic=False,house=False):
+def build_stub(icon,output,work,background=None,generic=False,house=False,startup_sound=None):
     source=(BASE/'unique_launcher.cs').read_text(encoding='utf-8-sig')
     target='            string game = task.Result;\n'
     if source.count(target)!=1: raise RuntimeError('Lanceur PhantomStation incompatible.')
@@ -194,7 +195,8 @@ def build_stub(icon,output,work,background=None,generic=False,house=False):
     source=source.replace('clock.Elapsed.TotalSeconds < 8.4','clock.Elapsed.TotalSeconds < 9.0')
     cs=work/'lanceur.cs';cs.write_text(source,encoding='utf-8')
     assets=BASE/'assets'; art=Path(background) if background else assets/'phantom-startup.png'
-    cmd=[str(CSC),'/nologo','/target:winexe','/out:'+str(output),'/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll', '/reference:System.IO.Compression.dll','/reference:System.IO.Compression.FileSystem.dll','/win32icon:'+str(icon),'/resource:'+str(art)+',art','/resource:'+str(assets/'logo-dreamcast.png')+',logo','/resource:'+str(assets/'son-demarrage-dreamcast.wav')+',sound',str(cs),str(BASE/'phantom_dreamcast_launcher.cs'),str(BASE/'phantom_dreamcast_vmu.cs'),str(BASE/'phantom_embedded_game.cs')]
+    sound=Path(startup_sound) if startup_sound is not None else startup_audio.sound_path('DC')
+    cmd=[str(CSC),'/nologo','/target:winexe','/out:'+str(output),'/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll', '/reference:System.IO.Compression.dll','/reference:System.IO.Compression.FileSystem.dll','/win32icon:'+str(icon),'/resource:'+str(art)+',art','/resource:'+str(assets/'logo-dreamcast.png')+',logo','/resource:'+str(sound)+',sound',str(cs),str(BASE/'phantom_dreamcast_launcher.cs'),str(BASE/'phantom_dreamcast_vmu.cs'),str(BASE/'phantom_embedded_game.cs')]
     if generic: cmd.insert(1,'/define:PHANTOM_DC_GENERIC'+(';PHANTOM_DC_HOUSE' if house else ''))
     result=subprocess.run(cmd,capture_output=True,text=True,errors='replace',creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     if result.returncode: raise RuntimeError('Création du lanceur Dreamcast impossible : '+result.stdout+'\n'+result.stderr)

@@ -48,6 +48,8 @@ static void copy_registers(SH4CPU *dst, const SH4CPU *src) {
     memcpy(dst->dmac_regs, src->dmac_regs, sizeof(dst->dmac_regs));
     memcpy(dst->tmu_regs, src->tmu_regs, sizeof(dst->tmu_regs));
     dst->mmucr=src->mmucr;
+    dst->pteh=src->pteh; dst->ptel=src->ptel; dst->ttb=src->ttb;
+    dst->tea=src->tea; dst->ptea=src->ptea; dst->expevt=src->expevt;
     memcpy(dst->utlb_addr, src->utlb_addr, sizeof(dst->utlb_addr));
     memcpy(dst->utlb_data1, src->utlb_data1, sizeof(dst->utlb_data1));
     memcpy(dst->utlb_data2, src->utlb_data2, sizeof(dst->utlb_data2));

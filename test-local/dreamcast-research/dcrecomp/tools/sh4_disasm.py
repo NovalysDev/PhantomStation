@@ -14,6 +14,17 @@ from collections import defaultdict
 
 # Dreamcast 1ST_READ.BIN load address
 LOAD_ADDR = 0x8C010000
+_FIXED = {0x0019: "div0u", 0x0048: "clrs", 0x0058: "sets"}
+_BYTE_LOGIC = {0xCC00: "tst.b", 0xCD00: "and.b", 0xCE00: "xor.b", 0xCF00: "or.b"}
+_CONTROL = {0: "sr", 1: "gbr", 2: "vbr", 3: "ssr", 4: "spc"}
+_CONTROL_SPECIAL = {0x003A: ("stc", "sgr, r{n}"),
+                    0x00FA: ("stc", "dbr, r{n}"),
+                    0x40FA: ("ldc", "r{n}, dbr"),
+                    0x4032: ("stc.l", "sgr, @-r{n}"),
+                    0x40F2: ("stc.l", "dbr, @-r{n}"),
+                    0x40F6: ("ldc.l", "@r{n}+, dbr"),
+                    0x00C3: ("movca.l", "r0, @r{n}")}
+_FLOAT_LOADS = {0xF08D: "fldi0", 0xF09D: "fldi1", 0xF07D: "fsrra"}
 
 def decode_sh4(opcode, pc):
     """Decode a single SH-4 16-bit instruction. Returns (mnemonic, operands, is_branch, branch_target)."""
@@ -30,6 +41,43 @@ def decode_sh4(opcode, pc):
 
     def sext12(v):
         return v if v < 2048 else v - 4096
+
+    # Complete the SH-4 forms used by real function entries and IRQ stubs.
+    # A missing disassembly form must not make the learner call valid code data.
+    # Encoding reference: Renesas SH-4 Software Manual, section 7.3.
+    if opcode in _FIXED:
+        return _FIXED[opcode], "", False, None
+    if (opcode & 0xF00F) == 0x2002:
+        return "mov.l", f"r{m}, @r{n}", False, None
+    if (opcode & 0xF0FF) == 0x4021:
+        return "shar", f"r{n}", False, None
+    if (opcode & 0xF00F) in (0x2007, 0x3004):
+        return ("div0s" if (opcode & 0xF000) == 0x2000 else "div1"), f"r{m}, r{n}", False, None
+    if (opcode & 0xF0FF) == 0x401B:
+        return "tas.b", f"@r{n}", False, None
+    if (opcode & 0xFF00) == 0xCA00:
+        return "xor", f"#0x{i:02X}, r0", False, None
+    if (opcode & 0xFF00) in _BYTE_LOGIC:
+        return _BYTE_LOGIC[opcode & 0xFF00], f"#0x{i:02X}, @(r0, gbr)", False, None
+
+    form, sub = opcode & 0xF00F, (opcode >> 4) & 15
+    if form in (0x0002, 0x400E, 0x4003, 0x4007) and (sub in _CONTROL or sub >= 8):
+        reg = _CONTROL[sub] if sub in _CONTROL else f"r{sub-8}_bank"
+        if form == 0x0002: return "stc", f"{reg}, r{n}", False, None
+        if form == 0x400E: return "ldc", f"r{n}, {reg}", False, None
+        if form == 0x4003: return "stc.l", f"{reg}, @-r{n}", False, None
+        return "ldc.l", f"@r{n}+, {reg}", False, None
+    if (opcode & 0xF0FF) in _CONTROL_SPECIAL:
+        mnemonic, operands = _CONTROL_SPECIAL[opcode & 0xF0FF]
+        return mnemonic, operands.format(n=n), False, None
+    if (opcode & 0xF0FF) in _FLOAT_LOADS:
+        return _FLOAT_LOADS[opcode & 0xF0FF], f"fr{n}", False, None
+    if (opcode & 0xF1FF) == 0xF0FD:
+        return "fsca", f"fpul, dr{n}", False, None
+
+    # LDTLB
+    if opcode == 0x0038:
+        return "ldtlb", "", False, None
 
     # NOP
     if opcode == 0x0009:
@@ -80,19 +128,14 @@ def decode_sh4(opcode, pc):
         addr = pc + 4 + disp
         return "mov.w", f"@(0x{addr:08X}), r{n}", False, None
 
-    # MOV.L Rm, @Rn (0010nnnnmmmm0110)
+    # MOV.L Rm, @-Rn (0010nnnnmmmm0110)
     if (opcode & 0xF00F) == 0x2006:
-        return "mov.l", f"r{m}, @r{n}", False, None
+        return "mov.l", f"r{m}, @-r{n}", False, None
 
     # MOV.L @Rm, Rn (0110nnnnmmmm0010)
     if (opcode & 0xF00F) == 0x6002:
         return "mov.l", f"@r{m}, r{n}", False, None
 
-    # MOV.L Rm, @-Rn (0010nnnnmmmm0110) -- actually 0010nnnnmmmm0110 is above
-    # MOV.L Rm, @-Rn (0010nnnnmmmm0110) -- 0010nnnnmmmm0110
-    # Let me be more precise:
-
-    # MOV.L Rm, @-Rn (0010nnnnmmmm0110) is already handled
     # MOV.L @Rm+, Rn (0110nnnnmmmm0110)
     if (opcode & 0xF00F) == 0x6006:
         return "mov.l", f"@r{m}+, r{n}", False, None

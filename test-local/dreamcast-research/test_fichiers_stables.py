@@ -16,11 +16,15 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 LAB = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('sr_stable', LAB / 'dcrecomp/tools/static_recompile.py')
 sr = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(sr)
+previous_path=sys.path[:]
+try:
+    sys.path.insert(0,str(LAB/'dcrecomp/tools'));spec.loader.exec_module(sr)
+finally:sys.path[:]=previous_path
 sys.path.insert(0, str(LAB))
 import apprentissage as learn  # noqa: E402
 
@@ -36,6 +40,11 @@ def fonction(addr, appels=(), next_func_addr=None):
 def traducteur(adresses, appels=None, geantes=()):
     rec = sr.SH4Recompiler.__new__(sr.SH4Recompiler)
     rec.functions = {a: None for a in adresses}
+    # This fixture tests only source partitioning with handwritten C. It must
+    # not manufacture identity metadata for code that was never SH4-emitted.
+    rec.guarded_native_calls = False
+    rec.relocatable_code = False
+    rec.write_emission_identity = lambda output: None
     appels = appels or {}
 
     def recompile_function(addr, info, next_func_addr=None):
@@ -113,16 +122,29 @@ class BlocsAppris(unittest.TestCase):
     def test_noms_stables_et_fonction_geante_legere(self):
         """Un bloc appris garde le nom de ses fichiers d'un essai à l'autre, et
         sa fonction géante reste compilée sans optimisation."""
-        bloc = {'base': 0x8C800000, 'data': bytes(0x4000), 'targets': [0x8C800000], 'file': 'bloc-0123456789ab.bin'}
+        base=0x8C800000
+        adresses=[base+0x40*i for i in range(300)]
+        data=bytearray(0x40*len(adresses))
+        for address in adresses:
+            offset=address-base
+            data[offset:offset+6]=b'\x07\xe0\x0b\0\x09\0'
+        # One genuinely larger emitted body exercises the heavy-file path,
+        # with a reduced test-only threshold instead of fabricated metadata.
+        data[0x40:0x80]=b'\x09\0'*29+b'\x07\xe0\x0b\0\x09\0'
+        bloc = {'base': base, 'data': bytes(data), 'targets': [base], 'file': 'bloc-0123456789ab.bin'}
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             stage = tmp / 'etape'; (stage / 'src/game').mkdir(parents=True); (stage / 'include/game').mkdir(parents=True)
 
             def recompile(binary, src, inc, base, entries):
-                adresses = [0x8C800000 + 0x40 * i for i in range(300)]
                 Path(inc).mkdir(parents=True, exist_ok=True)
-                Path(inc, 'game_functions.h').write_text(''.join(f'void func_{a:08X}(SH4CPU *cpu);\n' for a in adresses))
-                generer(traducteur(adresses, geantes={0x8C800040}), src)
+                with patch.multiple(sr,GUARDED_NATIVE_CALLS=True,RELOCATABLE=True), \
+                     patch.object(sr.SH4Recompiler,'GIANT_FUNCTION_CHARS',400):
+                    compiler=sr.SH4Recompiler(Path(binary).read_bytes(),base)
+                    compiler.functions={a:{'end':a+(0x40 if a==base+0x40 else 6)} for a in adresses}
+                    compiler.mid_entry_addrs=set()
+                    compiler.generate_header(str(Path(inc)/'game_functions.h'))
+                    compiler.recompile_stable(str(src))
             learn.translate_block(bloc, tmp, recompile, stage, 'essai')
             noms = sorted(p.name for p in (stage / 'src/game').glob('game_code_L*.c'))
             cle = learn._key(bloc)

@@ -23,6 +23,12 @@ import bibliotheque
 BASE = Path(__file__).resolve().parent
 LAB = BASE / 'test-local/dreamcast-research'
 
+# Une seule passe ne suffit pas : mesuree sur Jet Set Radio le 01/12/2026, chaque
+# passe d'apprentissage revele une nouvelle fenetre de RAM (0x8C220F54, puis
+# 0x8C2854F2, puis 0x8C28C864...). Le build s'arrete de lui-meme des qu'une
+# passe ne decouvre plus rien, donc ce nombre est un plafond, pas un cout.
+CANDIDATE_LEARNING_ROUNDS = '4'
+
 
 def _local():
     return Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData/Local') / 'PhantomStation'
@@ -227,6 +233,16 @@ def _reprendre_apprentissage(learn, game, source, boot_id):
         pass
 
 
+def _mises_a_jour_moteur_auto():
+    """Reconstruire un jeu après une partie pour la seule mise à jour du moteur ?
+    Non par défaut ; clé « mises_a_jour_moteur_auto » de compilateur.json."""
+    try:
+        reglages = json.loads((_local() / 'compilateur.json').read_text(encoding='utf-8'))
+        return reglages.get('mises_a_jour_moteur_auto') is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def prepare(game, builder=None, smoke=None, siblings=None):
     """Build an isolated candidate; never replace the player's current engine."""
     cache, state = _paths(game)
@@ -263,6 +279,14 @@ def prepare(game, builder=None, smoke=None, siblings=None):
         # reconstruit en version d'essai, même sans rien de nouveau appris.
         moteur = _moteur_actuel() if game.get('path') else None
         mise_a_jour = moteur is not None and _moteur_du_jeu(game, cache) != moteur
+        # Une simple mise à jour du moteur (rien de nouveau appris) n'est plus
+        # reconstruite après chaque partie : pendant les corrections du moteur,
+        # chaque jeu lancé se recompilait. Elle se fera à la recompilation
+        # voulue, une fois les corrections validées (réglage
+        # « mises_a_jour_moteur_auto » de compilateur.json pour la rétablir).
+        if mise_a_jour and not entries and not _mises_a_jour_moteur_auto():
+            _status(game, 'aucun', 'Moteur plus récent disponible : il sera appliqué à la prochaine recompilation du jeu.')
+            return False
         if mise_a_jour:
             fingerprint = hashlib.sha256((fingerprint + moteur).encode('ascii')).hexdigest()
         if (not entries and not mise_a_jour) or fingerprint == _rejected(game):
@@ -290,7 +314,7 @@ def prepare(game, builder=None, smoke=None, siblings=None):
             sandbox_local = folder / 'local'
             _snapshot_profile(merged, sandbox_local / 'PhantomStation/Dreamcast-apprentissage' / boot_id)
             os.environ['LOCALAPPDATA'] = str(sandbox_local)
-            os.environ['PHANTOM_DC_LEARN_ROUNDS'] = '1'
+            os.environ['PHANTOM_DC_LEARN_ROUNDS'] = previous_rounds or CANDIDATE_LEARNING_ROUNDS
             os.environ['PHANTOM_DC_STRICT_LEARN'] = '1'
             os.environ['PHANTOM_DC_KEEP_WORK'] = str(folder / 'travail')
             if builder is None:
@@ -313,7 +337,18 @@ def prepare(game, builder=None, smoke=None, siblings=None):
                 smoke_dir = folder / 'verification'
                 learn.learning_run(binary, boot, disc, smoke_dir, seconds=75)
                 log = (smoke_dir / 'journal.log').read_text(encoding='utf-8', errors='replace')
-                if '[FRAME] 120 rendered' not in log or '[PLATFORM] SDL2 shutdown' not in log:
+                # Un jeu qui se bloque plus loin (écran noir) est fermé par la
+                # garde de l'essai (« fermeture forcee ») : il a bien démarré, et
+                # c'est ce blocage que l'apprentissage doit réparer (102 Dalmatiens,
+                # 27/11/2026). Il faut seulement qu'il ait affiché ses images.
+                fermeture = '[PLATFORM] SDL2 shutdown' in log or '[TEST] fermeture forcee' in log
+                if '[FRAME] 120 rendered' not in log or not fermeture:
+                    # Un essai qui ne demarre pas reste instructif : ce qu'il a
+                    # appris est garde, sinon chaque tentative repart du meme
+                    # point et le jeu ne progresse jamais (Jet Set Radio,
+                    # 01/12/2026 : une fenetre de RAM par passe).
+                    _garder_appris(sandbox_local / 'PhantomStation/Dreamcast-apprentissage' / boot_id,
+                                   boot_id, game, previous_local)
                     raise ValueError('Le moteur d’essai n’a pas passé la vérification de démarrage.')
             else:
                 smoke(binary, boot, disc)
@@ -365,6 +400,30 @@ def prepare(game, builder=None, smoke=None, siblings=None):
                 _check_snapshot(stage)
                 for item in stage.iterdir(): item.unlink()
                 stage.rmdir()
+
+
+def _garder_appris(snapshot, boot_id, jeu, local_reel):
+    """Fusionne dans la vraie memoire ce qu'un moteur d'essai rejete a appris.
+
+    Le build d'essai tourne avec LOCALAPPDATA redirige vers un bac a sable ; sans
+    cette fusion, tout ce qu'il a decouvert disparait avec le candidat refuse.
+    """
+    if not (snapshot / 'profil.json').is_file():
+        return
+    ancien = os.environ.get('LOCALAPPDATA')
+    if local_reel is None:
+        os.environ.pop('LOCALAPPDATA', None)
+    else:
+        os.environ['LOCALAPPDATA'] = str(local_reel)
+    try:
+        _merge_confirmed_profile(jeu, snapshot, boot_id)
+    except (OSError, ValueError):
+        pass                      # un profil en conflit ne doit pas masquer l'echec d'essai
+    finally:
+        if ancien is None:
+            os.environ.pop('LOCALAPPDATA', None)
+        else:
+            os.environ['LOCALAPPDATA'] = ancien
 
 
 def _merge_confirmed_profile(game, state, boot_id):

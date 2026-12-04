@@ -4,8 +4,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "pal_cdda.h"
 
-typedef struct { uint32_t start, end, stored; int type; } Track;
+typedef struct { uint32_t start, end, stored; int type, control; } Track;
 static Track tracks[99];
 static unsigned ntracks, per_hunk, hunk_bytes;
 static uint32_t cached = UINT32_MAX;
@@ -36,7 +37,8 @@ static int pal_chd_finish_open(chd_error err) {
         uint32_t start = lba + (uint32_t)pregap;
         tracks[i] = (Track){start, start + (uint32_t)(frames - in_file - pad),
                             stored + (uint32_t)in_file,
-                            !strcmp(type,"MODE1_RAW") ? 1 : !strcmp(type,"MODE1") ? 2 : 0};
+                            !strcmp(type,"MODE1_RAW") ? 1 : !strcmp(type,"MODE1") ? 2 : 0,
+                            !strcmp(type,"AUDIO") ? 0 : 4};
         lba = start + (uint32_t)(frames - in_file);
         stored += ((uint32_t)frames + 3u) & ~3u;
         ntracks++;
@@ -64,6 +66,7 @@ int pal_chd_switch_stream(FILE *stream) {
     unsigned ancien_n = ntracks, ancien_par = per_hunk, ancien_octets = hunk_bytes;
     disc = NULL; buffer = NULL; ntracks = 0; cached = UINT32_MAX;
     if (pal_chd_finish_open(chd_open_file(stream, CHD_OPEN_READ, NULL, &disc)) == 0) {
+        pal_cdda_stop();
         if (ancien) chd_close(ancien);
         free(ancien_tampon);
         return 0;
@@ -73,6 +76,19 @@ int pal_chd_switch_stream(FILE *stream) {
     disc = ancien; buffer = ancien_tampon; memcpy(tracks, anciennes, sizeof tracks);
     ntracks = ancien_n; per_hunk = ancien_par; hunk_bytes = ancien_octets; cached = UINT32_MAX;
     return -1;
+}
+
+/* BIOS addresses are FAD (LBA + 150), including track metadata. End is
+ * exclusive, matching tracks[].end and the lead-out position in the TOC. */
+unsigned pal_chd_track_count(void) { return ntracks; }
+int pal_chd_track_info(unsigned number, uint32_t *first, uint32_t *end, unsigned *control) {
+    if (!number || number > ntracks) return -1;
+    const Track *track = &tracks[number-1];
+    if (track->end <= track->start || track->end > 0x00FFFFFFu-150u) return -1;
+    if (first) *first = track->start + 150u;
+    if (end) *end = track->end + 150u;
+    if (control) *control = (unsigned)track->control;
+    return 0;
 }
 
 int pal_chd_sector(uint32_t lba, unsigned char out[2048]) {
@@ -91,6 +107,118 @@ int pal_chd_sector(uint32_t lba, unsigned char out[2048]) {
         return 0;
     }
     return -1;
+}
+
+int pal_chd_audio_sector(uint32_t fad, int16_t out[1176]) {
+    if (fad < 150u || !out) return -1;
+    uint32_t lba = fad - 150u;
+    for (unsigned i = 0; i < ntracks; i++) {
+        Track t = tracks[i];
+        /* Padding/pregap between two audio tracks is silence, not a failed
+         * data read and not the beginning of the following PCM sector. */
+        if (lba < t.start && i && !t.control && !tracks[i-1].control && lba >= tracks[i-1].end) {
+            memset(out, 0, 2352);
+            return 0;
+        }
+        if (lba < t.start || lba >= t.end) continue;
+        if (t.control || !per_hunk || !buffer) return -1;
+        uint32_t frame = t.stored + lba - t.start, hunk = frame / per_hunk;
+        if (cached != hunk) {
+            if (chd_read(disc, hunk, buffer) != CHDERR_NONE) return -1;
+            cached = hunk;
+        }
+        size_t offset = (frame % per_hunk) * 2448u;
+        if (offset + 2352u > hunk_bytes) return -1;
+        /* GDROM_TRACK_METADATA_TAG audio is stored big-endian in CHD. */
+        for (unsigned sample = 0; sample < 1176; sample++)
+            out[sample] = (int16_t)(((uint16_t)buffer[offset+sample*2] << 8) | buffer[offset+sample*2+1]);
+        return 0;
+    }
+    return -1;
+}
+
+/* CD audio transport. Clocked by the AICA mixer, including muted output. */
+static struct {
+    uint32_t first, end, fad, cached_fad;
+    unsigned repeat, offset;
+    int state; /* 0 none, 1 playing, 2 paused, 3 ended, 4 read error */
+    int16_t sector[1176];
+} g_cdda = { .cached_fad = UINT32_MAX };
+
+void pal_cdda_stop(void) {
+    g_cdda.state = 0; g_cdda.fad = 0; g_cdda.offset = 0;
+    g_cdda.cached_fad = UINT32_MAX; g_cdda.repeat = 0;
+}
+
+static int cdda_track_at(uint32_t fad, uint32_t *end, unsigned *control) {
+    for (unsigned track = 1; track <= pal_chd_track_count(); track++) {
+        uint32_t first, last; unsigned flags;
+        if (!pal_chd_track_info(track, &first, &last, &flags) && first <= fad && fad < last) {
+            if (end) *end = last;
+            if (control) *control = flags;
+            return (int)track;
+        }
+    }
+    return 0;
+}
+
+int pal_cdda_play(uint32_t first, uint32_t end, unsigned repeat) {
+    unsigned first_flags, last_flags;
+    int first_track = cdda_track_at(first, NULL, &first_flags);
+    int last_track = end > first ? cdda_track_at(end-1, NULL, &last_flags) : 0;
+    if (!first_track || !last_track || first_flags || last_flags || repeat > 15) return -1;
+    for (int track = first_track; track <= last_track; track++) {
+        unsigned flags;
+        if (pal_chd_track_info((unsigned)track, NULL, NULL, &flags) || flags) return -1;
+    }
+    g_cdda.first = first; g_cdda.end = end; g_cdda.fad = first;
+    g_cdda.repeat = repeat; g_cdda.offset = 0; g_cdda.cached_fad = UINT32_MAX;
+    g_cdda.state = 1;
+    return 0;
+}
+
+int pal_cdda_seek(uint32_t fad) {
+    uint32_t end;
+    if (!cdda_track_at(fad, &end, NULL)) return -1;
+    g_cdda.first = g_cdda.fad = fad; g_cdda.end = end;
+    g_cdda.offset = 0; g_cdda.cached_fad = UINT32_MAX; g_cdda.repeat = 0;
+    g_cdda.state = 2;
+    return 0;
+}
+
+void pal_cdda_pause(void) { if (g_cdda.state == 1) g_cdda.state = 2; }
+void pal_cdda_resume(void) { if (g_cdda.state == 2 && g_cdda.fad < g_cdda.end) g_cdda.state = 1; }
+
+unsigned pal_cdda_status(uint32_t *fad, unsigned *repeat) {
+    static const unsigned status[] = {0x15, 0x11, 0x12, 0x13, 0x14};
+    if (fad) *fad = g_cdda.fad;
+    if (repeat) *repeat = g_cdda.repeat;
+    return status[g_cdda.state];
+}
+
+void pal_cdda_sample(int16_t stereo[2]) {
+    stereo[0] = stereo[1] = 0;
+    if (g_cdda.state != 1) return;
+    if (g_cdda.cached_fad != g_cdda.fad) {
+        if (pal_chd_audio_sector(g_cdda.fad, g_cdda.sector)) {
+            fprintf(stderr, "[CDDA] audio sector unavailable at FAD %u\n", g_cdda.fad);
+            g_cdda.state = 4;
+            return;
+        }
+        g_cdda.cached_fad = g_cdda.fad;
+    }
+    stereo[0] = g_cdda.sector[g_cdda.offset*2];
+    stereo[1] = g_cdda.sector[g_cdda.offset*2+1];
+    if (++g_cdda.offset < 588) return;
+    g_cdda.offset = 0; g_cdda.cached_fad = UINT32_MAX;
+    if (++g_cdda.fad < g_cdda.end) return;
+    if (g_cdda.repeat) {
+        if (g_cdda.repeat != 15) g_cdda.repeat--;
+        g_cdda.fad = g_cdda.first;
+    } else {
+        g_cdda.fad = g_cdda.end-1;
+        g_cdda.state = 3;
+    }
 }
 
 static uint32_t le32(const unsigned char *p) {

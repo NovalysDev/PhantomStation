@@ -1,5 +1,19 @@
 # PhantomStation
 
+**Mise à jour des sources du 4 décembre 2026 :** les correctifs et le choix des manettes ci-dessous concernent les sources de développement. Le ZIP portable v1.0.10 reste un ancien paquet de test. [Vérifications et limites actuelles](docs/VALIDATION-2026-12-04.md).
+
+Dans **Paramètres → Manettes et ports…**, choisis une console puis, pour chaque joueur, **Automatique**, **Clavier**, **Aucun périphérique** ou une manette physique détectée. USB et Bluetooth apparaissent ensemble si Windows et le moteur SDL les reconnaissent. Enregistre, puis relance le jeu depuis la bibliothèque. Sans affectation enregistrée pour une console, ses réglages habituels sont conservés.
+
+Une manette choisie explicitement est réservée avant le mode automatique et n’est attribuée qu’à un port. Si elle manque, son port reste vide ; une autre manette ne prend pas sa place. Un rebranchement peut la retrouver. Passer de l’USB au Bluetooth ou changer de slot Windows peut demander de refaire l’affectation : un chemin comme `XInput#0` représente un slot, pas un numéro de série physique permanent. Pour deux modèles identiques sans chemin de périphérique stable, l’ordre des exemplaires sert de secours : vérifie les ports après un rebranchement. Les anciens jeux doivent être reconstruits pour intégrer ces routes ; ce menu ne remplace pas leur moteur. La PS1 utilise un inventaire SDL3 distinct. Les touches et le nombre de joueurs possibles restent propres au moteur et au jeu.
+
+![Vrai menu d’affectation des manettes](docs/screenshots/controller-ports.jpg)
+
+Capture réelle du menu PS1 : clavier au port 1, manette Xbox au port 2. Elle montre le réglage de l’interface et ne valide pas une partie.
+
+Les sons de démarrage d’origine sont conservés et actifs par défaut. La case des paramètres permet de couper ou réactiver leur lecture ; leurs fichiers et leur provenance restent conservés. Le logiciel ne leur attribue pas une nouvelle licence.
+
+**Sega Rally 2 reste bloqué dans le dernier essai**, sur du code non appris puis un accès mémoire invalide. Les anciennes captures en 3D appartiennent à une autre révision. Aucun nouveau résultat de jouabilité complète n’est annoncé pour GoldenEye.
+
 > **Version de test :** toutes les consoles peuvent présenter des bugs. La Dreamcast reste particulièrement expérimentale. Utilise **F10** pour signaler un problème et transmettre le journal du jeu.
 
 La compilation PS2 et Dreamcast conserve localement des informations propres à chaque disque. Elles peuvent être reprises lors d’une prochaine compilation du même jeu. L’exécutable d’origine reste intact et la compatibilité complète n’est pas garantie.
@@ -61,6 +75,8 @@ Depuis la bibliothèque ou le bouton de lancement du compilateur, le lanceur du 
 Avant une compilation, PhantomStation recherche les jeux de la même console dans la bibliothèque et le dossier de sortie. Il avertit si un nom est similaire ou si l'image semble identique, puis laisse le choix de continuer. Les nouveaux EXE contiennent une petite empreinte calculée sur des portions de l'image ; les anciens jeux sont reconnus par leur nom. Une différence de version, de format ou de nom peut empêcher la détection ; un nom similaire ne prouve pas que les jeux sont identiques.
 
 L'animation utilise le logo et le thème de la console sélectionnée. Les sons PS1 et PS2 utilisent les fichiers déjà fournis. La NES, la Super Nintendo et la Nintendo 64 n'avaient pas de musique de démarrage commune à tous leurs jeux : leurs trois thèmes dans PhantomStation sont des compositions originales, et le son propre au jeu suit normalement. Logos : [NES](https://commons.wikimedia.org/wiki/File:NES_logo.svg), [Super Nintendo PAL](https://commons.wikimedia.org/wiki/File:Super_Nintendo_PAL_logo.png), [Nintendo 64](https://www.mariowiki.com/File:N64_Logo.svg), [PlayStation 2](https://commons.wikimedia.org/wiki/File:PlayStation_2_logo.svg).
+
+Les sons de démarrage fournis restent disponibles et sont actifs par défaut. Dans Paramètres → Son de démarrage, la case « Activer le son de démarrage » permet de les couper ou de les réactiver ; choisir un WAV personnel reste facultatif. Le réglage suit les lanceurs mis à jour dans PhantomStation ; un ancien EXE ouvert directement conserve son son intégré.
 
 Pour les jeux PS2, la recherche de jaquette peut utiliser le numéro du disque dans le [catalogue PCSX2](https://github.com/PCSX2/pcsx2/blob/master/bin/resources/GameIndex.yaml) et les images [Libretro](https://github.com/libretro-thumbnails/Sony_-_PlayStation_2).
 

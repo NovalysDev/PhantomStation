@@ -80,7 +80,8 @@ class FonctionsGeantes(unittest.TestCase):
         self.assertEqual(cibles.get('func_8C000300'), {'call'})      # appel ordinaire
 
     def test_fichier_a_part(self):
-        rec = sr.SH4Recompiler.__new__(sr.SH4Recompiler)
+        rec = sr.SH4Recompiler(b'', 0x8C000100)
+        rec.guarded_native_calls = False  # legacy writer with a supplied C body
         rec.functions = {0x8C000100: None, 0x8C000400: None}
         geant = CODE + '\n/* ' + 'x' * (sr.SH4Recompiler.GIANT_FUNCTION_CHARS + 10) + ' */\n'
         rec.recompile_function = lambda addr, info, next_func_addr=None: geant if addr == 0x8C000100 else 'void func_8C000400(SH4CPU *cpu) { }\n'

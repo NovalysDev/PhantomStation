@@ -2,8 +2,16 @@
 // Une sélection faite ensuite par le joueur reste libre jusqu'au prochain lancement.
 #pragma once
 #include <cstring>
+#include <cstdio>
 
 static bool phantom_select_first_controller(LauncherModel* model, const LauncherPad* pads, int count) {
+    // Explicit app configuration is applied by the native runtime. Never let
+    // this legacy P1 convenience hook replace it with the first connected pad.
+    for (int seat = 0; seat < LNG_MAX_PLAYERS; ++seat) {
+        char key[48];
+        std::snprintf(key, sizeof(key), "PHANTOM_CONTROLLER_P%d", seat + 1);
+        if (SDL_getenv(key)) return true;
+    }
     if (!model || !pads || count <= 0) return false;
     if (model->s.player_src[0] == 2) {
         for (int i = 0; i < count; ++i) {

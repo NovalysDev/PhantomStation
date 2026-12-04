@@ -11,6 +11,9 @@ void aica_pcm_reset(void);
 void aica_pcm_key_execute(uint32_t *registers);
 void aica_pcm_reg_write(const uint32_t *registers, uint32_t offset);
 void aica_pcm_set_master(unsigned mvol, unsigned mono);
+/* Drive connection; the provider emits one stereo frame at 44.1 kHz.
+ * It runs on the mixer thread and must not recursively pump AICA. */
+void aica_pcm_set_external(void (*read_frame)(int16_t stereo[2]));
 uint32_t aica_pcm_position(unsigned channel);
 uint32_t aica_pcm_status(unsigned channel);
 uint32_t aica_pcm_status_ex(unsigned channel, int clear);

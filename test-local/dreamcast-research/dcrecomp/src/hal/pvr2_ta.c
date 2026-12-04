@@ -571,7 +571,15 @@ static int g_ta_has_drawn = 0;
 
 int pvr2_ta_has_drawn(void) { return g_ta_has_drawn; }
 
+void (*pvr2_ta_attente_prolongee)(void) = NULL;
+
 void pvr2_ta_reset(void) {
+    /* Images vides en série après des images dessinées : le jeu attend (Alone
+     * in the Dark à l'ouverture du portail, 27/11/2026). Signalé au plus 3 fois. */
+    { static unsigned vides = 0, signalees = 0;
+      if (g_ta_has_drawn && g_ta.total_vertices == 0) {
+          if (++vides == 300 && signalees < 3 && pvr2_ta_attente_prolongee) { signalees++; pvr2_ta_attente_prolongee(); }
+      } else vides = 0; }
     if (g_ta.total_vertices > 0) g_ta_has_drawn = 1;
     /* Report the first frame that actually carries geometry: the interesting
      * moment is when a game stops submitting empty lists. */

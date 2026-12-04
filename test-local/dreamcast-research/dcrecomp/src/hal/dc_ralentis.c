@@ -17,8 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char *noms[RAL_N] = { "disque", "textures", "dessin", "affichage", "son", "arm7" };
-static uint64_t depuis[RAL_N];          /* début de la mesure en cours */
+static const char *noms[RAL_N] = { "disque", "textures", "dessin", "affichage", "son", "arm7" };static uint64_t depuis[RAL_N];          /* début de la mesure en cours */
 static uint64_t image_us[RAL_N];        /* cumul depuis l'image précédente */
 static uint64_t minute_us[RAL_N];       /* cumul depuis le dernier bilan */
 static int profondeur[RAL_N];
@@ -27,6 +26,23 @@ static int ouvert;
 static uint64_t debut_partie, derniere_image, debut_minute;
 static unsigned images_minute, lentes_minute, lignes;
 static uint64_t pire_minute;
+
+/* Atelier : au gel, ecrire l'etat complet du processeur et la chaine des
+ * derniers appels indirects. Le code genere du jeu fournit cette chaine ; un
+ * binaire qui ne la fournit pas laisse le pointeur nul, d'ou le weak. */
+extern void dcrecomp_dump_calltrace(int count) __attribute__((weak));
+
+static void dump_gel(FILE *f, const SH4CPU *c) {
+    if (!f || !c) return;
+    fprintf(f, "        vbr=%08X spc=%08X ssr=%08X mach=%08X gbr=%08X fpul=%08X\n",
+            c->vbr, c->spc, c->ssr, c->mach, c->gbr, c->fpul);
+    for (int i = 0; i < 16; i += 4)
+        fprintf(f, "        r%-2d=%08X r%-2d=%08X r%-2d=%08X r%-2d=%08X\n",
+                i, c->r[i], i + 1, c->r[i + 1], i + 2, c->r[i + 2], i + 3, c->r[i + 3]);
+    fflush(f);
+    /* La chaine part sur stdout, que le lanceur envoie deja dans son journal. */
+    if (dcrecomp_dump_calltrace) dcrecomp_dump_calltrace(16);
+}
 
 static void ouvrir(void) {
     if (ouvert) return;
@@ -111,6 +127,7 @@ static DWORD WINAPI veille_gels(void *param) {
                     fprintf(journal, "   20.0 s  GEL : aucune image depuis le lancement");
                     if (c) fprintf(journal, " ; le jeu est en pc=%08X pr=%08X r15=%08X sr=%08X", c->pc, c->pr, c->r[15], c->sr);
                     fprintf(journal, "\n"); fflush(journal);
+                    if (getenv("PHANTOM_DC_GEL_DUMP")) dump_gel(journal, c);
                 }
             }
             continue;
@@ -123,6 +140,7 @@ static DWORD WINAPI veille_gels(void *param) {
             fprintf(journal, "%7.1f s  GEL : plus aucune image depuis 5 s", (now - debut_partie) / 1e6);
             if (c) fprintf(journal, " ; le jeu est en pc=%08X pr=%08X r15=%08X sr=%08X", c->pc, c->pr, c->r[15], c->sr);
             fprintf(journal, "\n"); fflush(journal);
+            if (getenv("PHANTOM_DC_GEL_DUMP")) dump_gel(journal, c);
             /* Atelier : PHANTOM_DC_GEL_RAM=fichier garde la mémoire du jeu au moment du gel. */
             const char *ram = getenv("PHANTOM_DC_GEL_RAM");
             if (ram && c && c->ram) {

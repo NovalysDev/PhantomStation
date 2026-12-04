@@ -14,6 +14,7 @@ import wave
 import tomllib
 import tkinter as tk
 from pathlib import Path
+import phantom_startup_sound as startup_audio
 from phantom_portable import configure_portable_tools, local_ps1_dependencies, prepare_ps1_unicode, stage_ps1_archives, utf8_build_command
 from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageTk
@@ -193,6 +194,7 @@ def launch_game(exe, parent):
     try:
         env = os.environ.copy()
         env['PHANTOM_SPLASH_EXE'] = str(BASE / 'unique_stub.exe')
+        env['PHANTOM_STARTUP_SOUND_ENABLED'] = '1' if startup_audio.enabled() else '0'
         try:
             env['PHANTOM_GAME_TITLE'] = str(tomllib.loads((exe.parent / 'game.toml').read_text(encoding='utf-8-sig')).get('game', {}).get('name') or exe.stem.replace('_', ' '))
         except (OSError, ValueError):
@@ -687,6 +689,39 @@ class App:
         self.settings_folder_button = button(storage_body, 'Changer le dossier des jeux', self.select_output_directory, width=210)
         self.settings_folder_button.pack(anchor='w')
 
+        audio_panel = panel(settings); audio_panel.pack(fill='x', pady=(14, 0))
+        audio_body = ctk.CTkFrame(audio_panel, fg_color='transparent'); audio_body.pack(fill='x', padx=18, pady=18)
+        ctk.CTkLabel(audio_body, text=tr('Son de démarrage'), text_color=TEXT, font=('Segoe UI', 16, 'bold'), anchor='w').pack(fill='x')
+        self.startup_sound_enabled = tk.BooleanVar(value=startup_audio.enabled())
+        self.startup_sound_box = ctk.CTkCheckBox(audio_body, text=tr('Activer le son de démarrage'), variable=self.startup_sound_enabled,
+            command=self.toggle_startup_sound, text_color=TEXT, font=('Segoe UI', 12), fg_color=ACCENT)
+        self.startup_sound_box.pack(anchor='w', pady=(12, 8))
+        audio_choice = ctk.CTkFrame(audio_body, fg_color='transparent'); audio_choice.pack(fill='x')
+        self.sound_console = tk.StringVar(value='PS1')
+        ctk.CTkOptionMenu(audio_choice, values=['PS1', 'PS2', 'NES', 'SNES', 'N64', 'DC'], variable=self.sound_console,
+            command=lambda _value: self.refresh_startup_sound(), width=100).pack(side='left', padx=(0, 10))
+        self.startup_sound_choose = button(audio_choice, 'Personnaliser le son…', self.choose_startup_sound, width=220)
+        self.startup_sound_choose.pack(side='left')
+        self.startup_sound_info = tk.StringVar()
+        ctk.CTkLabel(audio_body, textvariable=self.startup_sound_info, text_color=MUTED, font=('Segoe UI', 11), anchor='w', wraplength=650).pack(fill='x', pady=(8, 0))
+        ctk.CTkLabel(audio_body, text=tr('S’applique aux nouvelles compilations et aux lanceurs mis à jour dans PhantomStation. Un EXE ouvert directement conserve son son intégré.'),
+            text_color=MUTED, font=('Segoe UI', 11), anchor='w', wraplength=650).pack(fill='x', pady=(6, 0))
+        self.refresh_startup_sound()
+
+        controllers_panel = panel(settings); controllers_panel.pack(fill='x', pady=(14, 0))
+        controllers_body = ctk.CTkFrame(controllers_panel, fg_color='transparent')
+        controllers_body.pack(fill='x', padx=18, pady=14)
+        ctk.CTkLabel(controllers_body,
+            text='Controllers and players' if load_language() == 'en' else 'Manettes et joueurs',
+            text_color=TEXT, font=('Segoe UI', 16, 'bold'), anchor='w').pack(fill='x')
+        ctk.CTkLabel(controllers_body,
+            text=('Choose the USB or Bluetooth controller for each player port.' if load_language() == 'en' else
+                  'Choisis la manette USB ou Bluetooth affectée à chaque port de joueur.'),
+            text_color=MUTED, wraplength=650, anchor='w').pack(fill='x', pady=(4, 10))
+        import phantom_controllers
+        button(controllers_body, 'Controllers and ports…' if load_language() == 'en' else 'Manettes et ports…',
+               lambda: phantom_controllers.show_settings(self.root), width=240).pack(anchor='w')
+
         title = ctk.CTkFrame(creation, fg_color='transparent')
         title.pack(fill='x', pady=(0, 10))
         self.console = tk.StringVar(value='PS1')
@@ -974,6 +1009,33 @@ The selected interface language does not translate the game itself: the game lan
         self.update_navigation()
         if key == 'library': self.library.refresh()
 
+
+    def refresh_startup_sound(self):
+        selected = startup_audio.selected_path(self.sound_console.get())
+        self.startup_sound_info.set((tr('Son personnel : ') + selected.name) if selected else
+            tr('Son d’origine de la console.') if startup_audio.default_path(self.sound_console.get()) else
+            tr('Son de démarrage indisponible pour cette console.'))
+
+    def toggle_startup_sound(self):
+        if self.busy:
+            self.startup_sound_enabled.set(startup_audio.enabled())
+            return
+        try:
+            startup_audio.set_enabled(self.startup_sound_enabled.get())
+        except OSError as exc:
+            self.startup_sound_enabled.set(startup_audio.enabled())
+            messagebox.showerror(tr('Son de démarrage'), str(exc), parent=self.root)
+
+    def choose_startup_sound(self):
+        if self.busy: return
+        selected = filedialog.askopenfilename(parent=self.root, title=tr('Choisir un fichier WAV…'), filetypes=[('WAV PCM', '*.wav')])
+        if not selected: return
+        try:
+            startup_audio.set_file(self.sound_console.get(), selected)
+            self.startup_sound_enabled.set(True)
+            self.refresh_startup_sound()
+        except (OSError, ValueError, EOFError, wave.Error) as exc:
+            messagebox.showerror(tr('Son de démarrage'), str(exc), parent=self.root)
 
     def change_console(self, value, update_status=True):
         if value != self.console_active:
@@ -1505,6 +1567,7 @@ The selected interface language does not translate the game itself: the game lan
             return
         env = os.environ.copy()
         env['PHANTOM_SPLASH_EXE'] = str(BASE / 'unique_stub.exe')
+        env['PHANTOM_STARTUP_SOUND_ENABLED'] = '1' if startup_audio.enabled() else '0'
         try:
             env['PHANTOM_GAME_TITLE'] = str(tomllib.loads((exe.parent / 'game.toml').read_text(encoding='utf-8-sig')).get('game', {}).get('name') or exe.stem.replace('_', ' '))
         except (OSError, ValueError):
@@ -1700,25 +1763,7 @@ The selected interface language does not translate the game itself: the game lan
             return
         if not self.confirm_existing_game('PS2', name):
             return
-        ps2_sound = BASE / 'assets/son-demarrage-ps2.wav'
-        if not ps2_sound.is_file():
-            selected = filedialog.askopenfilename(title=tr('Choisir le son de démarrage PS2'), filetypes=[('Son WAV', '*.wav')])
-            if not selected:
-                messagebox.showinfo(tr('Son PS2 requis'), tr('Sélectionne un son de démarrage PS2 au format WAV pour continuer.'))
-                return
-            try:
-                source = Path(selected)
-                if source.stat().st_size > 10 * 1024 * 1024:
-                    raise ValueError('Le fichier dépasse 10 Mo.')
-                with wave.open(str(source), 'rb') as sound:
-                    if sound.getcomptype() != 'NONE' or sound.getnchannels() not in (1, 2) or sound.getsampwidth() not in (1, 2):
-                        raise ValueError('Le fichier doit être un WAV PCM mono ou stéréo.')
-                data = source.read_bytes()
-                with ps2_sound.open('xb') as dest:
-                    dest.write(data)
-            except (OSError, ValueError, EOFError, wave.Error) as exc:
-                messagebox.showerror(tr('Son PS2 invalide'), 'Impossible d’utiliser ce fichier WAV :\n' + str(exc))
-                return
+        ps2_sound = startup_audio.sound_path('PS2')
         output_dir = console_directory(self.output_dir, 'PS2')
         try:
             output_dir.mkdir(parents=True, exist_ok=True)

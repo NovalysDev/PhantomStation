@@ -166,11 +166,16 @@ static void watch_check(uint32_t addr, uint32_t val) {
     uint32_t wa=addr & 0x1fffffffu;
     int hit = (g_watch_addr && wa <= (g_watch_addr & 0x1fffffffu) + 3 && (uint64_t)wa + 3 >= (g_watch_addr & 0x1fffffffu))
            || (g_watch_addr2 && wa <= (g_watch_addr2 & 0x1fffffffu) + 3 && (uint64_t)wa + 3 >= (g_watch_addr2 & 0x1fffffffu));
+    /* DCRECOMP_WATCH_APRES_MS : ne rien noter avant ce délai. Les remises à
+     * zéro de la mémoire au démarrage épuisaient les 60 lignes avant
+     * l'écriture cherchée (objet de Tony Hawk 2 effacé après sa construction). */
+    { static long apres = -2; if (apres == -2) { const char *e = getenv("DCRECOMP_WATCH_APRES_MS"); apres = e ? atol(e) : 0; }
+      if (hit && apres > 0 && platform_get_ticks_ms() < (uint64_t)apres) hit = 0; }
     if (hit) {
         static unsigned long n = 0;
         n++;
         if (n <= 60 || (n % 5000) == 0) {
-            printf("[WATCH] t=%llu irq=%llu masked=%llu sr=%08X write 0x%08X = 0x%08X\n", (unsigned long long)platform_get_ticks_ms(), (unsigned long long)g_irq_delivered, (unsigned long long)g_irq_masked, g_cpu_ref ? g_cpu_ref->sr : 0, addr, val);
+            printf("[WATCH] t=%llu irq=%llu masked=%llu sr=%08X write 0x%08X = 0x%08X pc=%08X pr=%08X\n", (unsigned long long)platform_get_ticks_ms(), (unsigned long long)g_irq_delivered, (unsigned long long)g_irq_masked, g_cpu_ref ? g_cpu_ref->sr : 0, addr, val, g_cpu_ref ? g_cpu_ref->pc : 0, g_cpu_ref ? g_cpu_ref->pr : 0);
             sh4_dump_native_stack("watch");
         }
     }
@@ -213,6 +218,108 @@ static void (*g_irq_handler)(SH4CPU *cpu) = NULL;
  * expire. Katana's one-shot timer waits on exactly that (Grandia II). Off by
  * default: Crazy Taxi was brought up against the lightweight behaviour. */
 static int g_accurate_p4 = 0;
+static int g_instruction_exceptions;
+static int g_guest_return_kind;
+enum { GUEST_RETURN_NONE, GUEST_RETURN_RTS, GUEST_RETURN_RTE };
+void sh4_rts_completed(SH4CPU *cpu) {
+    (void)cpu;
+    if (g_instruction_exceptions) g_guest_return_kind = GUEST_RETURN_RTS;
+}
+void sh4_rte_completed(SH4CPU *cpu) {
+    (void)cpu;
+    if (g_instruction_exceptions) g_guest_return_kind = GUEST_RETURN_RTE;
+}
+/* Consumed at the very next dispatcher entry, before any guest code runs. */
+static int g_exception_continuation_step;
+/* Appels système en cours (sh4_handle_instruction_exception) : où l'appelant
+ * reprend, sur quelle pile. Un appelant en mode noyau (les jeux Dreamcast
+ * sous Windows CE le sont tous) n'est pas repris par RTE : le noyau appelle le
+ * service dans son gestionnaire puis saute à l'adresse de retour (jmp @r0 en
+ * 0x8C0122B0 chez Sega Rally 2). Ce saut arrive au répartiteur ; l'appelant,
+ * lui, attend dans son code traduit, juste après son jsr. Le répartiteur
+ * marque alors l'appel comme terminé (g_api_pending) sans rien exécuter, et
+ * chaque niveau imbriqué rend la main jusqu'à lui. Aucun code du jeu ne tourne
+ * entre la marque et sa prise en compte : une seule marque à la fois. */
+#define API_FRAMES 64
+static struct {
+    uint32_t pc, sp; unsigned order;
+    uintptr_t native;                        /* cadre natif de l'appel, sur sa fibre */
+    uint32_t vectors, reloc; int irq_depth, mmu_depth, redirect;   /* état à rétablir */
+    _Alignas(16) unsigned char ctx[256];     /* pour y remonter d'un coup */
+} g_api[API_FRAMES];
+static unsigned g_api_order, g_api_pending;
+static int g_mmu_fault_depth;   /* défauts MMU en cours (mmu_exception) */
+/* threads.c : les points de reprise sauvés plus bas que ce cadre natif ne
+ * sont plus valables (remontée d'un coup vers un appel système). */
+void (*sh4_native_unwind_hook)(uintptr_t frame);
+/* Retour par saut vers un appel système qui n'est pas le plus récent de sa
+ * fibre : le noyau de Windows CE appelle un service (jsr @r0 en 0x8C012292),
+ * ce service fait lui-même un appel système (0xFFFFFE01), et le retour de ce
+ * dernier saute directement chez l'appelant du premier. Sur le SH-4, la suite
+ * du gestionnaire après le jsr ne s'exécute jamais. La marque, elle, rendait
+ * la main à ce code traduit, qui continuait : un second ServerCallReturn
+ * trouvait la tâche sans cadre d'appel, levait une violation d'accès, et le
+ * noyau tuait la tâche (Sega Rally 2). On remonte donc d'un coup jusqu'à
+ * l'appel visé, comme threads.c le fait pour ses reprises : sauvegarde et
+ * saut sans déroulement SEH (ABI Win64). */
+#if defined(_WIN32) && defined(__x86_64__)
+#define API_NATIVE_JUMP 1
+#include <windows.h>
+__attribute__((naked, returns_twice)) static int api_ctx_save(void *ctx) {
+    __asm__ volatile(
+        "movq %rbx, 0(%rcx)\n movq %rbp, 8(%rcx)\n movq %rdi, 16(%rcx)\n movq %rsi, 24(%rcx)\n"
+        "movq %r12, 32(%rcx)\n movq %r13, 40(%rcx)\n movq %r14, 48(%rcx)\n movq %r15, 56(%rcx)\n"
+        "leaq 8(%rsp), %rdx\n movq %rdx, 64(%rcx)\n movq (%rsp), %rdx\n movq %rdx, 72(%rcx)\n"
+        "movdqu %xmm6, 80(%rcx)\n movdqu %xmm7, 96(%rcx)\n movdqu %xmm8, 112(%rcx)\n movdqu %xmm9, 128(%rcx)\n"
+        "movdqu %xmm10, 144(%rcx)\n movdqu %xmm11, 160(%rcx)\n movdqu %xmm12, 176(%rcx)\n movdqu %xmm13, 192(%rcx)\n"
+        "movdqu %xmm14, 208(%rcx)\n movdqu %xmm15, 224(%rcx)\n"
+        "xorl %eax, %eax\n ret\n");
+}
+__attribute__((naked, noreturn)) static void api_ctx_jump(void *ctx) {
+    __asm__ volatile(
+        "movq 0(%rcx), %rbx\n movq 8(%rcx), %rbp\n movq 16(%rcx), %rdi\n movq 24(%rcx), %rsi\n"
+        "movq 32(%rcx), %r12\n movq 40(%rcx), %r13\n movq 48(%rcx), %r14\n movq 56(%rcx), %r15\n"
+        "movdqu 80(%rcx), %xmm6\n movdqu 96(%rcx), %xmm7\n movdqu 112(%rcx), %xmm8\n movdqu 128(%rcx), %xmm9\n"
+        "movdqu 144(%rcx), %xmm10\n movdqu 160(%rcx), %xmm11\n movdqu 176(%rcx), %xmm12\n movdqu 192(%rcx), %xmm13\n"
+        "movdqu 208(%rcx), %xmm14\n movdqu 224(%rcx), %xmm15\n"
+        "movq 64(%rcx), %rsp\n movl $1, %eax\n jmpq *72(%rcx)\n");
+}
+/* Le cadre natif est sur la pile de la fibre courante, au-dessus d'ici. */
+__attribute__((noinline)) static int api_frame_here(uintptr_t native) {
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    return native > (uintptr_t)__builtin_frame_address(0) && native < (uintptr_t)tib->StackBase;
+}
+#endif
+/* Pendant que la marque remonte vers son appel, aucun code du jeu ne tourne :
+ * threads.c ne doit pas y voir de changement de tâche. La pile est déjà celle
+ * de l'appelant, différente de celle des répartiteurs traversés, et Sega Rally
+ * 2 changeait de fibre là, laissant la marque en suspens : chaque retour
+ * suivant s'exécutait en double, jusqu'à un memset sur un pointeur nul. */
+int sh4_api_return_pending(void) { return g_api_pending != 0; }
+/* threads.c : règles des tâches propres à Windows CE (exceptions d'instruction). */
+int sh4_wince_threads(void) { return g_instruction_exceptions; }
+/* Un appel système revenu par saut : l'appel marqué reprend son appelant ; un
+ * appel plus récent, imbriqué dedans, rend seulement la main. */
+static int api_unwound(SH4CPU *cpu, unsigned order, uint32_t return_pc) {
+    if (!g_api_pending || g_api_pending > order) return 0;
+    if (g_api_pending == order) {
+        g_api_pending = 0;
+        cpu->pc = return_pc;
+        g_guest_return_kind = GUEST_RETURN_RTE;
+    }
+    return 1;
+}
+/* Appels inconnus du répartiteur (sa branche « unresolved call »). Un service
+ * système encore inconnu, atteint par la reprise d'un appel système, est passé
+ * comme tout appel inconnu au lieu d'arrêter le jeu : un essai d'apprentissage
+ * de Windows CE ne découvrait qu'un service à la fois (Sega Rally 2). */
+uint32_t sh4_unresolved_count;
+void sh4_set_instruction_exceptions(int enabled) {
+    g_instruction_exceptions = enabled != 0;
+    g_exception_continuation_step = 0;
+    if (enabled) sh4_set_accurate_p4(1);
+}
+
 static uint16_t g_ipr[3];
 static uint32_t g_intevt;
 static struct {
@@ -348,6 +455,15 @@ void sh4_set_irq_nesting(int on) { g_irq_nesting = on; }
  * the next one unable to take interrupts (see pal-prototype/threads.c). */
 int sh4_irq_depth(void) { return g_irq_depth; }
 void sh4_set_irq_depth(int depth) { g_irq_depth = depth; g_in_irq = depth > 0; }
+/* Les exceptions ouvertes, elles aussi par tâche, sous Windows CE (exceptions
+ * d'instruction actives) : son noyau démarre sa première tâche par un RTE au
+ * milieu d'une exception. La fibre de départ reste dans sh4_take_exception,
+ * et la nouvelle tâche, qui n'a aucune exception en cours, voyait son bit et
+ * se voyait refuser ses appels système (Sega Rally 2, adresse 0xFFFFF9F9).
+ * Les autres jeux gardent le masque commun avec lequel ils ont été mis au
+ * point (Grandia II, House of the Dead 2). */
+uint32_t sh4_irq_vectors(void) { return g_irq_by_vector; }
+void sh4_set_irq_vectors(uint32_t mask) { if (g_instruction_exceptions) g_irq_by_vector = mask; }
 
 /* Set when an exception's RTE went somewhere other than the code it
  * interrupted. */
@@ -380,7 +496,15 @@ void sh4_take_exception(SH4CPU *cpu, uint32_t vector) {
     if (stats < 0) stats = getenv("PHANTOM_DC_EXC_STATS") != NULL;
     uint64_t t0 = stats ? p4_now_ns() : 0;
     uint32_t intevt = g_intevt;
+    /* Atelier (PHANTOM_DC_EXC_TRACE=n) : les n premières entrées et sorties
+     * d'exception, avec la profondeur et les exceptions ouvertes. */
+    static int exc_trace = -1, exc_n;
+    if (exc_trace < 0) { const char *e = getenv("PHANTOM_DC_EXC_TRACE"); exc_trace = e ? (atoi(e) > 1 ? atoi(e) : 300) : 0; }
+    int traced = exc_n < exc_trace ? ++exc_n : 0;
+    if (traced) fprintf(stderr, "[EXC] entree %08X depuis %08X pr=%08X sp=%08X expevt=%03X profondeur=%d ouvertes=%X\n",
+                        vector, from, cpu->pr, cpu->sgr, cpu->expevt, depth, g_irq_by_vector);
     sh4_call_indirect(cpu);
+    if (traced) fprintf(stderr, "[EXC] sortie %08X -> pc=%08X sp=%08X (entree %d)\n", vector, cpu->pc, cpu->r[15], traced);
     g_irq_by_vector = (g_irq_by_vector & ~(1u << depth)) | by_vector;
     if (stats) {
         static uint64_t since, spent[64]; static unsigned count[64];
@@ -411,6 +535,55 @@ static void exception_continue(SH4CPU *cpu) {
     { static int n; if (getenv("PHANTOM_DC_THREAD_TRACE") && n++ < 50)
           fprintf(stderr, "[THREAD] exception returns to %08X sp=%08X\n", cpu->pc, cpu->r[15]); }
     sh4_call_indirect(cpu);
+}
+
+/* Défaut de traduction pris par le gestionnaire du jeu, puis accès refait.
+ *
+ * Le SH-4 range l'adresse dans TEA et PTEH.VPN, le code dans EXPEVT, et
+ * saute en VBR+0x400 (défaut de TLB) ou VBR+0x100 (protection, première
+ * écriture, adresse interdite). Le gestionnaire de Windows CE (Sega Rally 2,
+ * noyau SH-4 du 13/08/1998, VBR 0x8C012110) lit TEA, parcourt sa table des
+ * sections, écrit PTEL et PTEA, fait LDTLB puis RTE vers l'instruction
+ * fautive, qui recommence. Ici l'instruction est un morceau de C déjà engagé :
+ * on refait seulement la traduction de l'adresse, ce qui revient au même
+ * tant que le gestionnaire est revenu là où le défaut l'a appelé.
+ *
+ * Le gestionnaire travaille dans le banc 1 (r7 = 0xFF000000 chez Windows CE) :
+ * il faut le modèle P4 exact, qui change de banc à l'exception et au RTE.
+ * SR.BL levé, c'est une remise à zéro sur le SH-4 : refusé comme avant. Un
+ * gestionnaire qui repart ailleurs (exception du programme, fin de tâche)
+ * n'est pas encore suivi : refusé aussi, avec le détail. */
+static uint32_t mmu_event(Sh4MmuAccess access, Sh4MmuResult result);
+static int mmu_exception(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access, Sh4MmuResult result) {
+    if (result == SH4_MMU_MULTIPLE_HIT || !g_accurate_p4 || !cpu->vbr || (cpu->vbr & 3u)
+            || (cpu->sr & SR_BL) || g_mmu_fault_depth >= 16) return 0;
+    uint32_t vector = cpu->vbr + (result == SH4_MMU_MISS ? 0x400u : 0x100u);
+    cpu->tea = addr;
+    cpu->pteh = (cpu->pteh & 255u) | (addr & 0xFFFFFC00u);
+    cpu->expevt = mmu_event(access, result);
+    /* PHANTOM_DC_MMU_TRACE=n : les n premiers défauts (200 si 1). */
+    { static int n, limite = -1;
+      if (limite < 0) { const char *e = getenv("PHANTOM_DC_MMU_TRACE"); limite = e ? (atoi(e) > 1 ? atoi(e) : 200) : 0; }
+      if (n++ < limite)
+          fprintf(stderr, "[MMU] exception %03X adresse %08X -> %08X pc=%08X pr=%08X\n",
+                  cpu->expevt, addr, vector, cpu->pc, cpu->pr); }
+    uint32_t from = cpu->pc, rte = sh4_rte_count, avant[16], pr = cpu->pr;
+    memcpy(avant, cpu->r, sizeof avant);
+    int redirected = g_exception_redirected, kind = g_guest_return_kind;
+    g_guest_return_kind = GUEST_RETURN_NONE;
+    g_mmu_fault_depth++;
+    sh4_take_exception(cpu, vector);
+    g_mmu_fault_depth--;
+    g_exception_redirected = redirected;
+    g_guest_return_kind = kind;
+    if (sh4_rte_count != rte && cpu->pc == from) return 1;
+    fprintf(stderr, "[MMU] le gestionnaire %08X du défaut %03X (adresse %08X) n'est pas revenu à l'accès : "
+            "pc=%08X au lieu de %08X\n", vector, mmu_event(access, result), addr, cpu->pc, from);
+    /* Les registres au moment du défaut : le gestionnaire les a déjà changés. */
+    fprintf(stderr, "[MMU]   au défaut : pr=%08X", pr);
+    for (int i = 0; i < 16; i++) fprintf(stderr, " r%d=%08X", i, avant[i]);
+    fprintf(stderr, "\n");
+    return 0;
 }
 
 /* A timer underflow is taken the way the SH-4 takes it: INTEVT set and the
@@ -655,6 +828,9 @@ void sh4_poll_irq(SH4CPU *cpu) {
               g_last_vblank_ms = now;
               dc_pvr_wait_vblank(g_hardware);
           }
+          /* VBlank-out et H-Blank-in tombent à leur ligne dans l'image
+           * (dc_hardware.c, interruptions de balayage). */
+          dc_spg_poll(g_hardware);
           }
       } }
     if (g_accurate_p4 && tmu_deliver(cpu)) return;
@@ -755,6 +931,7 @@ uint32_t sh4_rte_count, sh4_rte_pc, sh4_rte_sp;
 void sh4_sr_restored(SH4CPU *cpu, uint32_t old_sr) {
     /* Le dernier RTE vraiment exécuté : où il est allé, sur quelle pile. */
     sh4_rte_count++; sh4_rte_pc = cpu->pc; sh4_rte_sp = cpu->r[15];
+    if (g_instruction_exceptions) g_guest_return_kind = GUEST_RETURN_RTE;
     if (g_accurate_p4 && ((old_sr ^ cpu->sr) & SR_RB)) swap_banks(cpu);
 }
 
@@ -1020,6 +1197,8 @@ void sh4_reset(SH4CPU *cpu) {
 
     /* MMU starts disabled */
     cpu->mmucr = 0;
+    cpu->pteh = cpu->ptel = cpu->ttb = cpu->tea = cpu->ptea = cpu->expevt = 0;
+    sh4_mmu_exception_hook = mmu_exception;
 
     printf("[MMU] Initialized (heuristic P0/P3 -> RAM mapping active)\n");
 }
@@ -1035,7 +1214,410 @@ void sh4_destroy(SH4CPU *cpu) {
 
 /* ========== Memory Access ========== */
 
-static uint32_t translate_addr_cpu(SH4CPU *cpu, uint32_t addr) {
+/* MMU primitives: device-independent; no speculative exception retry. */
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+static int mmu_register(SH4CPU *cpu, uint32_t address, int write, uint32_t *value) {
+    uint32_t addr;
+    if (address >= 0xFF000000u && address <= 0xFF00003Fu) addr = address;
+    else if ((address >= 0x1F000000u && address <= 0x1F00003Fu && !(cpu->mmucr & 1u)) ||
+             (address >= 0x9F000000u && address <= 0x9F00003Fu) ||
+             (address >= 0xBF000000u && address <= 0xBF00003Fu))
+        addr = (address & 0x1FFFFFFFu) | 0xE0000000u;
+    else return 0;
+    uint32_t *reg = NULL, mask = UINT32_MAX;
+    switch (addr) {
+    case 0xFF000000u: reg = &cpu->pteh; mask = 0xFFFFFCFFu; break;
+    case 0xFF000004u: reg = &cpu->ptel; mask = 0x1FFFFDFFu; break;
+    case 0xFF000008u: reg = &cpu->ttb; break;
+    case 0xFF00000Cu: reg = &cpu->tea; break;
+    case 0xFF000034u: reg = &cpu->ptea; mask = 0xFu; break;
+    case 0xFF000024u: reg = &cpu->expevt; mask = 0xFFFu; break;
+    case 0xFF000010u: reg = &cpu->mmucr; mask = 0xFCFCFF05u; break;
+    default: return 0;
+    }
+    if ((cpu->mmucr & 1u) && !(cpu->sr & SR_MD))
+        sh4_mmu_abort(cpu, address, write ? SH4_MMU_WRITE : SH4_MMU_READ, SH4_MMU_BAD_ADDRESS);
+    if (write) {
+        uint32_t next = *value & mask;
+        if (addr == 0xFF000010u && (next & 4u)) {
+            for (unsigned i=0;i<64;i++) { cpu->utlb_addr[i] &= ~0x100u; cpu->utlb_data1[i] &= ~0x100u; }
+            next &= ~4u;
+        }
+        *reg = next;
+    } else *value = *reg;
+    return 1;
+}
+
+void sh4_ldtlb(SH4CPU *cpu) {
+    if (!(cpu->sr & SR_MD)) {
+        cpu->expevt = 0x180u;
+        fprintf(stderr, "[MMU] LDTLB in user mode pc=%08X; exception/retry unavailable\n", cpu->pc);
+        exit(1);
+    }
+    unsigned index = (cpu->mmucr >> 10) & 63u;
+    /* Atelier : PHANTOM_DC_LDTLB_TRACE=1, chaque page chargée (virtuelle -> physique). */
+    { static int t = -1; if (t < 0) t = getenv("PHANTOM_DC_LDTLB_TRACE") != NULL;
+      if (t) fprintf(stderr, "[LDTLB] %08X -> %08X\n", cpu->pteh & 0xFFFFFC00u, cpu->ptel & 0x1FFFFC00u); }
+    cpu->utlb_addr[index] = (cpu->pteh & 0xFFFFFCFFu) | (cpu->ptel & 0x100u) | ((cpu->ptel & 4u) << 7);
+    cpu->utlb_data1[index] = cpu->ptel & 0x1FFFFDFFu;
+    cpu->utlb_data2[index] = cpu->ptea & 0xFu;
+}
+
+static int mmu_matches(SH4CPU *cpu, unsigned i, uint32_t addr, uint32_t *page_mask) {
+    uint32_t address = cpu->utlb_addr[i], data = cpu->utlb_data1[i];
+    if (!(address & 0x100u)) return 0;
+    unsigned sz = ((data >> 6) & 2u) | ((data >> 4) & 1u);
+    static const uint32_t masks[4] = {0xFFFFFC00u, 0xFFFFF000u, 0xFFFF0000u, 0xFFF00000u};
+    uint32_t mask = masks[sz];
+    if ((addr & mask) != (address & mask)) return 0;
+    int need_asid = !(data & 2u) && (!(cpu->sr & SR_MD) || !(cpu->mmucr & 0x100u));
+    if (need_asid && (address & 255u) != (cpu->pteh & 255u)) return 0;
+    *page_mask = mask;
+    return 1;
+}
+
+static void mmu_utlb_addr_write(SH4CPU *cpu, uint32_t address, uint32_t value) {
+    unsigned index = (address >> 8) & 63u;
+    if (address & 0x80u) {
+        int matched = -1;uint32_t unused;
+        for(unsigned i=0;i<64;i++) if(mmu_matches(cpu,i,value,&unused)) {
+            if(matched>=0) sh4_mmu_abort(cpu,value,SH4_MMU_WRITE,SH4_MMU_MULTIPLE_HIT);
+            matched=(int)i;
+        }
+        if(matched<0) return;
+        index=(unsigned)matched;
+        cpu->utlb_addr[index] = (cpu->utlb_addr[index] & ~0x300u) | (value & 0x300u);
+    } else cpu->utlb_addr[index] = value;
+    cpu->utlb_data1[index] = (cpu->utlb_data1[index] & ~0x104u) | (value & 0x100u) | ((value >> 7) & 4u);
+}
+
+static void mmu_utlb_data_write(SH4CPU *cpu, unsigned index, uint32_t value) {
+    cpu->utlb_data1[index] = value & 0x1FFFFDFFu;
+    cpu->utlb_addr[index] = (cpu->utlb_addr[index] & ~0x300u) | (value & 0x100u) | ((value & 4u) << 7);
+}
+
+static __attribute__((noinline)) Sh4MmuResult mmu_lookup_scalar(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access, uint32_t *physical) {
+    unsigned urc = (((cpu->mmucr >> 10) & 63u) + 1u) & 63u;
+    if (urc == ((cpu->mmucr >> 18) & 63u)) urc = 0;
+    cpu->mmucr = (cpu->mmucr & ~0xFC00u) | (urc << 10);
+    int index = -1;
+    uint32_t page_mask = 0;
+    for (unsigned i = 0; i < 64; i++) {
+        uint32_t mask;
+        if (!mmu_matches(cpu,i,addr,&mask)) continue;
+        if (index >= 0) return SH4_MMU_MULTIPLE_HIT;
+        index = (int)i;
+        page_mask = mask;
+    }
+    if (index < 0) return SH4_MMU_MISS;
+    uint32_t data = cpu->utlb_data1[index];
+    unsigned pr = (data >> 5) & 3u;
+    if ((!(cpu->sr & SR_MD) && !(pr & 2u)) || (access == SH4_MMU_WRITE && !(pr & 1u)))
+        return SH4_MMU_PROTECTION;
+    if (access == SH4_MMU_WRITE && !(data & 4u)) return SH4_MMU_FIRST_WRITE;
+    *physical = (data & 0x1FFFFC00u & page_mask) | (addr & ~page_mask);
+    return SH4_MMU_OK;
+}
+
+static Sh4MmuResult mmu_lookup(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access, uint32_t *physical) {
+#if defined(__SSE2__)
+    /* Every supported page size includes VPN[31:20]. A valid entry with
+     * different high VPN bits cannot match. This is only a necessary
+     * condition: candidates still take the unchanged full test below.
+     * Read the current arrays on every call; never cache a translation or
+     * a previous successful match. Direct UTLB writes therefore need no
+     * extra invalidation machinery. */
+    const __m128i coarse_mask = _mm_set1_epi32((int)0xFFF00100u);
+    const __m128i wanted = _mm_set1_epi32((int)((addr & 0xFFF00000u) | 0x100u));
+    __m128i entries_b0 = _mm_loadu_si128((const __m128i *)(cpu->utlb_addr + 0));
+    unsigned bits_b0 = (unsigned)_mm_movemask_ps(_mm_castsi128_ps(
+        _mm_cmpeq_epi32(_mm_and_si128(entries_b0, coarse_mask), wanted)));
+    __m128i entries_b60 = _mm_loadu_si128((const __m128i *)(cpu->utlb_addr + 60));
+    unsigned bits_b60 = (unsigned)_mm_movemask_ps(_mm_castsi128_ps(
+        _mm_cmpeq_epi32(_mm_and_si128(entries_b60, coarse_mask), wanted)));
+    /* This hint only selects cost. Keep the unchanged full scan separate
+     * so its loop does not inherit register moves from the sparse path. */
+    if (bits_b0 == 15u && bits_b60 == 15u)
+        return mmu_lookup_scalar(cpu, addr, access, physical);
+    unsigned urc = (((cpu->mmucr >> 10) & 63u) + 1u) & 63u;
+    if (urc == ((cpu->mmucr >> 18) & 63u)) urc = 0;
+    cpu->mmucr = (cpu->mmucr & ~0xFC00u) | (urc << 10);
+    int index = -1;
+    uint32_t page_mask = 0;
+    uint64_t candidates = ((uint64_t)bits_b0 << 0) | ((uint64_t)bits_b60 << 60);
+    for (unsigned first = 4; first < 60; first += 4) {
+        __m128i entries = _mm_loadu_si128((const __m128i *)(cpu->utlb_addr + first));
+        __m128i same = _mm_cmpeq_epi32(_mm_and_si128(entries, coarse_mask), wanted);
+        unsigned bits = (unsigned)_mm_movemask_ps(_mm_castsi128_ps(same));
+        candidates |= (uint64_t)bits << first;
+    }
+    while (candidates) {
+        unsigned i = (unsigned)__builtin_ctzll(candidates);
+        candidates &= candidates - 1u;
+        uint32_t mask;
+        if (!mmu_matches(cpu,i,addr,&mask)) continue;
+        if (index >= 0) return SH4_MMU_MULTIPLE_HIT;
+        index = (int)i;
+        page_mask = mask;
+    }
+    if (index < 0) return SH4_MMU_MISS;
+    uint32_t data = cpu->utlb_data1[index];
+    unsigned pr = (data >> 5) & 3u;
+    if ((!(cpu->sr & SR_MD) && !(pr & 2u)) || (access == SH4_MMU_WRITE && !(pr & 1u)))
+        return SH4_MMU_PROTECTION;
+    if (access == SH4_MMU_WRITE && !(data & 4u)) return SH4_MMU_FIRST_WRITE;
+    *physical = (data & 0x1FFFFC00u & page_mask) | (addr & ~page_mask);
+    return SH4_MMU_OK;
+#else
+    return mmu_lookup_scalar(cpu, addr, access, physical);
+#endif
+}
+
+Sh4MmuResult sh4_mmu_translate(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access, uint32_t *physical) {
+    /* Keep the legacy non-MMU alias path unchanged; the new protection
+     * checks apply when the guest explicitly enables translation. */
+    if (!(cpu->mmucr & 1u)) { *physical=addr & 0x1FFFFFFFu; return SH4_MMU_OK; }
+    if (!(cpu->sr & SR_MD) && addr >= 0x80000000u) return SH4_MMU_BAD_ADDRESS;
+    if (addr >= 0xE0000000u) return SH4_MMU_BAD_ADDRESS;
+    if (addr >= 0x80000000u && addr < 0xC0000000u) {
+        *physical = addr & 0x1FFFFFFFu;
+        return SH4_MMU_OK;
+    }
+    return mmu_lookup(cpu, addr, access, physical);
+}
+
+static uint32_t mmu_event(Sh4MmuAccess access, Sh4MmuResult result) {
+    return result == SH4_MMU_MISS ? (access == SH4_MMU_WRITE ? 0x60u : 0x40u) :
+           result == SH4_MMU_PROTECTION ? (access == SH4_MMU_WRITE ? 0xC0u : 0xA0u) :
+           result == SH4_MMU_FIRST_WRITE ? 0x80u :
+           result == SH4_MMU_MULTIPLE_HIT ? 0x140u :
+           access == SH4_MMU_WRITE ? 0x100u : 0xE0u;
+}
+
+/* Défaut de traduction pris par le gestionnaire du jeu (mmu_exception, hors
+ * de ce bloc : il lui faut la prise d'exception). Nul, un défaut arrête le
+ * moteur, comme avant. */
+int (*sh4_mmu_exception_hook)(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access, Sh4MmuResult result);
+/* Appelé avant l'arrêt sur un défaut (generic_main.c : derniers appels). */
+void (*sh4_mmu_fatal_hook)(SH4CPU *cpu);
+/* Lecture sans effet de la table des pages du système du jeu, pour une page
+ * absente du TLB (generic_main.c : Windows CE). Seules les gardes des tables
+ * générées l'appellent, par une référence faible (emission_identity.py) :
+ * jamais la traduction d'un accès, dont le défaut reste pris par le jeu.
+ * Nul : pas de lecture, la page inconnue fait refuser la garde. */
+int (*sh4_mmu_walk_hook)(SH4CPU *cpu, uint32_t addr, uint32_t *physical);
+
+/* Traduction avec les défauts pris par le jeu ; quatre essais, puis arrêt. */
+static uint32_t mmu_resolve(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access) {
+    for (int tries = 0;; tries++) {
+        uint32_t physical;
+        Sh4MmuResult result = sh4_mmu_translate(cpu, addr, access, &physical);
+        if (result == SH4_MMU_OK) return physical;
+        if (tries >= 4 || !sh4_mmu_exception_hook || !sh4_mmu_exception_hook(cpu, addr, access, result))
+            sh4_mmu_abort(cpu, addr, access, result);
+    }
+}
+
+/* Zone des files d'écriture (store queues) du SH-4 : 0xE0000000-0xE3FFFFFF. */
+static int sq_area(uint32_t addr) { return addr - 0xE0000000u < 0x04000000u; }
+
+/* Accès refusé (erreur d'adresse) en mode utilisateur, MMU en service : tout
+ * ce qui est au-dessus de 0x7FFFFFFF, sauf les files d'écriture tant que
+ * MMUCR.SQMD (bit 9) vaut 0 (SH7750, MMUCR et files d'écriture). Sega Rally 2
+ * remplit ses files d'écriture depuis son processus Windows CE, en mode
+ * utilisateur : le moteur refusait l'accès et s'arrêtait (« bad-address
+ * address=E3000200 », 03/12/2026). MMU coupée : rien ne change. */
+int sh4_mmu_user_refused(const SH4CPU *cpu, uint32_t addr) {
+    if (!(cpu->mmucr & 1u) || (cpu->sr & SR_MD) || addr < 0x80000000u) return 0;
+    return !sq_area(addr) || (cpu->mmucr & 0x200u) != 0;
+}
+
+/* Zone 7 (physique 0x1F000000-0x1FFFFFFF) atteinte par une traduction de
+ * l'UTLB : ce sont les registres de contrôle du P4 (0xFF000000-0xFFFFFFFF),
+ * que le SH-4 rend accessibles ainsi par le TLB. Windows CE les projette de
+ * cette façon dans un processus : la bibliothèque graphique de Sega Rally 2
+ * (module 0x01B31000, mode utilisateur) projette 0x1FA00000, le contrôleur
+ * DMA, et programme SAR2 par cette page. Le moteur ignorait ces accès : SAR2
+ * restait à 0 et l'envoi CH2-DMA vers la carte graphique partait de
+ * l'adresse 0, sans image (03/12/2026). Rend l'adresse du P4, ou 0. MMU
+ * coupée, P1 et P2 (sans traduction) : 0, rien ne change. */
+static inline uint32_t zone7_p4(const SH4CPU *cpu, uint32_t addr, uint32_t phys) {
+    if (phys - 0x1F000000u >= 0x01000000u || !(cpu->mmucr & 1u)) return 0;
+    if (addr >= 0x80000000u && addr < 0xC0000000u) return 0;
+    return phys | 0xE0000000u;
+}
+
+/* Destination de l'envoi d'une file d'écriture (PREF sur sa zone). MMU
+ * coupée : bits 28:26 dans QACR0/1, comme avant. MMU en service (AT=1) :
+ * l'adresse de la file est traduite par l'UTLB comme une écriture dans une
+ * page ordinaire (VPN, taille, ASID, droits, bit D) et QACR ne sert pas ; les
+ * bits sous la page viennent de l'adresse d'origine, les bits 4:0 sont nuls
+ * (SH7750, files d'écriture, « MMU on »). Un défaut est pris par le
+ * gestionnaire du jeu, puis la traduction est refaite, comme un accès. */
+uint32_t sh4_sq_destination(SH4CPU *cpu, uint32_t addr) {
+    if (!(cpu->mmucr & 1u))
+        return (((cpu->qacr[(addr >> 5) & 1u] >> 2) & 7u) << 26) | (addr & 0x03FFFFE0u);
+    for (int tries = 0;; tries++) {
+        uint32_t physical = 0;
+        Sh4MmuResult result = sh4_mmu_user_refused(cpu, addr) ? SH4_MMU_BAD_ADDRESS
+                              : mmu_lookup(cpu, addr, SH4_MMU_WRITE, &physical);
+        if (result == SH4_MMU_OK) return physical & 0x1FFFFFE0u;
+        if (tries >= 4 || !sh4_mmu_exception_hook || !sh4_mmu_exception_hook(cpu, addr, SH4_MMU_WRITE, result))
+            sh4_mmu_abort(cpu, addr, SH4_MMU_WRITE, result);
+    }
+}
+
+int sh4_code_address(SH4CPU *cpu, uint32_t addr, uint32_t *physical) {
+    *physical = mmu_resolve(cpu, addr, SH4_MMU_INSTRUCTION);
+    return 1;
+}
+
+void sh4_mmu_abort(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access, Sh4MmuResult result) {
+    cpu->tea = addr;
+    cpu->pteh = (cpu->pteh & 255u) | (addr & 0xFFFFFC00u);
+    uint32_t event = mmu_event(access, result);
+    cpu->expevt = event;
+    static const char *names[] = {"ok", "miss", "multiple-hit", "protection", "first-write", "bad-address"};
+    fprintf(stderr, "[MMU] %s address=%08X access=%d event=%03X pc=%08X pr=%08X sr=%08X vbr=%08X; exception/retry unavailable\n",
+            result <= SH4_MMU_BAD_ADDRESS ? names[result] : "unknown", addr, (int)access, event, cpu->pc, cpu->pr,
+            cpu->sr, cpu->vbr);
+    if (sh4_mmu_fatal_hook) sh4_mmu_fatal_hook(cpu);
+    exit(1);
+}
+/* End MMU primitives. */
+
+/* Instruction-address errors occur after a branch has selected its target.
+ * CE deliberately uses odd targets for kernel calls. Unlike a fault in the
+ * middle of a translated load/store, this boundary has no half-committed
+ * native expression to restart. The guest exception handler owns the result.
+ * SH7750 hardware manual, section 5.6.2(7): EXPEVT E0, VBR+100.
+ */
+int sh4_handle_instruction_exception(SH4CPU *cpu) {
+    int step_only = g_exception_continuation_step;
+    g_exception_continuation_step = 0;
+    if (!g_instruction_exceptions) return 0;
+    if (!(cpu->pc & 1u)) {
+        { static int trace = -1; if (trace < 0) trace = getenv("PHANTOM_DC_API_TRACE") != NULL;
+          if (trace) for (int i = 0; i < API_FRAMES; i++)
+              if (g_api[i].order && g_api[i].pc == cpu->pc)
+                  fprintf(stderr, "[API] saut vers le retour %08X de l'appel %u : pile %08X (appel %08X) en attente=%u\n",
+                          cpu->pc, g_api[i].order, cpu->r[15], g_api[i].sp, g_api_pending); }
+        if (!g_api_pending)
+            for (int i = 0; i < API_FRAMES; i++)
+                if (g_api[i].order && g_api[i].pc == cpu->pc && g_api[i].sp == cpu->r[15]) {
+#ifdef API_NATIVE_JUMP
+                    /* L'appel attend sur une autre fibre : sa suite tourne ici. */
+                    if (!api_frame_here(g_api[i].native)) return 0;
+                    int plus_bas = 0;
+                    for (int j = 0; j < API_FRAMES; j++)
+                        if (j != i && g_api[j].order && g_api[j].native < g_api[i].native
+                                && api_frame_here(g_api[j].native)) { g_api[j].order = 0; plus_bas = 1; }
+                    if (plus_bas) {
+                        if (sh4_native_unwind_hook) sh4_native_unwind_hook(g_api[i].native);
+                        api_ctx_jump(g_api[i].ctx);
+                    }
+#endif
+                    g_api_pending = g_api[i].order;
+                    return 1;
+                }
+        return 0;
+    }
+    uint32_t fault_pc=cpu->pc, return_pc=cpu->pr, return_sp=cpu->r[15];
+    /* Une exception imbriquée dans un gestionnaire qui n'a pas encore fait
+     * son RTE : refusée tant que SR.BL est levé (une remise à zéro sur le
+     * SH-4) et dans une interruption. SR.BL à 0, le gestionnaire a rangé SPC,
+     * SSR et les registres : c'est ce que fait le chemin général de Windows
+     * CE (0x8C0122F8 chez Sega Rally 2), qui appelle ensuite les services en
+     * C dans l'exception même. Le premier appel du noyau (0xFFFFFD1F, création
+     * du premier processus) y fait ses propres appels (0xFFFFF9F9) et ses
+     * défauts de page (mmu_exception). Chaque niveau garde son retour et sa
+     * pile ici, et le relevé des tâches ne voit que le plus récent (SGR). */
+    if ((cpu->sr & SR_BL) || g_irq_depth) {
+        fprintf(stderr,"[FATAL] instruction-address exception nested before RTE: pc=%08X sr=%08X pr=%08X irq_depth=%d by_vector=%X\n",
+                fault_pc,cpu->sr,cpu->pr,g_irq_depth,g_irq_by_vector);
+        exit(1);
+    }
+    if (cpu->vbr & 3u) {
+        fprintf(stderr,"[FATAL] invalid instruction exception vector base %08X\n",cpu->vbr);
+        exit(1);
+    }
+    cpu->tea=fault_pc;
+    cpu->pteh=(cpu->pteh&255u)|(fault_pc&0xfffffc00u);
+    cpu->expevt=0xe0u;
+    int slot=-1;
+    for (int i=0;i<API_FRAMES;i++) if (!g_api[i].order) { slot=i; break; }
+    if (slot<0) { fprintf(stderr,"[FATAL] more than %d nested system calls at %08X\n",API_FRAMES,fault_pc); exit(1); }
+    unsigned order=++g_api_order;
+    g_api[slot].pc=return_pc; g_api[slot].sp=return_sp; g_api[slot].order=order;
+    #define API_DONE(value) do { g_api[slot].order=0; return (value); } while (0)
+    uint32_t previous_rte=sh4_rte_count;
+    int previous_redirect=g_exception_redirected;
+    g_api[slot].vectors=g_irq_by_vector; g_api[slot].irq_depth=g_irq_depth; g_api[slot].mmu_depth=g_mmu_fault_depth;
+    g_api[slot].reloc=sh4_reloc; g_api[slot].redirect=previous_redirect;
+    g_api[slot].native=(uintptr_t)__builtin_frame_address(0);
+#ifdef API_NATIVE_JUMP
+    if (api_ctx_save(g_api[slot].ctx)) {
+        /* Remonté ici d'un coup (voir api_ctx_jump) : ce que les cadres sautés
+         * auraient rétabli en revenant. L'appelant reprend après son jsr. */
+        int s=slot;
+        g_irq_by_vector=g_api[s].vectors; g_irq_depth=g_api[s].irq_depth; g_mmu_fault_depth=g_api[s].mmu_depth;
+        sh4_reloc=g_api[s].reloc; g_exception_redirected=g_api[s].redirect;
+        g_exception_continuation_step=0; g_api_pending=0;
+        cpu->pc=g_api[s].pc; g_guest_return_kind=GUEST_RETURN_RTE;
+        g_api[s].order=0;
+        return 1;
+    }
+#endif
+    g_guest_return_kind=GUEST_RETURN_NONE;
+    sh4_take_exception(cpu,cpu->vbr+0x100u);
+    g_exception_redirected=previous_redirect;
+    if (api_unwound(cpu,order,return_pc)) API_DONE(1);
+    if (sh4_rte_count==previous_rte || cpu->pc!=sh4_rte_pc || g_guest_return_kind!=GUEST_RETURN_RTE) {
+        fprintf(stderr,"[FATAL] instruction exception handler did not complete RTE: fault=%08X pc=%08X vbr=%08X\n",fault_pc,cpu->pc,cpu->vbr);
+        exit(1);
+    }
+    /* The outer continuation loop owns dispatching this returned destination.
+     * A normal translated JSR starts its own loop and returns to its own PR. */
+    if (step_only) API_DONE(1);
+    uint32_t next=cpu->pc;
+    for (;;) {
+        if (next==return_pc && cpu->r[15]==return_sp) {
+            cpu->pc=return_pc;
+            API_DONE(1);
+        }
+        if (!next || next==fault_pc) {
+            fprintf(stderr,"[FATAL] instruction exception returned to its fault: %08X\n",next);
+            exit(1);
+        }
+        uint32_t old_pr=cpu->pr,old_sp=cpu->r[15],unresolved=sh4_unresolved_count;
+        cpu->pc=next;
+        g_guest_return_kind=GUEST_RETURN_NONE;
+        g_exception_continuation_step=1;
+        sh4_call_indirect(cpu);
+        if (api_unwound(cpu,order,return_pc)) API_DONE(1);
+        if (g_exception_continuation_step) {
+            fprintf(stderr,"[FATAL] instruction continuation dispatcher missing entry hook\n");exit(1);
+        }
+        /* Cible inconnue, signalée par le répartiteur : comme tout appel
+         * inconnu, elle ne fait rien et rend la main à PR (sh4_unresolved_count). */
+        if (g_guest_return_kind==GUEST_RETURN_NONE && sh4_unresolved_count!=unresolved && cpu->pc==next)
+            g_guest_return_kind=GUEST_RETURN_RTS;
+        if (g_guest_return_kind==GUEST_RETURN_NONE) {
+            fprintf(stderr,"[FATAL] instruction continuation returned without RTS/RTE at %08X\n",next);exit(1);
+        }
+        uint32_t destination=g_guest_return_kind==GUEST_RETURN_RTE ? cpu->pc : cpu->pr;
+        if (destination==next && cpu->pr==old_pr && cpu->r[15]==old_sp) {
+            fprintf(stderr,"[FATAL] instruction exception continuation made no progress: %08X\n",next);exit(1);
+        }
+        next=destination;
+    }
+    #undef API_DONE
+}
+
+
+static uint32_t translate_addr_cpu(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access) {
     /* P2 area (0xA0000000-0xBFFFFFFF): kernel, uncached */
     if (addr >= 0xA0000000 && addr < 0xC0000000) {
         return addr & ADDR_MASK_P1;
@@ -1044,6 +1626,7 @@ static uint32_t translate_addr_cpu(SH4CPU *cpu, uint32_t addr) {
     /* P1 area (0x80000000-0x9FFFFFFF): kernel, cached */
     if (addr >= 0x80000000 && addr < 0xA0000000) {
         uint32_t phys = addr & ADDR_MASK_P1;
+        if (cpu && (cpu->mmucr & 1u)) return phys;
         if (phys < 0x01000000) return phys;
         if (phys >= DC_VRAM_BASE && phys < DC_VRAM_BASE + DC_VRAM_SIZE) return phys;
         if (phys >= 0x05000000 && phys < 0x05800000) return phys;
@@ -1057,31 +1640,9 @@ static uint32_t translate_addr_cpu(SH4CPU *cpu, uint32_t addr) {
         return 0xFFFFFFFF;
     }
 
-    /* P0/U0 and P3: use TLB if MMU enabled */
-    if (cpu && (cpu->mmucr & 1)) {
-        for (int i = 0; i < 64; i++) {
-            uint32_t entry_addr = cpu->utlb_addr[i];
-            if (!(entry_addr & 0x100)) continue;
-
-            uint32_t entry_data = cpu->utlb_data1[i];
-            int sz = ((entry_data >> 6) & 2) | ((entry_data >> 4) & 1);
-            uint32_t page_mask;
-            switch (sz) {
-            case 0: page_mask = 0xFFFFFC00; break;
-            case 1: page_mask = 0xFFFFF000; break;
-            case 2: page_mask = 0xFFFF0000; break;
-            case 3: page_mask = 0xFFF00000; break;
-            default: page_mask = 0xFFF00000; break;
-            }
-
-            uint32_t vpn = entry_addr & page_mask;
-            if ((addr & page_mask) == vpn) {
-                uint32_t ppn = entry_data & 0x1FFFFC00;
-                uint32_t offset = addr & ~page_mask;
-                return ppn | offset;
-            }
-        }
-    }
+    /* P0/U0 and P3 must use the programmed mapping while AT is set.
+     * Returning to a direct-map heuristic on a miss reads unrelated memory. */
+    if (cpu && (cpu->mmucr & 1u)) return mmu_resolve(cpu, addr, access);
 
     /* Direct map with heuristics */
     uint32_t raw_phys = addr & ADDR_MASK_P1;
@@ -1096,9 +1657,6 @@ static uint32_t translate_addr_cpu(SH4CPU *cpu, uint32_t addr) {
     return DC_RAM_BASE + (addr & (cpu ? cpu->ram_mask : DC_RAM_MASK_16MB));
 }
 
-static uint32_t translate_addr(uint32_t addr) {
-    return translate_addr_cpu(g_cpu_ref, addr);
-}
 
 static bool is_hw_register(uint32_t phys_addr) {
     if (phys_addr >= 0x005F6800 && phys_addr < 0x005FA000)
@@ -1125,10 +1683,110 @@ static void aica_narrow_trace(SH4CPU *cpu, uint32_t off, int bits, int ecrit) {
                ecrit ? "write" : "read", bits, off & 0x7FFFu, cpu->pc);
 }
 
+/* PHANTOM_DC_ZONE7_TRACE : les premiers accès aux registres du P4 par la
+ * zone 7 (voir zone7_p4). */
+static void zone7_trace(const SH4CPU *cpu, uint32_t addr, uint32_t p4, uint32_t val, int bits, int write) {
+    static int on = -1, n;
+    if (on < 0) on = getenv("PHANTOM_DC_ZONE7_TRACE") != NULL;
+    if (on && n < 64) {
+        n++;
+        printf("[ZONE7] %s%d %08X -> %08X = %08X pc=%08X pr=%08X\n", write ? "write" : "read",
+               bits, addr, p4, val, cpu->pc, cpu->pr);
+    }
+}
+
+/* Registres de contrôle du P4 en lecture de 32 bits : accès direct, ou par la
+ * zone 7 sous MMU (zone7_p4). Ancien bloc P4 de sh4_read32, inchangé. */
+static uint32_t p4_read32(SH4CPU *cpu, uint32_t addr) {
+    if (g_accurate_p4) { uint32_t v; if (p4_access(addr, 0, &v)) return v; }
+    switch (addr) {
+    case 0xFF000038: return cpu->qacr[0];
+    case 0xFF00003C: return cpu->qacr[1];
+    }
+    if (addr >= 0xFFA00000 && addr <= 0xFFA00040) {
+        uint32_t idx = (addr - 0xFFA00000) / 4;
+        if (idx < 17) return cpu->dmac_regs[idx];
+    }
+    if (addr >= 0xFFD80000 && addr <= 0xFFD8002F) {
+        /* TMU registers:
+         * 0xFFD80000: TOCR, 0xFFD80004: TSTR
+         * 0xFFD80008: TCOR0, 0xFFD8000C: TCNT0, 0xFFD80010: TCR0
+         * 0xFFD80014: TCOR1, 0xFFD80018: TCNT1, 0xFFD8001C: TCR1
+         * 0xFFD80020: TCOR2, 0xFFD80024: TCNT2, 0xFFD80028: TCR2 */
+        uint32_t idx = (addr - 0xFFD80000) / 4;
+        if (idx < 12) {
+            /* For TCNT0/1/2 (indices 3, 6, 9): simulate countdown.
+             * Naomi Pclk = 50MHz. With prescaler /4 (TCR default),
+             * timer ticks at 12.5MHz = 12500 ticks/ms. */
+            if (idx == 3 || idx == 6 || idx == 9) {
+                int ch = (idx == 3) ? 0 : (idx == 6) ? 1 : 2;
+                uint64_t now = platform_get_ticks_ms();
+                uint64_t base = tmu_write_time_ms[ch];
+                if (base == 0) base = now; /* first read before any write */
+                uint64_t elapsed_ms = now - base;
+                /* Decrement by elapsed ticks (12500 per ms for ~50MHz/4) */
+                uint64_t ticks64 = elapsed_ms * 12500;
+                uint32_t val = cpu->tmu_regs[idx];
+                if (ticks64 >= (uint64_t)val) {
+                    /* Timer underflowed - reload and reset time base */
+                    uint32_t reload = cpu->tmu_regs[idx - 1]; /* TCORn */
+                    if (reload == 0) reload = 0xFFFFFFFF;
+                    cpu->tmu_regs[idx] = reload;
+                    tmu_write_time_ms[ch] = now;
+                }
+                /* Return the stored value minus elapsed (computed on the fly) */
+                uint32_t result = cpu->tmu_regs[idx];
+                if (ticks64 < (uint64_t)result) {
+                    result -= (uint32_t)ticks64;
+                }
+                return result;
+            }
+            return cpu->tmu_regs[idx];
+        }
+    }
+    return 0;
+}
+
+/* Registres de contrôle du P4 en écriture de 32 bits (0xFF000000 et plus),
+ * accès direct ou par la zone 7. Ancien bloc P4 de sh4_write32, inchangé ;
+ * le gestionnaire précis (g_accurate_p4) est consulté avant par l'appelant. */
+static void p4_write32(SH4CPU *cpu, uint32_t addr, uint32_t val) {
+    switch (addr) {
+    case 0xFF000038: cpu->qacr[0] = val; return;
+    case 0xFF00003C: cpu->qacr[1] = val; return;
+    }
+    if (addr >= 0xFFA00000 && addr <= 0xFFA00040) {
+        uint32_t idx = (addr - 0xFFA00000) / 4;
+        if (idx < 17) cpu->dmac_regs[idx] = val;
+        return;
+    }
+    if (addr >= 0xFFD80000 && addr <= 0xFFD8002F) {
+        uint32_t idx = (addr - 0xFFD80000) / 4;
+        if (idx < 12) {
+            cpu->tmu_regs[idx] = val;
+            /* Reset time base when TCNTn is written */
+            if (idx == 3 || idx == 6 || idx == 9) {
+                int ch = (idx == 3) ? 0 : (idx == 6) ? 1 : 2;
+                tmu_write_time_ms[ch] = platform_get_ticks_ms();
+            }
+        }
+        return;
+    }
+    return;
+}
+
 uint8_t sh4_read8(SH4CPU *cpu, uint32_t addr) {
+    if (sh4_mmu_user_refused(cpu, addr)) sh4_mmu_abort(cpu, addr, SH4_MMU_READ, SH4_MMU_BAD_ADDRESS);
     if ((++g_read_seq & 0xFF) == 0) sh4_poll_irq(cpu);
     if (g_accurate_p4 && addr >= 0xFF000000) { uint32_t v; if (p4_access(addr, 0, &v)) return (uint8_t)v; }
-    uint32_t phys = translate_addr(addr);
+    uint32_t phys = translate_addr_cpu(cpu, addr, SH4_MMU_READ);
+    uint32_t p4 = zone7_p4(cpu, addr, phys);
+    if (p4) {
+        uint32_t v = 0;
+        if (g_accurate_p4) p4_access(p4, 0, &v);
+        zone7_trace(cpu, addr, p4, v, 8, 0);
+        return (uint8_t)v;
+    }
 
     if (phys >= DC_RAM_BASE && phys < DC_RAM_BASE + cpu->ram_size) {
         return cpu->ram[phys & cpu->ram_mask];
@@ -1161,9 +1819,17 @@ uint8_t sh4_read8(SH4CPU *cpu, uint32_t addr) {
 }
 
 uint16_t sh4_read16(SH4CPU *cpu, uint32_t addr) {
+    if (sh4_mmu_user_refused(cpu, addr)) sh4_mmu_abort(cpu, addr, SH4_MMU_READ, SH4_MMU_BAD_ADDRESS);
     if ((++g_read_seq & 0xFF) == 0) sh4_poll_irq(cpu);
     if (g_accurate_p4 && addr >= 0xFF000000) { uint32_t v; if (p4_access(addr, 0, &v)) return (uint16_t)v; }
-    uint32_t phys = translate_addr(addr);
+    uint32_t phys = translate_addr_cpu(cpu, addr, SH4_MMU_READ);
+    uint32_t p4 = zone7_p4(cpu, addr, phys);
+    if (p4) {
+        uint32_t v = 0;
+        if (g_accurate_p4) p4_access(p4, 0, &v);
+        zone7_trace(cpu, addr, p4, v, 16, 0);
+        return (uint16_t)v;
+    }
 
     if (phys >= DC_RAM_BASE && phys < DC_RAM_BASE + cpu->ram_size) {
         return *(uint16_t *)(cpu->ram + (phys & cpu->ram_mask));
@@ -1195,57 +1861,11 @@ uint16_t sh4_read16(SH4CPU *cpu, uint32_t addr) {
 
 
 uint32_t sh4_read32(SH4CPU *cpu, uint32_t addr) {
+    if (sh4_mmu_user_refused(cpu, addr)) sh4_mmu_abort(cpu, addr, SH4_MMU_READ, SH4_MMU_BAD_ADDRESS);
+    uint32_t mmu_value;
+    if (mmu_register(cpu, addr, 0, &mmu_value)) return mmu_value;
     /* P4 control registers */
-    if (addr >= 0xFF000000) {
-        if (g_accurate_p4) { uint32_t v; if (p4_access(addr, 0, &v)) return v; }
-        switch (addr) {
-        case 0xFF000010: return cpu->mmucr;
-        case 0xFF000038: return cpu->qacr[0];
-        case 0xFF00003C: return cpu->qacr[1];
-        }
-        if (addr >= 0xFFA00000 && addr <= 0xFFA00040) {
-            uint32_t idx = (addr - 0xFFA00000) / 4;
-            if (idx < 17) return cpu->dmac_regs[idx];
-        }
-        if (addr >= 0xFFD80000 && addr <= 0xFFD8002F) {
-            /* TMU registers:
-             * 0xFFD80000: TOCR, 0xFFD80004: TSTR
-             * 0xFFD80008: TCOR0, 0xFFD8000C: TCNT0, 0xFFD80010: TCR0
-             * 0xFFD80014: TCOR1, 0xFFD80018: TCNT1, 0xFFD8001C: TCR1
-             * 0xFFD80020: TCOR2, 0xFFD80024: TCNT2, 0xFFD80028: TCR2 */
-            uint32_t idx = (addr - 0xFFD80000) / 4;
-            if (idx < 12) {
-                /* For TCNT0/1/2 (indices 3, 6, 9): simulate countdown.
-                 * Naomi Pclk = 50MHz. With prescaler /4 (TCR default),
-                 * timer ticks at 12.5MHz = 12500 ticks/ms. */
-                if (idx == 3 || idx == 6 || idx == 9) {
-                    int ch = (idx == 3) ? 0 : (idx == 6) ? 1 : 2;
-                    uint64_t now = platform_get_ticks_ms();
-                    uint64_t base = tmu_write_time_ms[ch];
-                    if (base == 0) base = now; /* first read before any write */
-                    uint64_t elapsed_ms = now - base;
-                    /* Decrement by elapsed ticks (12500 per ms for ~50MHz/4) */
-                    uint64_t ticks64 = elapsed_ms * 12500;
-                    uint32_t val = cpu->tmu_regs[idx];
-                    if (ticks64 >= (uint64_t)val) {
-                        /* Timer underflowed - reload and reset time base */
-                        uint32_t reload = cpu->tmu_regs[idx - 1]; /* TCORn */
-                        if (reload == 0) reload = 0xFFFFFFFF;
-                        cpu->tmu_regs[idx] = reload;
-                        tmu_write_time_ms[ch] = now;
-                    }
-                    /* Return the stored value minus elapsed (computed on the fly) */
-                    uint32_t result = cpu->tmu_regs[idx];
-                    if (ticks64 < (uint64_t)result) {
-                        result -= (uint32_t)ticks64;
-                    }
-                    return result;
-                }
-                return cpu->tmu_regs[idx];
-            }
-        }
-        return 0;
-    }
+    if (addr >= 0xFF000000) return p4_read32(cpu, addr);
 
     /* UTLB arrays */
     if (addr >= 0xF6000000 && addr < 0xF7000000) {
@@ -1258,7 +1878,13 @@ uint32_t sh4_read32(SH4CPU *cpu, uint32_t addr) {
         return cpu->utlb_data2[(addr >> 8) & 63];
     }
 
-    uint32_t phys = translate_addr(addr);
+    uint32_t phys = translate_addr_cpu(cpu, addr, SH4_MMU_READ);
+    uint32_t p4 = zone7_p4(cpu, addr, phys);
+    if (p4) {
+        uint32_t v = p4_read32(cpu, p4);
+        zone7_trace(cpu, addr, p4, v, 32, 0);
+        return v;
+    }
 
     g_read_seq++;
     /* Check often. sh4_poll_irq consults the clock only when it has to, so
@@ -1384,9 +2010,17 @@ static int sq_write(SH4CPU *cpu, uint32_t addr, const void *val, unsigned size) 
 }
 
 void sh4_write8(SH4CPU *cpu, uint32_t addr, uint8_t val) {
+    if (sh4_mmu_user_refused(cpu, addr)) sh4_mmu_abort(cpu, addr, SH4_MMU_WRITE, SH4_MMU_BAD_ADDRESS);
     if (g_accurate_p4 && addr >= 0xFF000000) { uint32_t v = val; if (p4_access(addr, 1, &v)) return; }
     if (sq_write(cpu, addr, &val, 1)) return;
-    uint32_t phys = translate_addr(addr);
+    uint32_t phys = translate_addr_cpu(cpu, addr, SH4_MMU_WRITE);
+    uint32_t p4 = zone7_p4(cpu, addr, phys);
+    if (p4) {
+        uint32_t v = val;
+        zone7_trace(cpu, addr, p4, val, 8, 1);
+        if (g_accurate_p4) p4_access(p4, 1, &v);
+        return;
+    }
     watch_check(phys, (uint32_t)val);
 
     if (phys >= DC_RAM_BASE && phys < DC_RAM_BASE + cpu->ram_size) {
@@ -1428,9 +2062,17 @@ void sh4_write8(SH4CPU *cpu, uint32_t addr, uint8_t val) {
 }
 
 void sh4_write16(SH4CPU *cpu, uint32_t addr, uint16_t val) {
+    if (sh4_mmu_user_refused(cpu, addr)) sh4_mmu_abort(cpu, addr, SH4_MMU_WRITE, SH4_MMU_BAD_ADDRESS);
     if (g_accurate_p4 && addr >= 0xFF000000) { uint32_t v = val; if (p4_access(addr, 1, &v)) return; }
     if (sq_write(cpu, addr, &val, 2)) return;
-    uint32_t phys = translate_addr(addr);
+    uint32_t phys = translate_addr_cpu(cpu, addr, SH4_MMU_WRITE);
+    uint32_t p4 = zone7_p4(cpu, addr, phys);
+    if (p4) {
+        uint32_t v = val;
+        zone7_trace(cpu, addr, p4, val, 16, 1);
+        if (g_accurate_p4) p4_access(p4, 1, &v);
+        return;
+    }
     watch_check(phys, (uint32_t)val);
 
     if (phys >= DC_RAM_BASE && phys < DC_RAM_BASE + cpu->ram_size) {
@@ -1475,7 +2117,10 @@ void sh4_write16(SH4CPU *cpu, uint32_t addr, uint16_t val) {
 uint32_t g_write_seq = 0;
 
 void sh4_write32(SH4CPU *cpu, uint32_t addr, uint32_t val) {
+    if (sh4_mmu_user_refused(cpu, addr)) sh4_mmu_abort(cpu, addr, SH4_MMU_WRITE, SH4_MMU_BAD_ADDRESS);
     g_write_seq++;
+    uint32_t mmu_value = val;
+    if (mmu_register(cpu, addr, 1, &mmu_value)) return;
     if (g_accurate_p4 && addr >= 0xFF000000) { uint32_t v = val; if (p4_access(addr, 1, &v)) return; }
 
     /* Handle ALL P4 area (0xE0000000+) BEFORE address translation */
@@ -1497,81 +2142,49 @@ void sh4_write32(SH4CPU *cpu, uint32_t addr, uint32_t val) {
         /* UTLB Address Array writes */
         if (addr >= 0xF6000000 && addr < 0xF7000000) {
             int entry = (addr >> 8) & 63;
-            cpu->utlb_addr[entry] = val;
+            mmu_utlb_addr_write(cpu, addr, val);
             static int utlb_log = 0;
             if (utlb_log < 20) {
                 utlb_log++;
-                printf("[UTLB] addr[%d] = 0x%08X (VPN=0x%08X V=%d)\n",
-                       entry, val, val & 0xFFFFFC00, (val >> 8) & 1);
+                printf("[UTLB] addr[%d] = 0x%08X (VPN=0x%08X V=%d) adresse %08X pc=%08X pr=%08X\n",
+                       entry, val, val & 0xFFFFFC00, (val >> 8) & 1, addr, cpu->pc, cpu->pr);
             }
             return;
         }
         /* UTLB Data Array 1 writes */
         if (addr >= 0xF7000000 && addr < 0xF7800000) {
             int entry = (addr >> 8) & 63;
-            cpu->utlb_data1[entry] = val;
+            mmu_utlb_data_write(cpu, (unsigned)entry, val);
             static int utlb_d1_log = 0;
             if (utlb_d1_log < 20) {
                 utlb_d1_log++;
                 int sz = ((val >> 6) & 2) | ((val >> 4) & 1);
                 static const char *sz_names[] = {"1KB", "4KB", "64KB", "1MB"};
-                printf("[UTLB] data1[%d] = 0x%08X (PPN=0x%08X sz=%s)\n",
-                       entry, val, val & 0x1FFFFC00, sz_names[sz]);
+                printf("[UTLB] data1[%d] = 0x%08X (PPN=0x%08X sz=%s) adresse %08X pc=%08X pr=%08X\n",
+                       entry, val, val & 0x1FFFFC00, sz_names[sz], addr, cpu->pc, cpu->pr);
             }
             return;
         }
         /* UTLB Data Array 2 writes */
         if (addr >= 0xF7800000 && addr < 0xF8000000) {
-            cpu->utlb_data2[(addr >> 8) & 63] = val;
+            cpu->utlb_data2[(addr >> 8) & 63] = val & 0xFu;
             return;
         }
 
         /* P4 control registers (0xFF000000+) */
-        if (addr >= 0xFF000000) {
-            switch (addr) {
-            case 0xFF000010: {
-                int old_at = cpu->mmucr & 1;
-                int new_at = val & 1;
-                cpu->mmucr = val;
-                if (val & 4) {
-                    for (int i = 0; i < 64; i++)
-                        cpu->utlb_addr[i] &= ~0x100;
-                    cpu->mmucr &= ~4;
-                    printf("[MMU] TLB invalidated\n");
-                }
-                if (old_at != new_at) {
-                    printf("[MMU] Address translation %s (MMUCR=0x%08X seq=%u)\n",
-                           new_at ? "ENABLED" : "DISABLED", cpu->mmucr, g_write_seq);
-                }
-                return;
-            }
-            case 0xFF000038: cpu->qacr[0] = val; return;
-            case 0xFF00003C: cpu->qacr[1] = val; return;
-            }
-            if (addr >= 0xFFA00000 && addr <= 0xFFA00040) {
-                uint32_t idx = (addr - 0xFFA00000) / 4;
-                if (idx < 17) cpu->dmac_regs[idx] = val;
-                return;
-            }
-            if (addr >= 0xFFD80000 && addr <= 0xFFD8002F) {
-                uint32_t idx = (addr - 0xFFD80000) / 4;
-                if (idx < 12) {
-                    cpu->tmu_regs[idx] = val;
-                    /* Reset time base when TCNTn is written */
-                    if (idx == 3 || idx == 6 || idx == 9) {
-                        int ch = (idx == 3) ? 0 : (idx == 6) ? 1 : 2;
-                        tmu_write_time_ms[ch] = platform_get_ticks_ms();
-                    }
-                }
-                return;
-            }
-            return;
-        }
+        if (addr >= 0xFF000000) { p4_write32(cpu, addr, val); return; }
         return;
     }
 
     /* Normal address translation */
-    uint32_t phys = translate_addr(addr);
+    uint32_t phys = translate_addr_cpu(cpu, addr, SH4_MMU_WRITE);
+    uint32_t p4 = zone7_p4(cpu, addr, phys);
+    if (p4) {
+        uint32_t v = val;
+        zone7_trace(cpu, addr, p4, val, 32, 1);
+        if (!g_accurate_p4 || !p4_access(p4, 1, &v)) p4_write32(cpu, p4, val);
+        return;
+    }
     watch_check(phys, val);
 
     if (phys >= DC_RAM_BASE && phys < DC_RAM_BASE + cpu->ram_size) {
@@ -1642,6 +2255,22 @@ void sh4_write_float(SH4CPU *cpu, uint32_t addr, float val) {
 
 static int sq_log_count = 0;
 
+/* Chemin direct des textures de l'adaptateur (0x11000000-0x11FFFFFF, et
+ * 0x13000000-0x13FFFFFF qui le reflète) : la mémoire vidéo, 8 Mo répétés,
+ * par le bus 64 bits, ou par le bus 32 bits (bancs entrelacés, dc_vram32)
+ * quand SB_LMMODE0 (0x005F6884), ou SB_LMMODE1 (0x005F6888) pour le reflet,
+ * vaut 1. Le DMA y allait déjà ; un envoi PREF finissait réécrit comme une
+ * adresse ordinaire, et MMU en service c'était un arrêt (« miss
+ * address=11000200 », Sega Rally 2, 03/12/2026). */
+static int sq_texture_path(SH4CPU *cpu, uint32_t dest, const uint32_t *data) {
+    if ((dest & 0x1D000000u) != 0x11000000u || !cpu->vram) return 0;
+    uint32_t off = dest & (DC_VRAM_SIZE - 1u) & ~31u;
+    int bus32 = g_hardware && (dc_hw_read32(g_hardware, (dest & 0x02000000u) ? 0x005F6888u : 0x005F6884u) & 1u);
+    if (!bus32) memcpy(cpu->vram + off, data, 32);
+    else for (unsigned i = 0; i < 8; i++) memcpy(cpu->vram + dc_vram32(off + 4u * i), &data[i], 4);
+    return 1;
+}
+
 void sh4_sq_prefetch(SH4CPU *cpu, uint32_t addr) {
     if (addr < 0xE0000000 || addr > 0xE3FFFFFF) return;
 
@@ -1650,9 +2279,10 @@ void sh4_sq_prefetch(SH4CPU *cpu, uint32_t addr) {
      * nothing - and since the store queue is how a game feeds the tile
      * accelerator, a game whose QACR is wrong renders nothing and looks like a
      * dozen other faults. Say so once. */
+    /* Sous MMU, la destination vient du TLB, pas de QACR (sh4_sq_destination). */
+    uint32_t dest = sh4_sq_destination(cpu, addr);
     { static unsigned long n = 0, lost = 0; static int said = 0;
-      uint32_t q = cpu->qacr[(addr >> 5) & 1];
-      uint32_t d = (((q >> 2) & 7) << 26) | (addr & 0x03FFFFE0);
+      uint32_t d = dest;
       n++;
       if (d < 0x00100000) lost++;
       if (!said && n >= 2000 && lost * 2 > n) {
@@ -1670,8 +2300,6 @@ void sh4_sq_prefetch(SH4CPU *cpu, uint32_t addr) {
     }
 
     int sq_idx = (addr >> 5) & 1;
-    uint32_t qacr = cpu->qacr[sq_idx];
-    uint32_t dest = (((qacr >> 2) & 7) << 26) | (addr & 0x03FFFFE0);
 
     if (dest >= 0x10000000 && dest < 0x10800000) {
         pvr2_ta_write(cpu->sq[sq_idx]);
@@ -1680,9 +2308,19 @@ void sh4_sq_prefetch(SH4CPU *cpu, uint32_t addr) {
         if (offset + 32 <= DC_VRAM_SIZE) {
             memcpy(cpu->vram + offset, cpu->sq[sq_idx], 32);
         }
+    } else if (sq_texture_path(cpu, dest, cpu->sq[sq_idx])) {
+        /* écrit dans la mémoire vidéo */
     } else {
+        /* L'envoi est un transfert du bus vers une adresse physique : ni la
+         * traduction ni le mode du processeur ne s'y appliquent (le TLB a
+         * déjà vérifié les droits). MMU en service, l'adresse physique est
+         * donc écrite par P2, en mode privilégié le temps de l'envoi :
+         * sh4_write32 ne prend aucune interruption. MMU coupée : comme avant. */
+        uint32_t target = dest, sr = cpu->sr;
+        if (cpu->mmucr & 1u) { target = dest | 0xA0000000u; cpu->sr |= SR_MD; }
         for (int i = 0; i < 8; i++) {
-            sh4_write32(cpu, dest + i * 4, cpu->sq[sq_idx][i]);
+            sh4_write32(cpu, target + i * 4, cpu->sq[sq_idx][i]);
         }
+        cpu->sr = sr;
     }
 }

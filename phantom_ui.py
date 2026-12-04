@@ -49,6 +49,15 @@ def set_language(language):
     LANGUAGE = language
 
 ENGLISH = {
+    'Son de démarrage': 'Startup sound',
+    'Activer le son de démarrage': 'Enable startup sound',
+    'Choisir un fichier WAV…': 'Choose a WAV file…',
+    'Personnaliser le son…': 'Customize startup sound…',
+    'Son d’origine de la console.': 'Original console startup sound.',
+    'Son de démarrage indisponible pour cette console.': 'Startup sound unavailable for this console.',
+    'Son personnel : ': 'Personal sound: ',
+    'Aucun son choisi pour cette console.': 'No sound selected for this console.',
+    'S’applique aux nouvelles compilations et aux lanceurs mis à jour dans PhantomStation. Un EXE ouvert directement conserve son son intégré.': 'Applies to new builds and launchers updated within PhantomStation. An EXE opened directly keeps its embedded sound.',
     'Carte mémoire': 'Memory card', 'Carte mémoire 2': 'Memory card 2', 'Sauvegarde actuelle du jeu': 'Game’s current save',
     'Nom affiché dans PhantomStation :': 'Name shown in PhantomStation:',
     'Choisis d’abord une carte ou un profil dans la liste.': 'First choose a card or profile from the list.',

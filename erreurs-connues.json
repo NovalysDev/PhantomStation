@@ -410,6 +410,1513 @@
       },
       "date": "2026-11-26",
       "verifie": true
+    },
+    {
+      "id": "dc-bios-vecteur-divers",
+      "console": "DC",
+      "jeux": [
+        "Alone in the Dark - The New Nightmare"
+      ],
+      "titre": "Nouvelle partie grisee : verification du disque par le BIOS absente",
+      "symptome": "Dans le menu, 'Nouvelle partie' est grisee et le curseur la saute ; 'Charger partie' fonctionne. Journal : [DISPATCH] unresolved call to 0x00000000 juste avant le menu.",
+      "cause": "Le jeu appelle le vecteur 'divers' du BIOS (0x8C0000E0, r4=2 : verification du disque), qui recopie l'en-tete du disque (IP.BIN) en 0x8C008100, puis y compare son numero de produit (T15117N). Le BIOS emule n'installait que les vecteurs 0x8C0000B0-0x8C0000BC : saut a l'adresse 0, comparaison ratee.",
+      "correctif": "pal-prototype/dc_bios.c : vecteur BIOS_VEC_MISC (0x8C0000E0) installe ; r4=2 relit 7 secteurs du debut de la zone haute densite (FAD 45150) en 0x8C008100. Aussi : commande 34 du lecteur (GETSCD, etat audio 0x15). Verifie par essai automatique : 'Nouvelle partie' mene au choix du personnage.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "BIOS_VEC_MISC",
+          "syscall_misc",
+          "GDC_CMD_GETSCD"
+        ]
+      },
+      "date": "2026-11-27",
+      "verifie": true
+    },
+    {
+      "id": "dc-essai-bloque-sans-image",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Apprentissage automatique en echec : le moteur d'essai ne s'est pas ferme",
+      "symptome": "Apres une partie, Apprentissage-etat indique 'Le moteur d'essai ne s'est pas ferme dans le delai prevu' (102 Dalmatiens, Chicken Run) ; aucune version d'essai n'est preparee alors que le journal montre du code manquant.",
+      "cause": "La fermeture automatique des essais (DCRECOMP_TEST_CLOSE_MS) passait par platform_poll_events, appelee entre deux images ; un jeu fige sur un ecran noir n'y revenait jamais. Ensuite la verification de demarrage exigeait '[PLATFORM] SDL2 shutdown', absent d'un essai ferme de force.",
+      "correctif": "platform_sdl2.c : fil de garde qui ferme l'essai 8 s apres l'heure prevue ('[TEST] fermeture forcee'), ce qui a ete appris etant deja ecrit (learn.c). phantom_dc_autolearn.py : la verification accepte aussi cette fermeture si 120 images ont ete rendues.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/platform/platform_sdl2.c",
+        "motifs": [
+          "essai_garde",
+          "fermeture forcee"
+        ]
+      },
+      "date": "2026-11-27",
+      "verifie": false
+    },
+    {
+      "id": "dc-essai-carte-exacte",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Essai automatique : carte de test reprise depuis un dossier voisin",
+      "symptome": "Une carte specifiee pour un essai pouvait etre remplacee par la recherche automatique des cartes de meme titre.",
+      "cause": "learning_run fixait DCRECOMP_TEST_VMU sans imposer PHANTOM_DC_VMU_EXACT ; dc_vmu_autoopen_w pouvait rechercher une autre carte.",
+      "correctif": "learning_run impose PHANTOM_DC_VMU_EXACT=1. Verifie avec un processus enfant et un environnement de joueur herite : test_learning_run_isolation.py.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "PHANTOM_DC_VMU_EXACT='1'"
+        ]
+      },
+      "date": "2026-11-28",
+      "verifie": true
+    },
+    {
+      "id": "dc-essai-origine-minuterie",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Faux blocage de test apres une premiere image tardive",
+      "symptome": "La garde pouvait forcer la fermeture avant l'echeance du minuteur normal si le premier polling d'evenements etait tardif.",
+      "cause": "La garde comptait depuis platform_init, mais la fermeture normale depuis le premier platform_poll_events.",
+      "correctif": "essai_delai_init fixe une origine commune aux deux echeances. Verifie par compilation des fonctions C reelles et horloge SDL simulee : test_close_clock.py. Ce controle ne prouve pas la jouabilite des jeux.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/platform/platform_sdl2.c",
+        "motifs": [
+          "essai_delai_init",
+          "essai_fermer_si_ecoule"
+        ]
+      },
+      "date": "2026-11-28",
+      "verifie": true
+    },
+    {
+      "id": "dc-reprise-plus-recente",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Plantage 4 s apres le lancement d'un jeu recompile : mauvais point de reprise",
+      "symptome": "Un jeu qui marchait (102 Dalmatiens, compile le 27/11) s'arrete au bout de 3-4 s une fois recompile, sans image. Journal : [THREAD] new thread 10 entry 8C050DA2 stack 8C436B78, puis [DISPATCH] unresolved call to 0x00000001 et [FATAL] guest thread 8C0245FC cannot continue.",
+      "cause": "Depuis le 30/11, threads.c garde un point de reprise par (tampon, pile, retour, fibre) pour le planificateur de Capcom (tampon partage). Le gestionnaire de taches de 102 Dalmatiens sauvegarde son contexte depuis la meme pile (0x8C436B78) et pour le meme retour (0x8C050DA2), dans le tampon de chaque tache, depuis la fibre principale puis depuis la tache 9. resume_point rendait le premier point de la table : un point perime d'une autre fibre, inutilisable, et la reprise devenait une fausse tache.",
+      "correctif": "pal-prototype/threads.c : chaque sauvegarde est numerotee (champ saved) et resume_point rend la plus recente pour cette pile et ce retour. Test : test_setjmp_scratch.py (cas newest). Verifie le 01/12 en recompilant 102 Dalmatiens avec le moteur actuel complet (traducteur et threads.c de Codex compris) : intro, menu, Nouvelle partie, niveau, son, sans gel.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/threads.c",
+        "motifs": [
+          "g_resume[i].saved > best->saved"
+        ]
+      },
+      "date": "2026-12-01",
+      "verifie": true
+    },
+    {
+      "id": "dc-fenetres-apprises-doublons",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Compilation tres longue puis programme invalide : fenetres apprises en double",
+      "symptome": "Un jeu qui charge son vrai programme (Rainbow Six, Unreal Tournament) se recompile pendant plus d'une heure, avec des centaines de fichiers C et un learned_table.c de plusieurs centaines de Mo ; a la fin : OSError [WinError 193] '%1 n'est pas une application Win32 valide'.",
+      "cause": "Chaque appel inconnu capture une fenetre de 384 Ko de memoire autour de sa cible. Une fenetre n'etait rattachee a un bloc connu que si elle y etait entierement contenue : deux cibles voisines donnaient deux fenetres presque identiques, traduites, compilees et signees chacune. Rainbow Six : 48 fenetres (18 Mo) pour 3 Mo de memoire, table de 288 Mo. Unreal Tournament (2) : 54 fenetres (20 Mo) pour 2 Mo.",
+      "correctif": "apprentissage.Learned.compact_windows fusionne les blocs de meme confiance qui se recouvrent avec des octets communs identiques (au chargement, apres chaque essai, apres la reprise d'un jeu compile) : fenetres ordinaires entre elles, fenetres autour d'un programme recharge (programme) entre elles. La pile change entre deux captures : jusqu'a 0,5 % d'octets differents sont toleres, jamais dans les 256 octets qui suivent une cible (_meme_memoire) ; une fonction apprise n'est de toute facon prise que si ses instructions correspondent a sa signature. Plus de differences (memoire reecrite, boss differents a la meme adresse) : blocs separes. Rainbow Six : 77 -> 6 blocs (28,6 -> 2,3 Mo), Unreal Tournament (2) : 62 -> 5 (22,7 -> 2,8 Mo), Jet Set Radio : 68 -> 6 (24,8 -> 2,3 Mo), aucune version de code perdue. Test : test_fusion_fenetres.py ; les tests de l'apprentissage passent. Verifie : Rainbow Six se compile en 10 min (plus d'une heure et un programme invalide avant), Unreal Tournament (2) en 12 min (32 avant), l'exe de Jet Set Radio passe de 1 Go a 722 Mo.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "def compact_windows"
+        ]
+      },
+      "date": "2026-12-01",
+      "verifie": true
+    },
+    {
+      "id": "dc-apprentissage-un-seul-rythme",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Code jamais appris par la compilation : touches toujours au meme rythme",
+      "symptome": "Le jeu compile s'arrete sur [DISPATCH] unresolved call to une adresse de code (Shenmue II en 0x8C348000, Rainbow Six en 0x8C3028E0) alors que la compilation a fini par 'Aucun nouveau code decouvert'.",
+      "cause": "Les essais d'apprentissage appuyaient toujours Start toutes les 3 s et A toutes les 2,5 s : ils traversaient les memes ecrans et s'arretaient au premier essai sans nouveaute, sans atteindre les menus qui se chargent lentement.",
+      "correctif": "apprentissage.RYTHMES_TOUCHES : second rythme (Start a 15, 20 et 25 s, puis A toutes les 10 s des 30 s). build_learned essaie ce rythme avant de conclure. Shenmue II : rien de plus au rythme rapide, 1 puis 2 nouvelles adresses au rythme lent. Test : test_rythmes_touches.py. Verifie : Shenmue II recompile passe le titre et joue son introduction en 3D, sans appel perdu (0x8C348000 appris).",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "RYTHMES_TOUCHES"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true
+    },
+    {
+      "id": "dc-fonction-feuille-ecartee",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Jeu fige sur le meme appel inconnu malgre l'apprentissage : fonction feuille ecartee",
+      "symptome": "A chaque partie et a chaque recompilation, le journal montre le meme [DISPATCH] unresolved call (Rainbow Six : 0x8C3028E0) ; l'adresse est dans une fenetre apprise mais jamais dans ses cibles.",
+      "cause": "plausible_entry exigeait d'une cible en memoire (fenetre) qu'elle commence comme une fonction classique (sauvegarde de registres ou de PR, ajustement de pile, saut). Une petite fonction feuille appelee par pointeur ne sauvegarde rien (0x8C3028E0 : mov.w @(disp,PC),r0 ; mov #30,r3 ; ...) : elle etait ecartee a chaque fois.",
+      "correctif": "plausible_entry accepte aussi une cible qui suit la fin d'une fonction (rts et son delai) ou un bourrage d'alignement (0 ou nop), si ses huit premiers mots sont tous des instructions. Test : test_fonction_feuille.py. Verifie : Rainbow Six recompile n'a plus d'appel perdu (0x8C3028E0 appris) ; il reste fige plus loin, pour une autre raison (attente d'une valeur en 0x8C00F108).",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "Une fonction feuille appelée par pointeur"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true
+    },
+    {
+      "id": "dc-mmu-defaut-tlb-arret",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2",
+        "Nightmare Creatures II",
+        "Tomb Raider - La Revelation Finale",
+        "Tomb Raider - Sur les Traces de Lara Croft",
+        "Tomb Raider Chronicles"
+      ],
+      "titre": "Jeu Windows CE arrete sur un defaut de TLB : [MMU] miss ... exception/retry unavailable",
+      "symptome": "Le journal finit par '[MMU] miss address=... event=040 (ou 060) ... exception/retry unavailable', quelques secondes apres '[BOOT] Windows CE'.",
+      "cause": "Le moteur traduisait les adresses par la MMU mais arretait le jeu au premier defaut, au lieu d'appeler le gestionnaire du jeu (VBR+0x400). Windows CE charge ses pages ainsi : TEA, table des sections, PTEL, LDTLB, RTE (0x8C012510 chez Sega Rally 2).",
+      "correctif": "mmu_exception (sh4_cpu.c, branche par sh4_mmu_exception_hook dans sh4_init) : TEA, PTEH.VPN et EXPEVT poses, gestionnaire du jeu appele (VBR+0x400 ; VBR+0x100 pour protection et premiere ecriture), puis la traduction est refaite (4 essais). Refuse si SR.BL est leve ou sans modele P4 exact (bancs). Test : test_mmu_exceptions.py. Verifie : Sega Rally 2 charge ses pages et cree ses processus.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/recompiler/sh4_cpu.c",
+        "motifs": [
+          "Défaut de traduction pris par le gestionnaire du jeu, puis accès refait."
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true
+    },
+    {
+      "id": "dc-mmu-code-virtuel-non-appris",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2",
+        "Nightmare Creatures II",
+        "Tomb Raider - La Revelation Finale",
+        "Tomb Raider - Sur les Traces de Lara Croft",
+        "Tomb Raider Chronicles"
+      ],
+      "titre": "Code atteint par la MMU jamais appris (appels a 0x5B90, 0x0001xxxx, 0x01Exxxxx)",
+      "symptome": "[DISPATCH] unresolved call to 0x00005B90 (ou 0x0001xxxx) a chaque essai et a chaque recompilation ; ensuite le noyau ecrit dans son propre code (Sega Rally 2 : 0x8C026DE8 pris pour un programme remplace, 18 blocs 'programme' a la meme adresse).",
+      "cause": "learn.c prenait l'adresse virtuelle tronquee (0x5B90) pour une adresse physique en memoire basse : rien n'etait capture. Le repartiteur cherche pourtant la traduction a l'adresse physique donnee par la TLB. L'appel perdu laissait r0 a l'adresse de l'allocateur, que le noyau prenait pour un bloc alloue.",
+      "correctif": "phantom_unresolved_kind traduit la cible par sh4_mmu_translate quand la MMU est active : la page noyau 0x5800 -> 0x0C145800 (routines Interlocked) et le code des processus sont appris a leur place physique.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/learn.c",
+        "motifs": [
+          "Code atteint par la MMU"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true
+    },
+    {
+      "id": "dc-wince-appel-systeme-imbrique",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2",
+        "Nightmare Creatures II",
+        "Tomb Raider - La Revelation Finale",
+        "Tomb Raider - Sur les Traces de Lara Croft",
+        "Tomb Raider Chronicles"
+      ],
+      "titre": "[FATAL] instruction-address exception nested before RTE (Windows CE)",
+      "symptome": "Arret sur '[FATAL] instruction-address exception nested before RTE: pc=FFFFF9F9' au demarrage du premier processus.",
+      "cause": "Le moteur refusait toute exception pendant une autre. Le noyau Windows CE traite ses appels systeme dans son gestionnaire meme, apres avoir range le contexte et remis SR.BL a 0 ; ses services font d'autres appels et des defauts de page. L'etat des exceptions ouvertes etait en plus commun a toutes les taches : la premiere, demarree par un RTE au milieu d'une exception, en heritait.",
+      "correctif": "Imbrication acceptee quand SR.BL est a 0, hors interruption (sh4_handle_instruction_exception). Exceptions ouvertes gardees par tache sous Windows CE (sh4_irq_vectors, threads.c switch_to).",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/recompiler/sh4_cpu.c",
+        "motifs": [
+          "Une exception imbriquée dans un gestionnaire qui n"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true
+    },
+    {
+      "id": "dc-wince-retour-appel-par-saut",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2",
+        "Nightmare Creatures II",
+        "Tomb Raider - La Revelation Finale",
+        "Tomb Raider - Sur les Traces de Lara Croft",
+        "Tomb Raider Chronicles"
+      ],
+      "titre": "[FATAL] instruction exception handler did not complete RTE (retour d'appel systeme par saut)",
+      "symptome": "Arret sur 'instruction exception handler did not complete RTE: fault=FFFFF9F9 pc=8C0334F6', apres des [ABI] func_<adresse de retour> ... left the stack unbalanced ; ou sur 'instruction continuation returned without RTS/RTE' avec un appel inconnu (pr=0xFFFFFDFF).",
+      "cause": "Pour un appelant en mode noyau, Windows CE appelle le service dans son gestionnaire puis revient par jmp @r0 (0x8C0122B0), sans RTE : le moteur executait la suite de l'appelant en double. Un service encore inconnu, atteint par la reprise d'un appel, arretait le jeu au lieu d'etre passe.",
+      "correctif": "Les appels systeme en cours sont notes (g_api) ; un saut du repartiteur vers l'un d'eux le termine sans rien executer, et chaque niveau imbrique rend la main (api_unwound). Un service inconnu est passe comme tout appel inconnu (sh4_unresolved_count, compte par le repartiteur genere).",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/recompiler/sh4_cpu.c",
+        "motifs": [
+          "Appels système en cours"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true
+    },
+    {
+      "id": "dc-wince-modules-xip",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2",
+        "Nightmare Creatures II",
+        "Tomb Raider - La Revelation Finale",
+        "Tomb Raider - Sur les Traces de Lara Croft",
+        "Tomb Raider Chronicles"
+      ],
+      "titre": "Jeu Windows CE : l'apprentissage ne trouve qu'une fonction systeme par essai",
+      "symptome": "Chaque essai d'apprentissage d'un jeu Windows CE trouve 1 ou 2 entrees (0x0001xxxx, 0x01Exxxxx) ; la compilation s'arrete apres 5 essais alors que le jeu n'a pas fini de demarrer.",
+      "cause": "Les modules XIP de l'image ROM (coredll, filesys, gwes, DLL du jeu) tournent a leur adresse virtuelle ; leurs fonctions n'etaient connues qu'au fil des essais, et la boucle s'arretait a 5.",
+      "correctif": "wince_boot.module_entries lit la table ROMHDR : point d'entree, exports, litteraux et sections de donnees en clair de chaque module (5129 entrees pour Sega Rally 2). build_learned refait des essais tant qu'un essai trouve du code (40 essais et 20 min au plus). Test : test_wince_modules.py. Verifie : Sega Rally 2 passe de 7 a 16 taches, lit le disque et lance son pilote son.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/wince_boot.py",
+        "motifs": [
+          "Image ROM de Windows CE"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true
+    },
+    {
+      "id": "dc-wince-adresse-p1-mode-utilisateur",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2",
+        "Nightmare Creatures II",
+        "Tomb Raider - La Revelation Finale",
+        "Tomb Raider - Sur les Traces de Lara Croft",
+        "Tomb Raider Chronicles"
+      ],
+      "titre": "[MMU] bad-address ... access=2 event=0E0 : saut a l'adresse physique d'un module en mode utilisateur",
+      "symptome": "'le gestionnaire 8C012210 du defaut 0E0 (adresse 8C0xxxxx) n'est pas revenu a l'acces : pc=8C012990', puis '[MMU] bad-address address=8C0xxxxx access=2'.",
+      "cause": "Le code d'un module est traduit a sa place physique. Les adresses de code constantes (PR d'un bsr/jsr, base de braf/bsrf, relais vers le repartiteur) etaient en P1, interdites en mode utilisateur : le noyau concluait a une violation d'acces.",
+      "correctif": "Sous --relocatable, static_recompile._code_reloc et apprentissage.dynamic_stubs ajoutent sh4_reloc : l'adresse virtuelle ou le code tourne.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "Adresses de code constantes"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true
+    },
+    {
+      "id": "dc-wince-interruption-sans-banc",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2",
+        "Nightmare Creatures II",
+        "Tomb Raider - La Revelation Finale",
+        "Tomb Raider - Sur les Traces de Lara Croft",
+        "Tomb Raider Chronicles"
+      ],
+      "titre": "Interruption Windows CE : [MMU] miss address=0000002C pc=8C012710 (banc de registres)",
+      "symptome": "Arret sur un defaut a une toute petite adresse (0x29, 0x2C) avec pc=8C012710 (VBR+0x600) et SR.BL leve.",
+      "cause": "generic_main.exception_irq ne prenait le chemin complet (INTEVT, banc 1) que pour un vecteur appris. Celui du noyau Windows CE est dans le programme traduit : le raccourci vbr_irq ne changeait pas de banc, et le gestionnaire lisait INTEVT par le r7 du programme interrompu.",
+      "correctif": "Pour Windows CE, un vecteur traduit avec le programme (sh4_is_translated, table de repartition generee) prend aussi le chemin complet. Les autres jeux gardent leur chemin.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/generic_main.c",
+        "motifs": [
+          "Appris, ou, pour Windows CE, traduit avec le programme"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true
+    },
+    {
+      "id": "dc-gdrom-lecture-en-flux",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2",
+        "Nightmare Creatures II",
+        "Tomb Raider - La Revelation Finale",
+        "Tomb Raider - Sur les Traces de Lara Croft",
+        "Tomb Raider Chronicles"
+      ],
+      "titre": "Jeu Windows CE fige apres '[BIOS] gdrom: unhandled command 39' (ou 38)",
+      "symptome": "Le journal montre '[BIOS] gdrom: unhandled command 39 (param ...)' puis 'unhandled command 38' ; le jeu ne charge plus rien et reste sans image.",
+      "cause": "Le pilote GD-ROM de Windows CE (wsegacd.dll) lit en flux (DMAREAD_STREAM_EX 38, PIOREAD_STREAM_EX 39) des que son tampon n'est pas d'un seul tenant, et prend les donnees morceau par morceau par les fonctions 6/7 (REQ_DMA/CHECK_DMA) ou 11/12/13 (rappel PIO, REQ_PIO, CHECK_PIO). Le BIOS emule ne connaissait ni ces commandes ni ces fonctions.",
+      "correctif": "pal-prototype/dc_bios.c : flux ouvert par 38/39 ({FAD, secteurs}), GetCmdStat rend 3 (STREAMING) tant qu'il reste des donnees puis 2 ; REQ_DMA/REQ_PIO copient {destination, octets} depuis la position du flux (fin de DMA G1 pour le DMA, rappel du pilote apres chaque morceau PIO, en boucle et non en recursion) ; CHECK_* ecrivent les octets restants. Releve : PHANTOM_DC_GD_TRACE=1. Test : test_gdrom_flux.py. Verifie : Sega Rally 2 charge son executable (284 secteurs en PIO).",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "Lectures en flux (2 décembre 2026)"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true
+    },
+    {
+      "id": "dc-wince-retour-appel-change-de-tache",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2",
+        "Nightmare Creatures II",
+        "Tomb Raider - La Revelation Finale",
+        "Tomb Raider - Sur les Traces de Lara Croft",
+        "Tomb Raider Chronicles"
+      ],
+      "titre": "Windows CE : retours d'appel systeme executes en double apres un changement de tache",
+      "symptome": "PHANTOM_DC_API_TRACE=1 montre 'saut vers le retour ... en attente=N' avec N non nul ; ensuite une fonction finit deux fois (deux memset), et un defaut a l'adresse 0 arrete le jeu.",
+      "cause": "Pendant que la marque d'un retour par saut remontait vers son appel, les repartiteurs traverses voyaient la pile changer et threads.c changeait de fibre : la marque restait en suspens, et tous les retours suivants etaient executes au lieu d'etre reconnus.",
+      "correctif": "phantom_stack_switched ne cherche pas de changement de tache tant qu'un retour remonte (sh4_api_return_pending).",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/threads.c",
+        "motifs": [
+          "Retour d'appel système en train de remonter"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true
+    },
+    {
+      "id": "dc-wince-retour-imbrique-remontee",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2",
+        "Nightmare Creatures II",
+        "Tomb Raider - La Revelation Finale",
+        "Tomb Raider - Sur les Traces de Lara Croft",
+        "Tomb Raider Chronicles"
+      ],
+      "titre": "Windows CE : ServerCallReturn sans cadre d'appel, violation d'acces en boucle (0xC0000005)",
+      "symptome": "Appels systeme 0xFFFFFD1D imbriques sans fin (PHANTOM_DC_EXC_TRACE), pile qui descend, puis un defaut d'ecriture en 0 dans InterlockedPushList (pc=00005BB0) appele par le noyau.",
+      "cause": "Un appel systeme fait par un service que le noyau appelle directement revient par saut chez l'appelant de l'appel exterieur. Sur le SH-4, la suite du gestionnaire n'est jamais executee ; le moteur rendait la main a ce code traduit, qui refaisait ServerCallReturn sur une tache sans cadre.",
+      "correctif": "Chaque appel systeme garde un contexte natif (api_ctx_save, ABI Win64) ; un retour vers un appel plus exterieur de la meme fibre y remonte d'un coup (api_ctx_jump) et retablit l'etat (exceptions ouvertes, profondeurs, sh4_reloc) ; threads.c perime les points de reprise plus bas (sh4_native_unwind_hook). Test : test_api_retour_imbrique.py.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/recompiler/sh4_cpu.c",
+        "motifs": [
+          "Retour par saut vers un appel système qui n'est pas le plus récent"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true
+    },
+    {
+      "id": "dc-wince-pile-reutilisee",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2",
+        "Nightmare Creatures II",
+        "Tomb Raider - La Revelation Finale",
+        "Tomb Raider - Sur les Traces de Lara Croft",
+        "Tomb Raider Chronicles"
+      ],
+      "titre": "Windows CE : '[THREAD] ... has nowhere left to run' puis jeu fige (pile de tache reutilisee)",
+      "symptome": "Plusieurs '[THREAD] new thread N entry 8C0220AC stack 0205FEF0' sur la meme pile, des '[ABI] ... clobbered r8' juste apres une reprise, puis 'has nowhere left to run' et plus aucun HEARTBEAT.",
+      "cause": "Windows CE reutilise la pile d'une tache terminee pour la suivante. Deux fibres garees au meme endroit : threads.c reprenait la premiere trouvee, une fibre morte, dont les cadres natifs ne correspondaient plus. Une tache sans rien a executer s'endort pour toujours et fige toutes les fibres.",
+      "correctif": "Sous Windows CE (sh4_wince_threads), la tache garee la plus recemment sur une pile est reprise et les autres abandonnees. Les autres jeux gardent la premiere trouvee.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/threads.c",
+        "motifs": [
+          "Windows CE réutilise la pile d'une tâche terminée pour la suivante"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true
+    },
+    {
+      "id": "dc-gdrom-rappel-pio-trop-tot",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2",
+        "Nightmare Creatures II",
+        "Tomb Raider - La Revelation Finale",
+        "Tomb Raider - Sur les Traces de Lara Croft",
+        "Tomb Raider Chronicles"
+      ],
+      "titre": "Lecture en flux PIO : deux morceaux au meme endroit, executable du jeu abime",
+      "symptome": "Avec PHANTOM_DC_GD_TRACE=1, les deux premiers '[GD-FLUX] pio' visent la meme destination (0x00130000) ; le processus du jeu n'est jamais mis en service.",
+      "cause": "Le BIOS emule appelait le rappel PIO du pilote pendant le REQ_PIO qui l'avait lance. Le pilote (wsegacd.dll) n'avance son tampon qu'apres le retour de REQ_PIO : le rappel redemandait le meme morceau, et la 2e moitie du premier secteur ecrasait la 1re (en-tetes PE).",
+      "correctif": "Le rappel d'un REQ_PIO lance hors d'un rappel attend le prochain appel GD-ROM du pilote (ExecServer ou GetCmdStat de sa boucle d'attente). Test : test_gdrom_flux.py (le pilote simule n'avance son tampon qu'apres REQ_PIO).",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "Jamais pendant le REQ_PIO lancé hors d'un rappel"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true
+    },
+    {
+      "id": "dc-gdrom-flux-termine-une-fois",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2",
+        "Nightmare Creatures II",
+        "Tomb Raider - La Revelation Finale",
+        "Tomb Raider - Sur les Traces de Lara Croft",
+        "Tomb Raider Chronicles"
+      ],
+      "titre": "Windows CE : processus du jeu abandonne, derniere erreur 1117 (ERROR_IO_DEVICE)",
+      "symptome": "Le processus du jeu (emplacement 0x0C) ne demarre pas ; avec PHANTOM_DC_RAM, sa tache principale porte l'erreur 1117 ; PHANTOM_DC_GD_TRACE montre 'GetCmdStat id=N -> 2' puis '-> 0' pour le flux.",
+      "cause": "Le pilote demande deux fois l'etat d'un flux fini (sa tache, puis le demandeur). Le BIOS emule ne rendait 'termine' qu'une fois, puis 'aucune commande', que le pilote traduit en 0xC0000185 (erreur d'entree-sortie) : le chargeur du noyau abandonnait le processus.",
+      "correctif": "Un flux fini rend COMPLETED (2) à chaque question. Complété le 03/12/2026 : son résultat est conservé même après la commande suivante tant que sa case n’est pas recyclée (dc-gd-flux-fini-apres-commande-suivante). Les autres commandes gardent leur résultat livré une fois. Le démarrage de la tâche du jeu et le chargement de DLL ne certifient pas sa jouabilité.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "&& g_gdc_transferts[request % GDC_SUIVIS].flux_fini) return 2;"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true
+    },
+    {
+      "id": "dc-saut-local-relocalise",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Saut local Windows CE envoyé au répartiteur",
+      "symptome": "Le PC virtuel ne correspond à aucun bras du switch local physique : appel natif supplémentaire et risque de fausse reprise de tâche.",
+      "cause": "Le PC virtuel ne correspond à aucun bras du switch local physique : appel natif supplémentaire et risque de fausse reprise de tâche.",
+      "correctif": "Comparer dans les coordonnées de la traduction en conservant le PC virtuel.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "local_pc = \"cpu->pc - sh4_reloc\""
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_relocation_branches.py, deux writers et O0/O1/O2 ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-decalage-negatif-masque",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "SHAD/SHLD faux pour des comptes négatifs inférieurs à -32",
+      "symptome": "-33 était traité comme un décalage complet au lieu de 1 ; résultat faux dans les calculs invités.",
+      "cause": "-33 était traité comme un décalage complet au lieu de 1 ; résultat faux dans les calculs invités.",
+      "correctif": "Utiliser les cinq bits bas et traiter séparément les multiples négatifs de 32, sans négation signée débordante.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "(0u - (uint32_t)shift) & 31u"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_shift_counts.py : 122880 cas par niveau O0/O2 ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-pile-controle-ecriture-atomique",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Pile déjà modifiée pendant une faute STS.L/STC.L",
+      "symptome": "Les stores pré-décrémentés de registres système/contrôle validaient Rn avant la mémoire : le gestionnaire de faute voyait une pile fausse.",
+      "cause": "Les stores pré-décrémentés de registres système/contrôle validaient Rn avant la mémoire : le gestionnaire de faute voyait une pile fausse.",
+      "correctif": "Calculer la destination, écrire puis valider Rn seulement si le store revient.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "uint32_t address = cpu->r[{n}] - 4u; sh4_write32"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_control_predecrement.py : 1280 cas par niveau O0/O2 ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-flux-reset-perime",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Flux et rappel PIO encore actifs après InitSystem",
+      "symptome": "Une ancienne requête restait STREAMING et pouvait encore transférer après réinitialisation.",
+      "cause": "Une ancienne requête restait STREAMING et pouvait encore transférer après réinitialisation.",
+      "correctif": "Annuler état, identifiant et rappels différés lors de InitSystem.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "flux_annuler();"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_gdrom_flux.py, mode 4 ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-flux-taille-deborde",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Fausse lecture terminée après débordement de taille",
+      "symptome": "0x200000 secteurs débordaient les octets 32 bits à zéro : faux COMPLETED sans lecture.",
+      "cause": "0x200000 secteurs débordaient les octets 32 bits à zéro : faux COMPLETED sans lecture.",
+      "correctif": "Refuser une taille nulle ou non représentable avant ouverture du flux.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "secteurs > UINT32_MAX / GDC_SECTOR_SIZE"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_gdrom_flux.py, mode 5 ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-flux-erreur-durable",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Pilote bloqué en STREAMING après une erreur de lecture",
+      "symptome": "REQ_DMA/PIO pouvait échouer pendant que GetCmdStat restait STREAMING ; rejouer une copie partielle décalait les données.",
+      "cause": "REQ_DMA/PIO pouvait échouer pendant que GetCmdStat restait STREAMING ; rejouer une copie partielle décalait les données.",
+      "correctif": "Conserver erreur et octets effectivement copiés, notifier une erreur de commande et refuser le rejeu.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "g_flux.erreur = 3;"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_gdrom_flux.py, modes 6 à 8 ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-flux-slot-recycle",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Un vieux flux corrompt une nouvelle requête disque",
+      "symptome": "Après 64 commandes intermédiaires, le vieux flux écrivait ou consommait le résultat du slot recyclé.",
+      "cause": "Après 64 commandes intermédiaires, le vieux flux écrivait ou consommait le résultat du slot recyclé.",
+      "correctif": "Vérifier l’identité de la requête avant toute modification de son slot.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "g_gdc_transferts[g_flux.id % GDC_SUIVIS].id == g_flux.id"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_gdrom_flux.py, modes 9 et 10 ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-flux-rappel-apres-annulation",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Ancien rappel exécuté avant son annulation",
+      "symptome": "ABORT_COMMAND ou SET_PIO_CALLBACK(0) livrait le rappel différé avant de l’annuler et continuait une lecture abandonnée.",
+      "cause": "ABORT_COMMAND ou SET_PIO_CALLBACK(0) livrait le rappel différé avant de l’annuler et continuait une lecture abandonnée.",
+      "correctif": "Traiter les commandes de contrôle avant la livraison et supprimer les rappels différés annulés.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "cpu->r[7] != 8 && cpu->r[7] != 11"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_gdrom_flux.py, modes 11 et 12 ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "interface-attachement-synchrone",
+      "console": "TOUTES",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Interface bloquée en hébergeant une fenêtre figée",
+      "symptome": "SetWindowLong/SetParent/SetWindowPos synchrones sur Tk pouvaient empêcher Quitter et le polling de s’exécuter.",
+      "cause": "SetWindowLong/SetParent/SetWindowPos synchrones sur Tk pouvaient empêcher Quitter et le polling de s’exécuter.",
+      "correctif": "Opération Win32 daemon unique ; aucun Tk dans le worker ; validation de génération/session/handles, résultats tardifs ignorés et fermeture du job maintenue.",
+      "controle": {
+        "fichier": "phantom_compiler_game.py",
+        "motifs": [
+          "def _begin_window_operation("
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_compiler_game_closure.py : 12 tests ; fixtures bloquantes et isolation native du job, pas garantie de tous les cas de couplage Win32 ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "ps2-cache-import-masque",
+      "console": "PS2",
+      "jeux": [
+        "*"
+      ],
+      "titre": "UnboundLocalError à la création du lanceur compatible PS2",
+      "symptome": "L’import build_stub dans la branche Dreamcast rendait ce nom local dans toute la fonction PS2.",
+      "cause": "L’import build_stub dans la branche Dreamcast rendait ce nom local dans toute la fonction PS2.",
+      "correctif": "Aliaser explicitement le constructeur Dreamcast.",
+      "controle": {
+        "fichier": "phantom_ps2.py",
+        "motifs": [
+          "build_stub as build_dreamcast_stub"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "tests/test_startup_audio.py, cache sur les six consoles ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "audio-cache-instantane",
+      "console": "TOUTES",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Cache audible enregistré sous une clé silence",
+      "symptome": "Le fichier sonore était haché puis choisi/lu de nouveau pendant la compilation ; un changement concurrent désynchronisait clé et ressource.",
+      "cause": "Le fichier sonore était haché puis choisi/lu de nouveau pendant la compilation ; un changement concurrent désynchronisait clé et ressource.",
+      "correctif": "Figer et valider un WAV temporaire ; hacher et intégrer le même instantané.",
+      "controle": {
+        "fichier": "phantom_ps2.py",
+        "motifs": [
+          "audio_snapshot = work /"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "tests/test_startup_audio.py : course reproduite/corrigée pour les six consoles, son invalide refusé ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-apercu-son-console",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Aperçu Dreamcast choisissant le son PS1",
+      "symptome": "Le nom son-demarrage-dreamcast.wav ne correspondait pas à l’abréviation DC du résolveur.",
+      "cause": "Le nom son-demarrage-dreamcast.wav ne correspondait pas à l’abréviation DC du résolveur.",
+      "correctif": "Reconnaître explicitement ce nom de fichier.",
+      "controle": {
+        "fichier": "phantom_startup_sound.py",
+        "motifs": [
+          "if name == 'son-demarrage-dreamcast.wav':"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "tests/test_startup_audio.py, test_dreamcast_preview_selects_its_own_sound ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-pio-origine-code-perdue",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Code chargé par PIO rejeté par l’apprentissage",
+      "symptome": "Les copies PIO en flux ne déclaraient pas leur provenance disque ; des fonctions valides étaient classées fenêtre puis refusées.",
+      "cause": "Les copies PIO en flux ne déclaraient pas leur provenance disque ; des fonctions valides étaient classées fenêtre puis refusées.",
+      "correctif": "Enregistrer les octets PIO réellement écrits à leur adresse physique, y compris les pages MMU non contiguës et les écritures précédant une faute.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "phantom_learn_note_gd(written | 0x80000000u, 1u)"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_pio_learning_origin.py : BIOS + MMU + enregistreur réels ; copies directes, virtuelles et faute après copie partielle ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-pio-historique-sature",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Début du code perdu après des centaines de petits chargements",
+      "symptome": "Les 256 dernières lectures ne couvraient plus le début du programme quand il était enfin appelé.",
+      "cause": "Les 256 dernières lectures ne couvraient plus le début du programme quand il était enfin appelé.",
+      "correctif": "Regrouper uniquement les plages engagées contiguës, avec une borne de 4 Mo par enregistrement, sans combler de trou.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/learn.c",
+        "motifs": [
+          "g_gd_bytes[last] += bytes; return;"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_pio_learning_origin.py : 512 morceaux de 32 octets, première fonction conservée comme disque ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-pio-classique-mmu-ignoree",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Lecture PIO classique à une mauvaise adresse physique",
+      "symptome": "Le chemin des commandes 16/17 contournait la MMU pour une adresse virtuelle ressemblant à de la RAM et déclarait sinon sa VA comme provenance.",
+      "cause": "Le chemin des commandes 16/17 contournait la MMU pour une adresse virtuelle ressemblant à de la RAM et déclarait sinon sa VA comme provenance.",
+      "correctif": "Partager le writer des flux ; distinguer PIO virtuel et DMA physique et conserver le memcpy pour les accès directs.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "flux_ecrire(cpu, at, user, GDC_SECTOR_SIZE, dma)"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_pio_learning_origin.py : défauts de copie/provenance reproduits avant correction ; PIO classique direct et deux cas MMU ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-apprentissage-echec-ecriture-vu",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Échec de sauvegarde définitivement mémorisé comme réussi",
+      "symptome": "g_seen avançait avant fopen/fwrite : un dossier ou fichier temporairement inaccessible empêchait toute nouvelle capture du code.",
+      "cause": "g_seen avançait avant fopen/fwrite : un dossier ou fichier temporairement inaccessible empêchait toute nouvelle capture du code.",
+      "correctif": "Consommer le quota et marquer vu après écriture complète du dump et validation du listing ; supprimer un dump partiel et permettre la reprise.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/learn.c",
+        "motifs": [
+          "if (fclose(list)) saved = 0;"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_pio_learning_origin.py : deux échecs reproduits puis corrigés (listing et dump devenant disponibles) ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-disque-plage-deborde",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Plage GD-ROM non représentable acceptée",
+      "symptome": "Les lectures classiques acceptaient un compteur d’octets débordant ; lectures classiques et flux acceptaient un dernier FAD débordant.",
+      "cause": "Les lectures classiques acceptaient un compteur d’octets débordant ; lectures classiques et flux acceptaient un dernier FAD débordant.",
+      "correctif": "Refuser les tailles et plages invalides avant toute lecture et exposer une erreur de commande.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "(count && lba > UINT32_MAX - (count - 1u))"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_pio_learning_origin.py : trois cas invalides reproduits avant correction ; aucune E/S et état erreur requis ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-boot-identite-cle-mmu",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Vérification du BOOT sautée sous mémoire virtuelle",
+      "symptome": "Le répartiteur cherchait la signature avec lookup-sh4_reloc, qui ne désignait pas la fonction compilée ; elle était traitée comme un stub sans contrôle.",
+      "cause": "Le répartiteur cherchait la signature avec lookup-sh4_reloc, qui ne désignait pas la fonction compilée ; elle était traitée comme un stub sans contrôle.",
+      "correctif": "Conserver séparément la clé de traduction et l’adresse physique de lecture ; seule la copie du bootstrap change la clé compilée.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "phantom_original_matches(cpu, translated_lookup, lookup)"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_boot_identity_dispatch.py : vrai répartiteur, garde et MMU ; faute reproduite O0/O2, code changé refusé et copie bootstrap/P1/P2 conservés ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-cache-traducteur-entrees-incompletes",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Anciennes traductions réutilisées malgré un correctif source",
+      "symptome": "Le désassembleur et le constructeur étaient absents des empreintes : leurs changements ne déclenchaient ni mise à jour moteur ni renouvellement du cache de traduction.",
+      "cause": "Le désassembleur et le constructeur étaient absents des empreintes : leurs changements ne déclenchaient ni mise à jour moteur ni renouvellement du cache de traduction.",
+      "correctif": "Centraliser les sources du traducteur dans les deux empreintes et partager options/stamp entre les deux parcours de construction.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/build_pal_prototype.py",
+        "motifs": [
+          "for name in TRANSLATOR_SOURCES:"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_translation_cache_inputs.py : les deux dépendances restent indétectées avant correction puis invalident les deux clés ; test_pal_build également vert ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-identite-corps-traduit-complet",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Mauvaise version de code acceptée après une signature identique de 32 octets",
+      "symptome": "Deux corps au même physique et même début mais différents après 32 sélectionnaient le premier ; un troisième corps inconnu était aussi accepté.",
+      "cause": "Deux corps au même physique et même début mais différents après 32 sélectionnaient le premier ; un troisième corps inconnu était aussi accepté.",
+      "correctif": "Preuves issues du vrai émetteur : instructions atteignables et constantes pliées, partagées par parent/mids ; gates validées aux appels, tail resolver sans accumulation de pile, BOOT/MMU inclus. V3 (02/12) : une garde par entrée, limitée au code qu'elle atteint (blocs de base partagés), au lieu de l'union du parent ; une page de ce code présente dans la table des pages Windows CE mais absente du TLB est lue sans effet de bord (sh4_mmu_walk_hook, même chemin que le gestionnaire de défaut de TLB du noyau), au lieu de faire refuser la garde.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/emission_identity.py",
+        "motifs": [
+          "if(memcmp(current,guard_bytes+sample->bytes+cursor,length))return 0;",
+          "if(!walk||!walk(&memory->shadow,virtual_address,&physical))return NULL;"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_complete_guards.py : 20 tests natifs/synthétiques, BOOT après32, MMU non contiguë, callee changé, 50000 BRA O0/O2, setjmp/RTE/mids ; intégration 46 tests verts ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète. V3 et lecture des pages : 6 captures KData réelles (l'union échouait sur 5), test_wince_pages.py, garde à page hors TLB dans test_complete_guards.py ; suite complète 340 tests verts, 5 ignorés ; Sega Rally 2 construit (un essai d'apprentissage), jouabilité non vérifiée."
+    },
+    {
+      "id": "dc-apprentissage-version-tardive-perdue",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Nouvelle version de fonction jamais réenregistrée si son début reste identique",
+      "symptome": "Le recorder dédupliquait sur les 32 premiers octets : après refus par une garde complète, une version différente plus loin restait invisible dans la session.",
+      "cause": "Le recorder dédupliquait sur les 32 premiers octets : après refus par une garde complète, une version différente plus loin restait invisible dans la session.",
+      "correctif": "Dédupliquer les candidats connus avec les clés BOOT/learned des seuls octets émis, sans inclure pile/variables hors code ; conserver le repli borné pour une cible encore inconnue.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/learn.c",
+        "motifs": [
+          "g_seen[i].identity_kinds == kinds"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_recorder_identity.py : 4 tests réels recorder+tables (learned, BOOT, deux clés, copie bootstrap), trois versions capturées malgré120 modifications de données hors Samples ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-translation-remplacement-decalage-ancien",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Décalage BOOT conservé pour une autre traduction",
+      "symptome": "Une copie BOOT sous MMU utilisait -C100 au lieu de sa VA ; si BOOT était rejeté puis remplacé par du code appris, ce même -C100 restait et MOVA/PC/PR étaient faux.",
+      "cause": "Une copie BOOT sous MMU utilisait -C100 au lieu de sa VA ; si BOOT était rejeté puis remplacé par du code appris, ce même -C100 restait et MOVA/PC/PR étaient faux.",
+      "correctif": "L’émetteur conserve la clé compilée ; chaque fonction retenue recalcule son propre déplacement, y compris les gates terminales et le remplacement appris.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "? cpu->pc : lookup) - translated_lookup"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_complete_guards.py : deux régressions MOVA normales/terminales O0/O2 ; quatre échecs avant et quatre réussites après dans verification-relocation22.json ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-capture-lineaire-pages-virtuelles",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Code d’un processus Windows CE appris comme une plage linéaire de mémoire physique",
+      "symptome": "Sega Rally 2 : les mêmes six entrées d’une DLL du disque (0x01C4xxxx, physique 0x8CD444E4…) relevées à chaque essai, leur traduction toujours refusée ; appels sans code, piles déséquilibrées, puis lecture par un pointeur faux (0x00004000).",
+      "cause": "L’enregistreur capturait une plage physique continue (lecture GD-ROM ou fenêtre) autour de la cible. Windows CE pose les pages d’une DLL relocalisée ailleurs en mémoire physique (0x01C46000 et 0x01C47000 en 0x0CD3F000 et 0x0CD3E000) : la traduction contenait d’autres octets, et la garde, qui lit le code par l’adresse virtuelle, la refusait avec raison.",
+      "correctif": "learn.c : sous la MMU, capture limitée aux pages où virtuel et physique avancent ensemble (copie du CPU, TLB puis table des pages Windows CE), adresse virtuelle du début notée en 8e champ. apprentissage.py : blocs virtuels rangés et fusionnés par disposition, nom de fichier lié à l’adresse virtuelle, une seule traduction par mémoire (région retirée des blocs vus en ligne).",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/learn.c",
+        "motifs": [
+          "if (virtual_code) virtual_run(cpu, delta, phys, &start, &size);"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_pages_virtuelles.py (vraie MMU de sh4_cpu.c, pages de la DLL reproduites, table des pages, état MMU du jeu inchangé, rangement, découpe, profil, paquet, validateur), test_pio_learning_origin.py ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-fin-de-bloc-sans-suite",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Fonction d’un bloc appris terminée comme un RTS au bout de la capture",
+      "symptome": "Une fonction dont le code continue après la fin d’un bloc appris revenait à son appelant sans finir son travail.",
+      "cause": "recompile_function n’ajoutait la suite que lorsqu’une autre fonction suivait dans le binaire ; au bout des données, rien.",
+      "correctif": "static_recompile.py --continue-past-end (dans LEARNING_OPTIONS) : la dernière fonction continue par le relais de l’adresse qui suit, c’est-à-dire par le répartiteur, qui trouve ou apprend la suite.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "if next_func_addr is None and CONTINUE_PAST_END:"
+        ]
+      },
+      "date": "2026-12-02",
+      "verifie": true,
+      "validation": "test_suite_apres_bloc.py (sans option inchangé, suite émise et en appel terminal, identité, exécution native, rien après un RTS) ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-feuille-apres-reserve-ecartee",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Fonction feuille d’un module Windows CE écartée après une réserve de constantes",
+      "symptome": "Sega Rally 2 : les appels à 0x01C311F4 et 0x01BF18C0 (modules Windows CE) relevés à chaque essai, jamais appris ; l’appel restait sans code (une copie de mémoire par table de cas, entre autres).",
+      "cause": "Le filtre plausible_entry n’acceptait une fonction qui ne sauvegarde rien qu’après un RTS ou un bourrage. Le compilateur des modules range la réserve de constantes de la fonction précédente juste avant la suivante : des adresses du même module, parfois une constante de 16 bits et un nop d’alignement.",
+      "correctif": "apprentissage.py : _apres_reserve, seulement pour une capture faite par les pages d’un processus (adresse virtuelle connue) : adresse alignée sur 4, deux mots longs juste avant qui désignent le même module (256 Ko), un premier mot long qui n’en désigne pas (table d’adresses), huit premiers mots tous des instructions. Utilisé au relevé, au rechargement du profil, à la découpe des blocs vus en ligne et par le validateur strict.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "if virtuel is not None and _apres_reserve(data, off, virtuel, ops):"
+        ]
+      },
+      "date": "2026-12-03",
+      "verifie": true,
+      "validation": "test_fonction_feuille.py (deux réserves réelles refaites, sans adresse virtuelle rien ne change, autre module, table d’adresses, alignement, instruction invalide, relevé gardé au rechargement et accepté par le validateur) ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-disposition-physique-variable",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Code appris introuvable quand Windows CE pose les pages d’un module ailleurs",
+      "symptome": "Sega Rally 2 : 0x00099A8C en 0x8CE7CA8C à un essai, en 0x8CE7AA8C à un autre ; ce qui avait été appris dans une disposition n’était pas retrouvé dans l’autre, et l’appel restait sans code.",
+      "cause": "Le répartiteur ne cherchait le code appris qu’à la place physique actuelle de l’adresse. Windows CE alloue les pages physiques dans l’ordre des défauts de page, qui varie d’un lancement à l’autre.",
+      "correctif": "emission_identity.py : la table apprise porte la disposition (adresse virtuelle, place, taille) de chaque bloc virtuel ; phantom_learned_virtual essaie la même adresse virtuelle dans chacune (à l’emplacement de processus de 32 Mo près), après la place physique. La garde complète, qui relit les octets par l’adresse virtuelle, reste seule juge ; sh4_reloc vaut pc moins la place traduite choisie. apprentissage.py relie la recherche au répartiteur, neuf ou déjà relié.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/emission_identity.py",
+        "motifs": [
+          "void (*phantom_learned_virtual(SH4CPU *cpu,uint32_t *key))(SH4CPU*) {"
+        ]
+      },
+      "date": "2026-12-03",
+      "verifie": true,
+      "validation": "test_dispositions_virtuelles.py (table, dispositions impossibles, répartiteur neuf et repris, exécution native : vraie MMU, pages posées ailleurs, choix par le répartiteur, octet changé refusé, emplacement de processus, hors disposition, P1, MMU coupée) ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-fonctions-module-adresse-virtuelle",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Fonctions d’un module Windows CE jamais trouvées d’avance (constantes en adresse virtuelle)",
+      "symptome": "Sega Rally 2 : chaque essai d’apprentissage s’arrêtait sur une fonction d’un module que le module appelait lui-même (0x01B61360, chargée en constante puis appelée par JSR @R0 en 0x01B6120E) ; il a fallu 25 essais d’une heure au total pour arriver à ce module.",
+      "cause": "Le traducteur et code_constants comparent les constantes du code à la place physique du bloc appris (0x8CBEE000). Le code d’un module Windows CE désigne ses fonctions par leur adresse virtuelle (0x01B6xxxx) : aucune n’était reconnue, chacune attendait un essai où le jeu l’appelait.",
+      "correctif": "apprentissage.py : fonctions_du_module, pour un bloc capturé par les pages d’un processus (adresse virtuelle connue) : la constante chargée avant un JSR/JMP @Rn (même lecture que le traducteur) et toute constante chargée qui tombe sur un début de fonction (_function_start), comparées à l’adresse virtuelle au même emplacement de processus de 32 Mo près, deviennent des entrées traduites à leur place (translate_block). Pas les tables de mots (réserves mêlant code et données). Une fonction appelée par une table virtuelle C++ rangée dans une page non capturée reste à apprendre (0x01B61324).",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "targets |= fonctions_du_module(block['data'], block['base'], block['virtuel'])"
+        ]
+      },
+      "date": "2026-12-03",
+      "verifie": true,
+      "validation": "test_fonctions_module.py (appel et rappel trouvés, rien sans adresse virtuelle, autre emplacement de processus, appel sans début de fonction reconnaissable, adresses hors module ou impossibles ; vrai traducteur avec les options de l’apprentissage : entrées traduites, gardes prouvant les octets depuis l’entrée, table apprise ; vérifié par mutation) ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-files-ecriture-mode-utilisateur",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Files d’écriture (store queues) refusées en mode utilisateur sous MMU",
+      "symptome": "Sega Rally 2 : arrêt « [MMU] bad-address address=E3000200 access=1 event=100 » dans sa bibliothèque graphique (module 0x01B31000, 385 PREF), à chaque essai, dès la première écriture dans une file.",
+      "cause": "Le moteur refusait en mode utilisateur, MMU en service, tout accès au-dessus de 0x7FFFFFFF. Le SH-4 y permet la zone des files d’écriture (0xE0000000-0xE3FFFFFF) tant que MMUCR.SQMD vaut 0. De plus, MMU en service, l’envoi PREF d’une file prend sa destination dans l’UTLB, pas dans QACR0/1.",
+      "correctif": "sh4_cpu.c : sh4_mmu_user_refused (zone des files permise sauf SQMD) dans les six accès en lecture et en écriture ; sh4_sq_destination (QACR MMU coupée, UTLB en écriture MMU en service, défaut pris par le gestionnaire du jeu puis traduction refaite) dans sh4_sq_prefetch. MMU coupée : rien ne change.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/recompiler/sh4_cpu.c",
+        "motifs": [
+          "return !sq_area(addr) || (cpu->mmucr & 0x200u) != 0;"
+        ]
+      },
+      "date": "2026-12-03",
+      "verifie": true,
+      "validation": "test_files_ecriture.py (vraies fonctions MMU extraites : règle du mode utilisateur avec et sans SQMD, QACR MMU coupée, destination par l’UTLB pour des pages de 1 et 4 Ko, défauts d’absence, de droits, de première écriture et d’ASID pris par le gestionnaire, arrêts explicites ; les six accès et l’envoi suivent la règle ; vérifié par mutation) ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-envoi-file-chemin-textures",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Envoi d’une file d’écriture vers le chemin des textures perdu, ou arrêté sous MMU",
+      "symptome": "Sega Rally 2 : après le correctif des files en mode utilisateur, arrêt « miss address=11000200 » : le gestionnaire de Windows CE ne revient pas à l’accès ; aucune texture envoyée par PREF n’arrivait en mémoire vidéo.",
+      "cause": "sh4_sq_prefetch ne connaissait que les listes de l’adaptateur (0x10000000) et la mémoire vidéo vue par le processeur (0x04000000). Le chemin direct des textures (0x11000000, reflet 0x13000000), où le DMA allait déjà, finissait réécrit par sh4_write32 comme une adresse ordinaire ; MMU en service, cette adresse physique était retraduite par le TLB, ce qui n’a pas de sens pour un transfert du bus.",
+      "correctif": "sh4_cpu.c : sq_texture_path (mémoire vidéo par le bus 64 bits, ou 32 bits entrelacé selon SB_LMMODE0/1, 8 Mo répétés) ; repli MMU en service par P2, en mode privilégié le temps de l’envoi (sh4_write32 ne prend aucune interruption). MMU coupée : repli inchangé.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/recompiler/sh4_cpu.c",
+        "motifs": [
+          "static int sq_texture_path(SH4CPU *cpu, uint32_t dest, const uint32_t *data) {"
+        ]
+      },
+      "date": "2026-12-03",
+      "verifie": true,
+      "validation": "test_files_ecriture.py (vrais sq_texture_path et sh4_sq_prefetch : bus 64 et 32 bits, reflet avec SB_LMMODE1, listes de l’adaptateur, mémoire centrale par P2 en mode privilégié puis mode utilisateur rendu, MMU coupée inchangée ; vérifié par mutation) ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-tables-virtuelles-module",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Méthodes d’un module Windows CE rangées dans ses tables virtuelles jamais trouvées d’avance",
+      "symptome": "Sega Rally 2 : après le correctif des files d’écriture, 14 appels non résolus, dont 9 vers sa bibliothèque graphique (0x01B0364C, 0x01B03658, 0x01B04C10...) ; chaque essai s’arrête au premier, puis « miss address=00000000 ».",
+      "cause": "Une bibliothèque C++ ou COM appelle ses méthodes par ses tables virtuelles : des suites de mots alignés, adresses virtuelles de ses fonctions, que rien ne charge par MOV.L @(disp,PC). fonctions_du_module ne lisait que les constantes chargées ; les 9 cibles sont toutes rangées dans les tables du module (0x01B012E8, 0x01B01608...).",
+      "correctif": "apprentissage.py : fonctions_du_module lit aussi les suites d’au moins deux mots alignés qui désignent tous le module, quand la moitié au moins tombent sur un début de fonction (_function_start) ; seuls ces débuts sont pris.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "# Tables de mots : suites de mots alignés qui désignent tous le module."
+        ]
+      },
+      "date": "2026-12-03",
+      "verifie": true,
+      "validation": "test_tables_module.py (8 : table virtuelle, autre emplacement, moins de la moitié de débuts, mot seul, autre module, adresses du noyau ou impaires ; vrai traducteur ; vérifié par mutation) ; sur les blocs de Sega Rally 2, les 9 cibles sont trouvées, 22 des 39 fonctions déjà appelées de ce module sont dans ces tables ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-tables-memoire-modules",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Méthodes appelées par des tables rangées dans les pages de données d’un module, apprises une par essai",
+      "symptome": "Sega Rally 2 : les méthodes 0x01BA43D0, 0x01BA4410, 0x01BA49B4, 0x01BA4B70, 0x01BA4C88 de son module 0x01BA1000 restent sans code ; chaque essai d’apprentissage n’en apprend qu’une, et l’observation s’arrête sur la première.",
+      "cause": "Un module Windows CE range ses tables virtuelles dans ses pages de données ; l’apprentissage ne capture que les pages de code atteintes, et aucun mot du code ne désigne ces méthodes. Les tables sont pourtant dans la mémoire du jeu (0x8CC0C2E0, 0x8CC0F42C...).",
+      "correctif": "apprentissage.py : learning_run garde la mémoire du jeu à la fin de l’essai (PHANTOM_DC_RAM) et la réduit à ses suites de mots candidats (garder_mots_memoire, mots-memoire.bin) ; merge_run y lit les tables de chaque module appris (tables_en_memoire : au moins deux mots alignés qui désignent le module, moitié au moins de débuts de fonction, débuts gardés par plausible_entry) et en apprend les fonctions d’un coup.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "def tables_en_memoire(suites: bytes, blocks: list[dict]) -> dict[int, set[int]]:"
+        ]
+      },
+      "date": "2026-12-03",
+      "verifie": true,
+      "validation": "test_tables_memoire.py (14 : réduction de la mémoire, tables, autre emplacement, moitié, mot seul, autre module, blocs de même adresse aux octets différents, fichier tronqué, fusion stable et profil relu, essai simulé avec et sans délai, mémoire demandée par l’appelant gardée ; vérifié par mutation) ; sur la mémoire d’un essai de Sega Rally 2 : 4 893 entrées en 5 s, dont les 5 méthodes, seconde fusion sans rien de nouveau ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-gdrom-attente-interruption-dma",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Lecture DMA du GD-ROM achevée sur le fil demandeur : requête suivante d’un pilote Windows CE lancée en mode utilisateur",
+      "symptome": "Sega Rally 2 : arrêt sur « bad-address address=8CEE6AB4 » ou « 8CBB3EB0 » (pc=01E11610/01E116C8, memcpy de coredll appelé par la fin de commande du pilote GD-ROM wsegacd.dll, pr=01DB1C80) ; le fil fautif est le fil de contrôle du support (IOCTL 0x2D4800 toutes les 500 ms), qui lit MAINMODE.DLL vers un tampon du noyau.",
+      "cause": "Pendant qu’une commande est occupée, GetCmdStat écrit dans stat[3] l’attente du BIOS (0 interne, 1 interruption du lecteur, 2/3 DRQ, 4 BSY). Le BIOS simulé y mettait toujours 0. wsegacd.dll attend alors activement sur le fil demandeur et y achève la commande ; wdmlib.dll lance la requête suivante de sa file sur ce même fil. Quand c’était le fil de contrôle (mode utilisateur), il exécutait le chargement d’une page de MAINMODE.DLL demandé par le noyau, dont le tampon est en P1 : copie refusée. Avec 1, le pilote rend PENDING et son fil d’interruption, en mode noyau, achève la commande et lance la suivante.",
+      "correctif": "pal-prototype/dc_bios.c : une lecture DMA réussie (commande 17) note attente_irq ; GetCmdStat écrit stat[3]=1 quand il rapporte PROCESSING pour elle. Lectures PIO, autres commandes, lectures en erreur et réponses finales gardent 0. Complété le 03/12/2026 : la demande d’état réussie attend aussi l’interruption du lecteur (dc-gdrom-attente-interruption-demande-etat) ; la table des pistes et les autres commandes gardent 0.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "stat[3] is the BIOS's ATA wait state while busy"
+        ]
+      },
+      "date": "2026-12-03",
+      "verifie": true,
+      "validation": "test_gdrom_terminal_status.py, cas 9 (lecture DMA : 1 pendant l’occupation puis 0 ; lecture PIO, positionnement, lecture DMA en erreur : 0 ; trois niveaux d’optimisation ; vérifié par mutation : sans le mot, mot sur toutes les commandes, sur les lectures en erreur, ou aussi à la réponse finale, le test échoue) ; essai de Sega Rally 2 de 40 s (moteur reconstruit rapidement) : 113 commandes GD-ROM, toutes PROCESSING puis COMPLETED, aucune copie refusée ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-feuille-apres-alignement-ecartee",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Fonction feuille écartée quand un seul mot de bourrage la sépare de la fonction précédente",
+      "symptome": "Sega Rally 2 : après la correction de l’attente d’interruption du GD-ROM, l’essai ne finit plus en erreur fatale mais sur un seul appel non résolu, « [DISPATCH] unresolved call to 0x01AEA230 (pr=0x00056584) », sans image ; reconstruire ne l’apprend pas.",
+      "cause": "Une cible de bloc « fenetre » (lu en mémoire, pas sur le disque) n’est acceptée comme fonction feuille que juste après « rts » et son instruction de délai, ou après deux mots de bourrage. 0x01AEA230 (tst r5,r5 ; bt ...) suit « rts ; mov.l r3,@r2 » puis un seul « nop » qui aligne la fonction sur 4 octets : disposition non prévue, cible écartée à chaque fusion.",
+      "correctif": "apprentissage.plausible_entry : une feuille est aussi acceptée quand le mot à off-6 est rts et le mot juste avant elle un bourrage (0x0000 ou 0x0009) ; les huit premiers mots doivent toujours se décoder et aucun ne doit être nul.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "apres_rts_aligne = (off >= 6 and juste_avant in (0x0000, 0x0009)"
+        ]
+      },
+      "date": "2026-12-03",
+      "verifie": true,
+      "validation": "test_fonction_feuille.py : test_apres_la_fin_d_une_fonction_et_un_bourrage (feuille générique et premiers mots de 0x01AEA230) et test_bourrage_sans_fin_de_fonction (sans rts, ou sans bourrage juste avant : refusée) ; vérifié par mutation : sans la règle, sans le test du rts, ou sans celui du bourrage, un test échoue ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-deux-preuves-completes-refusees",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Appel déjà appris jamais résolu : deux traductions au même endroit, toutes deux valides, refusées",
+      "symptome": "Sega Rally 2 : « [DISPATCH] unresolved call to 0x01BB1874 (pr=0x0008A0D2) » alors que 0x8CC17874 est appris, traduit et de mêmes octets ; reconstruire ne change rien (aucun nouveau code), puis « miss address=00000000 » à pc=8C012990.",
+      "cause": "Deux blocs appris recouvrent la même page physique (0x8CC17000) : le module 0x01BB1000 et une capture plus large du module 0x01BA1000. Chacun a une traduction de 0x8CC17874, coupée autrement (6 et 12 octets avant de repasser par le répartiteur), donc des contrats d’identité différents. Les deux gardes complètes passaient ; phantom_learned_function refusait alors de choisir et rendait 0.",
+      "correctif": "dcrecomp/tools/emission_identity.py : phantom_learned_function prend la première entrée dont la garde complète passe. Une garde complète couvre tout ce que sa traduction exécute, la suite repassant par le répartiteur et ses propres gardes : toute candidate qui passe est fidèle au code présent.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/emission_identity.py",
+        "motifs": [
+          "if(complete_guard(cpu,entry->component,&memory))return entry->fn;"
+        ]
+      },
+      "date": "2026-12-03",
+      "verifie": true,
+      "validation": "test_complete_guards.py : test_two_different_complete_proofs_that_both_pass_select_one (mêmes octets coupés autrement, contrats différents : la première traduction est rendue et donne le bon résultat ; un octet exécuté changé : aucune) ; vérifié par mutation : l’ancienne règle (refus) et l’absence de contrôle de garde font échouer le test ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-ta-fifo-tfrem-plein",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "File du TA toujours pleine pour le jeu : SB_TFREM rendu à 0",
+      "symptome": "Sega Rally 2 : plus d’arrêt, mais aucune image ; le jeu relit sans fin l’adresse 0x00426880 (registres du bus projetés dans son processus), 16 millions de lectures de 0x005F6880 toutes les 2 s (PHANTOM_DC_HW_READ_STATS), pc=01B37FA8.",
+      "cause": "SB_TFREM (0x005F6880) donne la place libre de la file du TA, en blocs de 32 octets : 8 quand elle est vide. Le moteur n’avait pas de cas pour lui et rendait la valeur générique, 0 (file pleine). Le moteur de rendu de Sega Rally 2 (0x01B37FF6) attend 8 avant d’envoyer un bloc.",
+      "correctif": "dcrecomp/src/hal/dc_hardware.c : dc_hw_read32 rend 8 pour SB_TFREM ; les listes atteignent le TA dès leur écriture, la file n’est jamais pleine (SB_FFST rend déjà « vide »).",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/dc_hardware.c",
+        "motifs": [
+          "SB_TFREM, room left in the TA FIFO in 32-byte units"
+        ]
+      },
+      "date": "2026-12-03",
+      "verifie": true,
+      "validation": "test_registres_bus.py (dc_hw_read32 réel compilé à part, O0 et O2 : SB_TFREM 8 par P2 et sans bits de zone, SB_FFST 0, autre registre fidèle à l’écriture) ; vérifié par mutation : SB_TFREM à 0, le test échoue ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-fil-second-rte-meme-sgr",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Tâche Windows CE reprise sur la mauvaise fibre : second RTE au même haut de pile qu’une interruption terminée",
+      "symptome": "Sega Rally 2, environ un essai sur deux : « [ABI] func_8C0127B6 (from 0x8C01B6C6) left the stack unbalanced: SP 0809FDEC -> 8C1457E0 », puis une fibre neuve démarrée à l’adresse 0 ou au milieu du noyau et « [MMU] miss address=00000000 ... pc=8C012990 ».",
+      "cause": "La tâche 14, dans un appel au noyau (KCall 0x8C0127B6), prend une interruption sur le haut de la pile du noyau (SGR 0x8C1457E0) et en revient. À la fin du KCall, le noyau reprend par un second RTE la tâche 4, qu’une interruption avait prise au même haut de pile. La règle « un RTE qui retombe sur le SGR de la dernière exception de cette tâche revient à la même tâche » (faite pour Grandia II) s’appliquait encore : la fibre de la tâche 14 continuait avec les registres de la tâche 4.",
+      "correctif": "pal-prototype/threads.c : la règle ne vaut que pour le premier RTE depuis cette exception, celui qui la termine (note_exception garde le nombre de RTE à l’entrée, g_exc_rte).",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/threads.c",
+        "motifs": [
+          "&& sh4_rte_count == g_exc_rte + 1u) return;"
+        ]
+      },
+      "date": "2026-12-03",
+      "verifie": true,
+      "validation": "test_fils_pile_noyau.py (vrai threads.c, vraies fibres Windows, noyau simulé aux adresses du jeu, O0 et O2) : test_second_rte_on_the_same_stack_resumes_the_other_task, et test_return_from_the_open_exception_stays_on_its_task pour le cas de Grandia II ; vérifié par mutation : sans le compte des RTE le premier échoue, sans la règle le second échoue ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-fil-deux-taches-pile-noyau",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Tâche Windows CE vivante abandonnée : deux tâches garées au même haut de la pile du noyau",
+      "symptome": "Sega Rally 2 : « [THREAD] new thread 27 entry 8C0165C4 stack 8C1457E0 » (une tâche reprise au milieu de KCall dans une fibre neuve), « func_8C0165C4 (from 0x8C019A0C) left the stack unbalanced », « 8C0165C4 returned; continuing at 8C019A0C », puis un défaut sans remède en 8C012990.",
+      "cause": "Une interruption prise dans KCall entre le passage sur la pile du noyau et la marque d’imbrication fait sauver la tâche par le noyau avec le haut de cette pile (0x8C1457E0) ; les tâches 4 puis 1 y ont été prises toutes deux. Sous Windows CE, la plus récente des fibres garées au même endroit était reprise et les autres abandonnées (règle faite pour les piles réutilisées par des tâches terminées) : la tâche 4, encore vivante, était perdue.",
+      "correctif": "pal-prototype/threads.c : quand une fibre de cette pile se reconnaît dans le contexte rétabli (se_reconnait : son adresse de retour park_ret égale le PC ou le PR rétablis), seules celles-là sont candidates et les autres restent garées, vivantes. Sans fibre reconnue, la règle précédente (la plus récente) s’applique.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/threads.c",
+        "motifs": [
+          "if (sur_sa_pile && reconnue && !se_reconnait(t, cpu)) continue;"
+        ]
+      },
+      "date": "2026-12-03",
+      "verifie": true,
+      "validation": "test_fils_pile_noyau.py (vrai threads.c, vraies fibres Windows, noyau simulé aux adresses du jeu, O0 et O2) : test_two_tasks_parked_on_the_kernel_stack_both_resume, et test_reused_stack_still_resumes_the_most_recent pour les piles réutilisées ; vérifié par mutation : sans le filtre, ou en ne reconnaissant que le PC, le premier échoue ; en filtrant même sans fibre reconnue, le second échoue ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-gd-flux-fini-apres-commande-suivante",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Sortie vers le menu du BIOS : lecture en flux finie rendue « aucune requête » après la commande suivante",
+      "symptome": "Sega Rally 2, environ 7 essais sur 8 après 2 à 3 s : « [GD] GetCmdStat id=89 -> 0 pr=01DB1A18 » juste après « ReqCmd id=90 cmd=17 », puis « [BIOS] misc r4=1 » et « [BIOS] exit requested: menu=1 ».",
+      "cause": "Le pilote GD-ROM de Windows CE (wsegacd.dll) attend une requête par 0x01DB19AC, dans sa section critique. Réveillée par la fin d’une lecture en flux (commande 39), sa tâche (fil 14) attendait cette section avec le numéro du flux pendant que le demandeur (fil 22) le terminait lui-même et lançait la lecture suivante. Le BIOS émulé ne gardait le flux « terminé » que jusqu’à la commande suivante : la tâche recevait 0 (aucune requête), que le pilote change en erreur 0xC0000185 ; 0x01DB1BB8 terminait alors en erreur la lecture suivante, déjà en cours, et le jeu revenait au menu du BIOS.",
+      "correctif": "pal-prototype/dc_bios.c : une lecture en flux finie reste « terminée », avec ses octets, à chaque question pour sa requête, même après la commande suivante, tant qu’une requête plus récente ne reprend pas sa case (flux_fini, remis à zéro par ReqCmd, effacé par InitSystem). Les autres commandes gardent leur résultat livré une seule fois.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "&& g_gdc_transferts[request % GDC_SUIVIS].flux_fini) return 2;"
+        ]
+      },
+      "date": "2026-12-03",
+      "verifie": true,
+      "validation": "test_gdrom_flux.py (vrai dc_bios.c, pilote simulé comme wsegacd.dll) : test_tache_du_pilote_redemande_le_flux_apres_la_lecture_suivante, test_flux_fini_ne_deteint_pas_sur_la_requete_qui_reprend_sa_case, et les modes PIO et DMA ; vérifié par mutation : l’original et 4 mutations échouent ; correction vérifiée au niveau indiqué, aucune certification de jouabilité complète."
+    },
+    {
+      "id": "dc-gdrom-lecture-plateau-ouvert",
+      "titre": "F4 : lecture ou lecture audio poursuivie pendant un changement de disque",
+      "symptome": "Une lecture classique réussit encore quand le plateau est ouvert ; un flux peut continuer sur le disque précédent ou sur le nouveau.",
+      "cause": "Les lectures classiques consultaient le plateau sans tenir compte de son état. Les flux et certaines commandes audio ne le consultaient pas ; un changement entre deux appels pouvait aussi passer inaperçu.",
+      "correctif": "Contrôle du plateau et de l’indice du disque avant les commandes et rappels ; refus des nouvelles lectures sans disque prêt ; erreur durable sur le flux interrompu, octets déjà copiés conservés, sans fausse fin de DMA. Les flux déjà terminés gardent le résultat flux_fini de Claude.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "static int gdc_etat_lecteur(void)",
+          "g_flux.erreur = etat != 2 ? 2u : 6u;"
+        ]
+      },
+      "validation": "test_gdrom_tray : plateau et changement avec vrai dc_disques.c, secteurs synthétiques, O0/O2 ; mutations commandes, changement fermé et contrôle du flux détectées. Pas une validation de tous les jeux multidisques.",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "date": "2026-12-03",
+      "verifie": true
+    },
+    {
+      "id": "dc-gdrom-morceau-invalide-accepte",
+      "titre": "Transfert DMA/PIO trop grand ou DMA vide annoncé comme réussi",
+      "symptome": "REQ_DMA/REQ_PIO accepte plus d’octets qu’il n’en reste et ne copie que le reste ; un DMA vide produit une fausse fin de transfert.",
+      "cause": "flux_transferer tronquait silencieusement la taille demandée au nombre d’octets restants.",
+      "correctif": "Refus avant toute copie, compteur ou interruption du fragment trop grand et du DMA vide ; le flux valide reste disponible pour une nouvelle demande correcte.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "if (octets > g_flux.restant || (dma && !octets)) return -1;"
+        ]
+      },
+      "validation": "test_gdrom_tray : DMA trop grand, PIO trop grand et DMA vide en O0/O2 ; état, données, interruptions et reprise vérifiés ; trois mutations de validation de taille détectées.",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "date": "2026-12-03",
+      "verifie": true
+    },
+    {
+      "id": "dc-apprentissage-tables-sans-appels",
+      "titre": "Apprentissage arrêté trop tôt quand le relevé des appels est absent",
+      "symptome": "Un essai sans nouvel appel inconnu conserve des tables de fonctions en mémoire mais merge_run ne les importe pas.",
+      "cause": "Le recorder ne crée appels.txt qu’au premier appel inconnu ; merge_run retournait immédiatement quand ce fichier manquait.",
+      "correctif": "L’absence du relevé donne une liste d’appels vide ; les tables mémoire des modules déjà connus sont tout de même traitées, avec les mêmes contrôles et la même limite de cibles.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "lines = _recorder_lines(listing) if listing.is_file()"
+        ]
+      },
+      "validation": "test_tables_memoire : capture mémoire seule, nouvelles méthodes, sauvegarde/relecture du profil et fusion idempotente ; mutations retour prématuré si relevé absent ou vide détectées.",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "date": "2026-12-03",
+      "verifie": true
+    },
+    {
+      "id": "dc-apprentissage-releve-interrompu",
+      "titre": "Compilation interrompue par un relevé incomplet ou capture mémoire tronquée importée",
+      "symptome": "Après un arrêt forcé du jeu, une dernière ligne inachevée peut provoquer ValueError, un fichier manquant FileNotFoundError, ou une capture trop courte être importée.",
+      "cause": "L’import direct convertissait les champs et ouvrait les fichiers sans vérifier la fin du relevé ni la taille déclarée des captures.",
+      "correctif": "Lecture des seules lignes terminées ; import des découvertes complètes, captures absentes/tronquées ou champs invalides ignorés. Bornes, alignements et chemins vérifiés avant lecture. Le mode strict continue de refuser un relevé corrompu complet ou une capture invalide.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "lines = _recorder_lines(listing)",
+          "if len(data) != size: continue"
+        ]
+      },
+      "validation": "test_learning_error_progress : cinq nouvelles régressions, découvertes complètes préservées, fragment seul non compté, snapshot absent/tronqué refusé ; cinq mutations détectées. 133 tests ciblés réussis.",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "date": "2026-12-03",
+      "verifie": true
+    },
+    {
+      "id": "dc-gdrom-attente-interruption-demande-etat",
+      "titre": "Demande d’état du GD-ROM achevée sur le fil de contrôle : lecture suivante du jeu refusée (erreur 1117)",
+      "symptome": "Sega Rally 2, après 2 à 3 s de chargement : « [BIOS] misc r4=1 » puis « [BIOS] exit requested: menu=1 » juste après « ReqCmd cmd=36 » du fil de contrôle (paramètres 080DFCFC) ; sur la pile du jeu, « ReadFile Failed », « GetLastError: 45d » et le fichier lu (course_se.mpb, corolla.mpb selon l’essai).",
+      "cause": "Le fil de contrôle du support de wsegacd.dll envoie régulièrement une demande d’état (commande 36, IOCTL 0x2D4800). Pendant qu’elle était occupée, GetCmdStat écrivait stat[3]=0 : le pilote attendait 5 ms sur ce fil au lieu de rendre PENDING. Le jeu demandait pendant ce temps une lecture, mise en file ; le fil de contrôle achevait ensuite la demande d’état lui-même (0x01DB1BB8) et wdmlib démarrait sur lui la lecture du jeu, qui échouait avant d’atteindre le lecteur : ReadFile rendait l’erreur 1117 (0xC0000185) et le jeu appelait ResetToFirmware. Même mécanisme que dc-gdrom-attente-interruption-dma, pour la demande d’état.",
+      "correctif": "pal-prototype/dc_bios.c : une demande d’état réussie note attente_irq, comme une lecture DMA ; GetCmdStat écrit stat[3]=1 quand il la rapporte occupée, et le pilote laisse sa fin à sa tâche d’interruption, en mode noyau. Ses valeurs vont dans des variables du pilote, prévues pour une fin différée. Les autres commandes gardent 0 : une première étape qui étendait l’attente à toutes les commandes du lecteur cassait le démarrage (table des pistes écrite sur la pile du demandeur, servie par le BIOS sans le lecteur ; essais sr2-diagnostic-etat-1 à 4 : trois demandes de table puis plus aucune lecture). Lectures PIO, commandes en erreur et réponses finales gardent 0.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "&& (cmd == GDC_CMD_DMAREAD || cmd == GDC_CMD_REQSTAT);"
+        ]
+      },
+      "validation": "test_gdrom_terminal_status.py : cas 9 (demande d’état : 1 puis 0 ; positionnement, table des pistes, demande d’état sans paramètres : 0) et cas 10 (logique d’attente de wsegacd.dll décrite : demande d’état et lecture DMA rendent PENDING puis s’achèvent par la tâche d’interruption, valeurs présentes ; table des pistes, positionnement et lecture PIO s’achèvent sur le demandeur, table présente), trois niveaux d’optimisation ; vérifié par mutation : l’original, la lecture DMA seule, toutes les commandes du lecteur, table des pistes ou positionnement en plus, demande d’état en erreur et mot aussi à la réponse finale échouent. 53 tests GD-ROM réussis. Quatre essais de Sega Rally 2 de 40 s (moteur reconstruit rapidement, sr2-diagnostic-etat2-1 à 4) : aucune sortie vers le BIOS ; trois vont au bout (231 commandes GD-ROM au lieu de 133, 141 lectures, 87 demandes d’état toutes achevées par la tâche d’interruption, fil 14), puis s’arrêtent faute d’image ; le quatrième s’arrête sur un appel de module pas encore appris (0x01B82F00). Correction vérifiée au niveau indiqué, aucune certification de jouabilité complète.",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "date": "2026-12-03",
+      "verifie": true
+    },
+    {
+      "id": "dc-mmu-zone7-registres-p4",
+      "titre": "Registres du SH-4 projetés par la zone 7 sous MMU ignorés : CH2-DMA depuis l’adresse 0",
+      "symptome": "Sega Rally 2 : « [CH2-DMA] TRIGGER: src=0x00000000 dest=0x10000000 len=64 », deux paquets de fin de liste envoyés au TA, aucun polygone, puis le jeu tourne sans image jusqu’à la fermeture forcée.",
+      "cause": "La bibliothèque graphique du jeu (module Windows CE 0x01B31000, mode utilisateur) appelle en 0x01B3597E une fonction importée avec l’adresse physique 0x1FA00000 et 0x1000 octets (forme de MmMapIoSpace) : elle projette les registres du contrôleur DMA par la zone 7 et programme SAR2 par cette page. Le SH-4 place les registres du P4 (0xFF000000-0xFFFFFFFF) dans la zone 7 (0x1F000000-0x1FFFFFFF) pour un accès traduit par le TLB ; le moteur ignorait ces accès, SAR2 restait à 0.",
+      "correctif": "dcrecomp/src/recompiler/sh4_cpu.c : zone7_p4 (bloc des primitives MMU) rend l’adresse du P4 d’un accès de P0/U0 ou P3 traduit vers la zone 7, MMU en service ; les six accès (8, 16, 32 bits, lecture et écriture) l’envoient après la traduction aux registres de l’accès direct. Les blocs P4 de sh4_read32 et sh4_write32 deviennent p4_read32 et p4_write32, inchangés, appelés aussi par l’accès direct. MMU coupée, P1 et P2 : rien ne change. PHANTOM_DC_ZONE7_TRACE affiche les premiers accès.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/recompiler/sh4_cpu.c",
+        "motifs": [
+          "static inline uint32_t zone7_p4(",
+          "if (!g_accurate_p4 || !p4_access(p4, 1, &v)) p4_write32(cpu, p4, val);"
+        ]
+      },
+      "validation": "test_zone7_registres.py : règle sur de vraies entrées du TLB (mode utilisateur et privilégié, P3, page ordinaire, P1/P2, MMU coupée, bornes), SAR2, DMATCR2 et CHCR2 écrits et relus par la zone 7, autres registres du bloc, mode précis, trois niveaux d’optimisation ; câblage vérifié dans les six accès. Vérifié par mutation : l’original, la règle nulle, sans la condition MMU, P1/P2 inclus, zone trop large, écriture ou lecture 32 bits non câblée, accès direct hors du bloc, mode précis ignoré, SAR2 mal rangé échouent. Quatre essais de Sega Rally 2 de 40 s (moteur reconstruit rapidement, sr2-diagnostic-zone7-1 à 4) : la bibliothèque graphique passe par la zone 7 (42 accès : SAR2, DMATCR2, CHCR2, DMAOR, minuteries) ; SAR2 = 0x0CF13000 puis 0x0CF33000 au lieu de 0 ; le jeu programme maintenant la file du TA et écrit TA_LIST_INIT, jamais vu avant. Trois essais tournent jusqu'à la fermeture forcée, toujours sans image (le jeu n'envoie que deux listes vides puis attend sa tâche d'interruption graphique) ; le quatrième s'arrête sur un appel de module pas encore appris (0x01B82EFC). Correction vérifiée au niveau indiqué, aucune certification de jouabilité complète.",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "date": "2026-12-03",
+      "verifie": true
+    },
+    {
+      "id": "dc-holly-interruptions-balayage",
+      "titre": "VBlank-out et H-Blank de Holly jamais levés : bascule d’image figée",
+      "symptome": "Sega Rally 2 : une seule image lancée (compteur 0x01B4A148 à 1), état de la bibliothèque graphique bloqué à 3, plus aucun envoi au TA ni STARTRENDER ; le jeu tourne sans image jusqu’à la fermeture forcée.",
+      "cause": "Le moteur ne levait que VBlank-in (bit 3 d’ISTNRM), au top d’image. La bascule d’image de la bibliothèque graphique Windows CE (0x01B3862A) écrit FB_R_SOF1/2, met l’état +0x125C de l’objet 0x01B4B7C8 à 3 et attend 1 ; sa tâche d’interruption (0x01B386F8) passe de 3 à 4 sur un H-Blank (bit 5), puis de 4 à 1 sur un VBlank-in. Le H-Blank (bit 5) et le VBlank-out (bit 4) n’arrivaient jamais.",
+      "correctif": "dcrecomp/src/hal/dc_hardware.c, bloc « Interruptions de balayage » : au top d’image (dc_pvr_wait_vblank), spg_image_start pose les échéances du VBlank-out et du H-Blank-in selon SPG_VBLANK_INT, SPG_HBLANK_INT (mode 0 à la ligne ; modes 1 et 2 une fois par image, ligne suivante) et SPG_LOAD, en temps dans une image de 16 ms ; ce qui reste dû tombe au top suivant ; registres jamais écrits : avec le VBlank-in ; DCRECOMP_VBLANK_POLLS : tout au top. dc_spg_poll (appelé dans la porte du top de sh4_cpu.c, branche horloge) les lève à l’heure.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/dc_hardware.c",
+        "motifs": [
+          "static const uint32_t g_spg_bit[2] = { 1u << 4, 1u << 5 };",
+          "void dc_spg_poll(DCHardware *hw) {",
+          "    spg_image_start(hw);"
+        ]
+      },
+      "validation": "test_balayage_holly.py : vraies fonctions de dc_hardware.c sur horloge simulée ; lignes de Sega Rally 2 (VBlank-out à 640 us, H-Blank à 14 598 us), bascule 3→4→1 rejouée, top avancé, VBlank-in à une autre ligne, modes 1, 2 et 3, ligne hors de l’image, registres jamais écrits, rythme répétable, trois niveaux d’optimisation ; câblage du top et de la porte vérifié. Vérifié par mutation : l’original et treize mutants échouent. Suite complète enregistrée : 437 tests, aucun échec, 5 ignorés, empreinte c88e457fdf09be284242941cc85e11853acf4d313e7acd13c4405990a8db893a identique aux sources actuelles. Vérification indépendante : 18 tests balayage/zone7/GD réussis. Quatre essais SR2 : les rendus démarrent, puis de nouveaux appels non compilés précèdent les défauts MMU ; jeu pas encore validé. Correction vérifiée au niveau indiqué, aucune certification de jouabilité complète.",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "date": "2026-12-03",
+      "verifie": true
+    },
+    {
+      "id": "launch-job-assignment-race",
+      "console": "TOUTES",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Processus de jeu créé avant son rattachement au groupe de fermeture",
+      "symptome": "Un moteur enfant créé immédiatement par le lanceur peut survivre à la fermeture du groupe et échapper au suivi.",
+      "cause": "Popen démarrait le lanceur avant AssignProcessToJobObject ; ses premiers enfants pouvaient être créés hors du groupe.",
+      "correctif": "Créer le lanceur suspendu, rattacher son processus au groupe, puis reprendre son thread initial. Sur échec de rattachement ou reprise, terminer le processus suspendu et libérer les handles sans attente bloquante dans Tk.",
+      "controle": {
+        "fichier": "phantom_compiler_game.py",
+        "motifs": [
+          "def _launch_in_job(command, cwd, environment, job, creationflags=0):",
+          "creationflags | 0x00000004",
+          "resumed = kernel32.ResumeThread(HANDLE(thread))"
+        ]
+      },
+      "date": "2026-12-04",
+      "verifie": true,
+      "validation": "19 tests de fermeture/lancement, 39 avec audio ; vrais processus natifs vérifient enfant précoce, arrêt du groupe, Unicode/cwd/arguments et échecs sans orphelin. Sept mutations détectées. Cette correction ne certifie pas la fermeture réelle de chaque jeu ni la résolution du crash de Dino Crisis sans essai dédié."
+    },
+    {
+      "id": "dc-maple-declenchement-vblank",
+      "titre": "Commandes ignorées quand le pilote utilise le DMA Maple sur VBlank",
+      "symptome": "Sega Rally 2 programme MDTSEL=1 et MDEN=1 mais les GetCondition ne reçoivent jamais Start/A.",
+      "cause": "Le moteur ne déclenchait Maple que lors d’une écriture logicielle MDST.",
+      "correctif": "Déclenchement sur VBlank après lecture des entrées, contrôle MDEN, verrou MSYS par matériel et réarmement MSHTCL ; mode logiciel conservé.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/dc_hardware.c",
+        "motifs": [
+          "static void maple_vblank(DCHardware *hw)",
+          "maple_vblank(hw);"
+        ]
+      },
+      "validation": "40 contrôles natifs de protocole O0/O1/O2 et huit mutations ; l’essai SR2 réel atteint maintenant DeviceInfo/GetCondition et révèle d’autres fonctions à apprendre. Jouabilité non certifiée.",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "date": "2026-12-04",
+      "verifie": true
+    },
+    {
+      "id": "dc-mmu-scan-tlb-couteux",
+      "titre": "Parcours des 64 entrées TLB trop coûteux sous Windows CE",
+      "symptome": "Le profilage de SR2 trouve 30/40 échantillons natifs dans mmu_lookup ; la 3D est lente.",
+      "cause": "Tous les accès traduits parcouraient et contrôlaient systématiquement les 64 entrées.",
+      "correctif": "Préfiltre SSE2 des seules conditions nécessaires validité/VPN31:20, puis contrôles complets inchangés sur tous les candidats. Repli scalaire pour tables denses ou sans SSE2 ; aucune traduction mémorisée.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/recompiler/sh4_cpu.c",
+        "motifs": [
+          "static __attribute__((noinline)) Sh4MmuResult mmu_lookup_scalar(",
+          "0xFFF00100u"
+        ]
+      },
+      "validation": "435200 cas différentiels à O0/O2/sans SSE2, état CPU entier/résultat/adresse, écritures directes, ASID, droits, dirty et multi-hit ; trois mutants détectés. Gains synthétiques, pas une mesure de FPS en jeu.",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "date": "2026-12-04",
+      "verifie": true
+    },
+    {
+      "id": "dc-apprentissage-feuille-apres-retour-constante",
+      "titre": "Fonction feuille ignorée après un retour constant et sa réserve PC-relative",
+      "symptome": "Le relevé SR2 contient une vraie fonction feuille en 01BF1BCC mais l’import strict refuse tout le relevé.",
+      "cause": "La frontière précédente renvoie une constante par MOV.L/RTS/NOP puis un unique littéral, sans les deux pointeurs exigés par l’autre reconnaissance de réserve.",
+      "correctif": "Reconnaissance étroite de cette frontière : chargement PC-relatif vers R0 pointant exactement le littéral juste avant la cible, RTS/NOP, alignement, puis huit instructions valides. Aucun contournement de la validation des captures.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "def _apres_retour_constant(",
+          "destination != virtuel + literal"
+        ]
+      },
+      "validation": "Six tests synthétiques positifs/négatifs ; 39 tests ciblés d’import passés ; import strict réel 44 entrées, 62 vers 63 blocs, seconde passe zéro et anciens blocs/cibles préservés.",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "date": "2026-12-04",
+      "verifie": true
+    },
+    {
+      "id": "dc-apprentissage-manettes-heritees",
+      "titre": "Touches synthétiques d’apprentissage masquées par une affectation héritée",
+      "symptome": "Un essai sans manettes physiques peut hériter d’un port affecté à une manette physique et ignorer son clavier synthétique.",
+      "cause": "learning_run recopiait les variables PHANTOM_CONTROLLER_P* de son processus parent.",
+      "correctif": "Environnement d’essai indépendant : anciennes affectations retirées, clavier sur P1 et aucun périphérique sur P2/P3/P4, sans modifier les préférences utilisateur.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "env.update(PHANTOM_CONTROLLER_P1='keyboard', PHANTOM_CONTROLLER_P2='none'"
+        ]
+      },
+      "validation": "Test réel de la construction de l’environnement avec processus synthétique : port hérité ignoré, P5 supprimé, parent inchangé ; 32 tests ciblés passent.",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "date": "2026-12-04",
+      "verifie": true
+    },
+    {
+      "id": "controle-erreurs-chemins-directs",
+      "console": "TOUTES",
+      "jeux": [
+        "*"
+      ],
+      "date": "2026-12-04",
+      "verifie": true,
+      "titre": "Recherche récursive inutile avant chaque contrôle d’un correctif connu",
+      "symptome": "Le contrôle parcourt les dossiers de dépendances et de compilation même si le chemin exact du fichier est déjà connu.",
+      "cause": "trouve_fichier construisait toutes les recherches récursives avant de vérifier ses candidats directs.",
+      "correctif": "Retour immédiat sur le chemin direct existant ; recours aux recherches de noms seulement si aucun candidat direct ne convient. Priorité des chemins conservée.",
+      "controle": {
+        "fichier": "erreurs_connues.py",
+        "motifs": [
+          "Resolve it before recursively scanning large dependency/build trees."
+        ]
+      },
+      "validation": "Contrôle réel du registre : recherche précédente encore active après plusieurs dizaines de secondes, interrompue ; 93 entrées contrôlées en 2,873 s après correction, aucun correctif absent, deux anciennes entrées non vérifiables. Aucun ratio de gain revendiqué."
+    },
+    {
+      "id": "dc-maple-descripteur-par-defaut",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "date": "2026-12-04",
+      "verifie": true,
+      "titre": "Descripteur de manette décalé par défaut et écriture après la réponse annoncée",
+      "symptome": "Hors drapeau spécial d’essai, DeviceInfo annonce 28 mots mais place les capacités, le nom et les courants aux mauvais offsets et écrit un mot supplémentaire.",
+      "cause": "Le chemin normal utilisait une ancienne structure de réponse ; le bon descripteur était réservé à DCRECOMP_TEST_CONTROLLER_DESCRIPTOR.",
+      "correctif": "Un seul descripteur par défaut : 112 octets, capacités en resp[2], nom et licence à payload+18/+48, courants à +108/+110 ; aucune écriture au-delà des 28 mots. Le runner ne dépend plus du drapeau.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/dc_hardware.c",
+        "motifs": [
+          "resp[2] = 0xfe060f00u;",
+          "memcpy(details + 48, license, sizeof license - 1u);"
+        ]
+      },
+      "validation": "Le test natif reproduit avant correction la sentinelle écrasée ; après correction 594 contrôles passent à O0/O2, avec ou sans ancien flag et plusieurs ports/adresses ; huit mutations détectées. Compilation réelle du seul hardware.c réussie. Référence primaire : Flycast maple_devs.cpp."
     }
   ]
 }

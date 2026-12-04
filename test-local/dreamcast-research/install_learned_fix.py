@@ -16,7 +16,12 @@ import phantom_dreamcast
 old, disc = Path(sys.argv[1]), Path(sys.argv[2])
 original = game_info(old)
 if game_running(original): raise RuntimeError('Le jeu est ouvert : installation reportée.')
-folder = Path(__file__).resolve().parent / 'correction-apprentissage' / old.stem
+# Le jeu est créé dans ce dossier sous son propre nom : un titre long y
+# figurant deux fois dépassait la limite des chemins de Windows, et le
+# compilateur du lanceur refusait le fichier (Rainbow Six, CS2021, 01/12/2026).
+dossier = old.stem if len(old.stem) <= 40 else \
+    old.stem[:32].rstrip(' -.') + '-' + hashlib.sha1(old.stem.encode('utf-8')).hexdigest()[:6]
+folder = Path(__file__).resolve().parent / 'correction-apprentissage' / dossier
 folder.mkdir(parents=True, exist_ok=True)
 # Jeu sur plusieurs disques : les disques suivants sont à côté du premier.
 others = [disc.parent / f'disque-{n}.chd' for n in range(2, 9) if (disc.parent / f'disque-{n}.chd').is_file()]
@@ -30,6 +35,11 @@ if len(sys.argv) <= 3:
             cover.write_bytes(current.read('assets/img/boxart.png'))
         else:
             cover = None
+# Un jeu créé par une correction précédente est déjà dans la bibliothèque :
+# laissé ici, il prenait de la place et le nouveau devenait « ... (2).exe »,
+# assez long pour dépasser la limite des chemins (Rainbow Six, 01/12/2026).
+for ancien in folder.glob('*.exe'):
+    if ancien.name != 'avant-correction.exe': ancien.unlink()
 candidate = phantom_dreamcast.build(disc, original['name'], folder, icon=cover, package_id=original['id'], autres_disques=others)
 updated = game_info(candidate)
 if original['id'] != updated['id'] or original['name'] != updated['name']:
@@ -53,4 +63,5 @@ try:
     os.replace(temporary, old)
 finally:
     temporary.unlink(missing_ok=True)
+candidate.unlink(missing_ok=True)   # copié dans la bibliothèque
 print('Correction installée ; ancien fichier conservé :', backup)

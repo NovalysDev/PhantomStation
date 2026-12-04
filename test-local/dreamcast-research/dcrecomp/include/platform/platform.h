@@ -17,6 +17,8 @@ int platform_init(int width, int height, const char *title);
 
 /* Shutdown and cleanup */
 void platform_shutdown(void);
+/* Appelé juste avant la fermeture forcée d'un essai (jeu figé, sans atexit). */
+extern void (*platform_fermeture_forcee_hook)(void);
 
 /* Poll input events, returns false if quit requested */
 bool platform_poll_events(DCHardware *hw);

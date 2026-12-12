@@ -8,6 +8,8 @@ PhantomStation brings several existing recompilation and native-port projects in
 
 > **Test release:** all supported consoles can have bugs. Dreamcast support has been added and remains especially experimental. Press **F10** to report an issue.
 
+> **Source update — 12 December 2026:** Sega Rally 2 reaches the Desert course with restored car surfaces. Selected native course windows improve from ~10.8 to ~15.3 FPS; fluidity remains low and a ~7.9 s post-race render pause remains. [Real screenshots, measurements and tested limits](docs/updates/2026-12-12-sr2-fps.md). The v1.0.10 portable archives remain unchanged.
+
 > **Source update — 4 December 2026:** the controller-routing and stability fixes below concern the development source. The v1.0.10 portable download is an older test package and has not been replaced by this update. [Validation and remaining limitations](docs/VALIDATION-2026-12-04.md).
 
 ## Interface preview

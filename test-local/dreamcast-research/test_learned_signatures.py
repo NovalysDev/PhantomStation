@@ -101,13 +101,15 @@ class SignaturePlanning(unittest.TestCase):
                     registry=json.loads((stage/'src/game'/('guards-'+learn._key(block)+'.json')).read_text(encoding='utf-8'))
                     first=registry['guards'][indexed[BASE]['guard']]
                     second=registry['guards'][indexed[BASE+2]['guard']]
-                    # The first owner is one NOP plus a validated terminal
-                    # gate. The second keeps its entire leaf, including RTS
-                    # and slot, despite the two entries being two bytes apart.
+                    # The first owner is one NOP, whose direct continuation
+                    # must be proved before selecting it. The second keeps
+                    # its entire leaf, including RTS and slot, despite the
+                    # two entries being two bytes apart.
                     self.assertEqual(first['samples'],[[BASE,data[:2].hex()]])
                     self.assertEqual(second['samples'],[[BASE+2,data[2:8].hex()]])
                     self.assertNotEqual(indexed[BASE]['guard'],indexed[BASE+2]['guard'])
-                    self.assertEqual(first['dependencies'],[])
+                    self.assertEqual(first['dependencies'],[indexed[BASE+2]['guard']])
+                    self.assertEqual(second['dependencies'],[])
                     self.assertEqual(first['missing'],[])
         finally:sr.STABLE_FILES=old_stable
 

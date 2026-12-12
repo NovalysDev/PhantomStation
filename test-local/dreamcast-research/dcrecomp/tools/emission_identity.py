@@ -8,7 +8,7 @@ import re
 FORMAT = "phantom-emission-identity-v3"
 REGISTRY = "phantom-entry-guards-v3"
 FILENAME = "emission-identity-v3.json"
-GATE_POLICY = "checked-tail-and-dispatch-call-v1"
+GATE_POLICY = "checked-continuation-and-dispatch-call-v2"
 
 
 def dispatcher_gates(code, significant, relocatable=True):
@@ -92,7 +92,8 @@ class Capture:
 
     def start(self, pc):
         self.current = pc
-        self.nodes.setdefault(pc, {"reads": set(), "next": {pc + 2}, "calls": set(), "code": []})
+        self.nodes.setdefault(pc, {"reads": set(), "next": {pc + 2}, "calls": set(),
+                                   "continuations": set(), "code": []})
 
     def read(self, address, size):
         if self.current is None:
@@ -110,8 +111,27 @@ class Capture:
             if origin is None:
                 continue
             meaningful = " ".join(token.group() for token in significant(line))
+            fallthrough = re.fullmatch(
+                r"\s*func_([0-9A-Fa-f]{8})\(cpu\); /\* fall-through \*/", line,
+            )
+            # The emitter can append this line after an already terminal RTS
+            # or BRA. Such unreachable text is not an executable dependency.
+            if fallthrough and not self.nodes[origin]["next"]:
+                continue
             calls = re.findall(r"\bfunc_([0-9A-Fa-f]{8})\s*\(\s*cpu\s*\)", meaningful)
             self.nodes[origin]["calls"].update(int(address, 16) for address in calls)
+            # Capture runs before musttail and dispatcher_gates. A direct
+            # terminal transfer continues this guest routine, possibly after
+            # its prologue has already changed SP. Prove its complete closure
+            # before selecting the prefix, not only after executing it. Real
+            # subroutine calls keep their separate dispatcher validation.
+            continuations = re.findall(
+                r"\bfunc_([0-9A-Fa-f]{8})\s*\(\s*cpu\s*\)\s*;\s*return\s*;",
+                meaningful,
+            )
+            if fallthrough:
+                continuations.append(fallthrough[1])
+            self.nodes[origin]["continuations"].update(int(address, 16) for address in continuations)
             # A label introduced only by an unreachable data word is not an
             # implementation effect. Its actual incoming edges are in the CFG.
             if not re.fullmatch(r"L_(?:AFTER_SLOT_)?[0-9A-Fa-f]{8}\s*:\s*;", meaningful):
@@ -165,12 +185,14 @@ class Capture:
                 successors=sorted({assigned[target] for pc in group for target in successors[pc]
                                    if assigned[target]!=first or target==first}),
                 calls=sorted({target for pc in group for target in self.nodes[pc]['calls']}),
+                continuations=sorted({target for pc in group for target in self.nodes[pc]['continuations']}),
                 implementation=hashlib.sha256(json.dumps(local,separators=(',',':')).encode()).hexdigest()))
         return {
             "owner": self.owner,
             "entries": self.entries,
             "samples": [[first, last - first] for first, last in merged],
             "calls": sorted({target for pc in reached for target in self.nodes[pc]["calls"]}),
+            "continuations": sorted({target for pc in reached for target in self.nodes[pc]["continuations"]}),
             "implementation": hashlib.sha256(json.dumps(contract, separators=(",", ":")).encode()).hexdigest(),
             "reachable_instructions": len(reached),
             "gate_policy": GATE_POLICY if self.compiler.guarded_native_calls else None,
@@ -178,7 +200,8 @@ class Capture:
             "blocks":blocks,
             "instructions":[[pc,sorted(self.nodes[pc]['reads']),successors[pc],
                 sorted(self.nodes[pc]['calls']),hashlib.sha256(json.dumps(
-                    self.nodes[pc]['code'],separators=(',',':')).encode()).hexdigest()] for pc in sorted(reached)],
+                    self.nodes[pc]['code'],separators=(',',':')).encode()).hexdigest(),
+                sorted(self.nodes[pc]['continuations'])] for pc in sorted(reached)],
         }
 
 
@@ -233,12 +256,15 @@ def registry_from_metadata(metadata, data, prefix):
             missing=[]
             if any(target not in block_addresses for target in block['successors']):
                 raise ValueError('A CFG edge has no emitted target')
-            for callee in ([] if policy==GATE_POLICY else block['calls']):
+            if policy==GATE_POLICY and not isinstance(block.get('continuations'),list):
+                raise ValueError('A gated block must identify its direct continuations')
+            for callee in (block['continuations'] if policy==GATE_POLICY else block['calls']):
                 if callee in entry_owner:dependencies.append(prefix+':'+f'{callee:08X}')
                 else:missing.append(callee)
             guards[key]=dict(owner=owner_key,base=block['address'],samples=samples,
                 dependencies=sorted(set(dependencies)),missing=missing,
-                implementation=block['implementation']+':'+str(policy)+':'+str(owner.get('gate_relocatable')),legacy=False)
+                implementation=block['implementation']+':'+str(policy)+':'+str(owner.get('gate_relocatable')),
+                legacy=False,relocatable=bool(owner.get('gate_relocatable')))
         for address in owner["entries"]:
             entries.append(dict(address=address, name=prefix + f"_func_{address:08X}",
                                 guard=prefix+':'+f'{address:08X}'))
@@ -255,13 +281,18 @@ def _canonical_entry_contracts(metadata,data):
     keys=sorted(records);indices={key:i for i,key in enumerate(keys)}
     graph=[];local=[]
     for key in keys:
-        owner=owners[key[0]];pc,reads,successors,calls,implementation=records[key]
+        owner=owners[key[0]];pc,reads,successors,calls,implementation,*continuations=records[key]
         edges=[(key[0],target) for target in successors]
         missing=[]
-        if owner.get('gate_policy')!=GATE_POLICY:
-            for callee in calls:
-                if callee in entries:edges.append((entries[callee],callee))
-                else:missing.append(callee)
+        if owner.get('gate_policy')==GATE_POLICY:
+            if len(continuations)!=1 or not isinstance(continuations[0],list):
+                raise ValueError('A gated instruction must identify its direct continuations')
+            dependencies=continuations[0]
+        else:
+            dependencies=calls
+        for callee in dependencies:
+            if callee in entries:edges.append((entries[callee],callee))
+            else:missing.append(callee)
         if any(edge not in indices for edge in edges):raise ValueError('Canonical instruction edge is missing')
         graph.append(sorted({indices[edge] for edge in edges}))
         samples=[]
@@ -443,6 +474,28 @@ def table_source(entries, registry=None, layouts=()):
         identity = equivalent.setdefault(contract, len(equivalent))
         rows.append((entry["address"], entry["name"], component[node], identity,
                      int(guards[entry["guard"]]["legacy"])))
+    # A DLL may be loaded at a different VA, not just another physical page
+    # or 32 MiB process slot. Only explicitly virtual, relocatable V3 entries
+    # are eligible. A short signature is an index, never an identity proof.
+    relocated = []
+    for index, entry in enumerate(normalized):
+        guard = guards[entry['guard']]
+        if (entry.get('virtual_block') is not True or guard['legacy']
+                or guard.get('relocatable') is not True):
+            continue
+        for address, encoded in guard['samples']:
+            data = bytes.fromhex(encoded)
+            offset = entry['address'] - address
+            if not 0 <= offset < len(data):
+                continue
+            prefix = data[offset:offset + 8]
+            if len(prefix) < 2:
+                break
+            signature = 14695981039346656037
+            for byte in prefix:
+                signature = ((signature ^ byte) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+            relocated.append((len(prefix), signature, index))
+            break
     def array(name, kind, values, fields):
         body = ",\n".join("    {" + ",".join(str(v) + "u" for v in row) + "}" for row in values)
         return f"static const {kind} {name}[]={{\n{body}" + (",\n" if body else "") + \
@@ -494,6 +547,10 @@ uint64_t phantom_identity_compared_bytes(void){return guard_compared;}
 typedef struct {
 #if COMPLETE_GUARDS
     SH4CPU shadow;
+    /* Translation-only scratch, valid for this immutable CPU snapshot.
+     * Byte comparisons remain fresh for every segment and invocation. */
+    uint32_t page_valid,page_virtual[32],page_physical[32];
+    int cache_enabled;
 #endif
     uint32_t translated,live;int virtual_map;
 } GuardMemory;
@@ -502,7 +559,11 @@ static void guard_memory_init(GuardMemory *memory,SH4CPU *cpu,uint32_t translate
     /* The MMU lookup updates URC. A shadow preserves the real guest state and
      * raw translation returns failures instead of invoking exception hooks. */
 #if COMPLETE_GUARDS
+    static int cache_enabled=-1;
+    if(cache_enabled<0)cache_enabled=getenv("PHANTOM_GUARD_LOCAL_PAGES_DISABLE")==NULL;
+    memory->cache_enabled=cache_enabled;
     memory->virtual_map=!!(cpu->mmucr&1u);
+    memory->page_valid=0;
     if(memory->virtual_map)memory->shadow=*cpu;
 #endif
 }
@@ -513,9 +574,27 @@ static const unsigned char *guard_current(SH4CPU *cpu,GuardMemory *memory,
 #if COMPLETE_GUARDS
     if(memory->virtual_map) {
         uint32_t virtual_address=cpu->pc+(sample->ram+0x8c000000u-memory->translated)+cursor;
-        if(sh4_mmu_translate(&memory->shadow,virtual_address,SH4_MMU_INSTRUCTION,&physical)!=SH4_MMU_OK) {
+        uint32_t page=virtual_address&~1023u,index=(virtual_address>>10)&31u,bit=1u<<index;
+        if(memory->cache_enabled&&(memory->page_valid&bit)&&memory->page_virtual[index]==page) {
+            physical=memory->page_physical[index]|(virtual_address&1023u);
+            /* A future walker may inspect the shadow. Preserve the raw
+             * lookup's URC advance, except for AT-off and P1/P2 bypasses. */
+            if((memory->shadow.mmucr&1u)&&!(virtual_address>=0x80000000u&&virtual_address<0xc0000000u)) {
+                unsigned urc=(((memory->shadow.mmucr>>10)&63u)+1u)&63u;
+                if(urc==((memory->shadow.mmucr>>18)&63u))urc=0;
+                memory->shadow.mmucr=(memory->shadow.mmucr&~0xfc00u)|(urc<<10);
+            }
+        }
+        else if(sh4_mmu_translate(&memory->shadow,virtual_address,SH4_MMU_INSTRUCTION,&physical)!=SH4_MMU_OK) {
+            /* A walker may inspect changing page tables. Never memoize its
+             * results or failures, and discard raw hits before invoking it. */
+            memory->page_valid=0;
             int (*walk)(SH4CPU*,uint32_t,uint32_t*)=GUARD_WALK_HOOK;
             if(!walk||!walk(&memory->shadow,virtual_address,&physical))return NULL;
+        } else if(memory->cache_enabled) {
+            memory->page_virtual[index]=page;
+            memory->page_physical[index]=physical&~1023u;
+            memory->page_valid|=bit;
         }
         uint32_t page_left=1024u-(virtual_address&1023u);
         if(*length>page_left)*length=page_left;
@@ -639,9 +718,10 @@ int phantom_learned_rejection_identity(SH4CPU *cpu,uint32_t address,uint64_t *id
     return rejection_identity_at(cpu,address,address,identity);
 }
 '''
+    text += relocated_source(relocated)
     # Every learned table can be reached by a dispatcher patched for layouts.
     text += layout_source(layouts)
-    stats = dict(entries=len(rows), virtual_layouts=len(set(layouts)), parent_guards=len({guard.get('owner',key) for key,guard in guards.items()}),
+    stats = dict(entries=len(rows), virtual_layouts=len(set(layouts)), relocated_entries=len(relocated), parent_guards=len({guard.get('owner',key) for key,guard in guards.items()}),
                  block_guards=len(keys), components=len(members),
                  samples=len(samples), guarded_bytes=sum(len(bytes.fromhex(value)) for guard in guards.values()
                      for _, value in guard["samples"]), unique_blob_bytes=len(blob),
@@ -649,6 +729,64 @@ int phantom_learned_rejection_identity(SH4CPU *cpu,uint32_t address,uint64_t *id
                  workspace_bytes_per_thread=8*len(members),
                  unproven_native_callees={key: guards[key]["missing"] for key in keys if guards[key]["missing"]})
     return text, stats
+
+
+def relocated_source(rows):
+    """Index virtual DLL entries at a new VA; always recheck their V3 proof."""
+    if not rows:
+        return '''\nstatic void (*phantom_learned_relocated(SH4CPU *cpu,uint32_t *key))(SH4CPU*) {
+    (void)cpu;(void)key;return 0;
+}
+'''
+    rows = sorted(rows)
+    lengths = sum(1 << n for n in {row[0] for row in rows})
+    text = '''\ntypedef struct {uint32_t length;uint64_t signature;uint32_t entry;} RelocatedEntry;
+static const RelocatedEntry relocated_entries[]={
+'''
+    text += ''.join(f'    {{{length}u,0x{signature:016X}ull,{entry}u}},\n'
+                    for length, signature, entry in rows)
+    text += '};\n' + f'#define RELOCATED_COUNT {len(rows)}u\n#define RELOCATED_LENGTHS {lengths}u\n'
+    return text + r'''
+/* No learned-success cache. Even an unchanged prefix must pass every emitted
+ * instruction, folded literal and native dependency in complete_guard again. */
+static int relocation_prefix(SH4CPU *cpu,uint32_t size,uint64_t *signature) {
+    GuardMemory memory;guard_memory_init(&memory,cpu,0x8c000000u,0x8c000000u);
+    GuardSample sample={0,0,size};uint64_t value=14695981039346656037ull;
+    for(uint32_t cursor=0;cursor<size;) {
+        uint32_t length;
+        const unsigned char *current=guard_current(cpu,&memory,&sample,cursor,&length);
+        if(!current)return 0;
+        for(uint32_t i=0;i<length;i++){value^=current[i];value*=1099511628211ull;}
+        cursor+=length;
+    }
+    *signature=value;return 1;
+}
+static void (*phantom_learned_relocated(SH4CPU *cpu,uint32_t *key))(SH4CPU*) {
+    if(!cpu||!cpu->ram||!key||!(cpu->mmucr&1u)||
+       (cpu->pc>=0x80000000u&&cpu->pc<0xc0000000u))return 0;
+    for(uint32_t size=8u;size;size--) {
+        if(!(RELOCATED_LENGTHS&(1u<<size)))continue;
+        uint64_t signature;
+        if(!relocation_prefix(cpu,size,&signature))continue;
+        uint32_t lo=0,hi=RELOCATED_COUNT;
+        while(lo<hi) {
+            uint32_t mid=lo+(hi-lo)/2;const RelocatedEntry *row=&relocated_entries[mid];
+            if(row->length<size||(row->length==size&&row->signature<signature))lo=mid+1;
+            else hi=mid;
+        }
+        for(uint32_t i=lo;i<RELOCATED_COUNT;i++) {
+            const RelocatedEntry *row=&relocated_entries[i];
+            if(row->length!=size||row->signature!=signature)break;
+            const GuardEntry *entry=&guard_entries[row->entry];
+            /* PC-relative longword loads require the same alignment. */
+            if(((entry->address^cpu->pc)&3u)||entry->address==*key)continue;
+            GuardMemory memory;guard_memory_init(&memory,cpu,entry->address,entry->address);
+            if(complete_guard(cpu,entry->component,&memory)){*key=entry->address;return entry->fn;}
+        }
+    }
+    return 0;
+}
+'''
 
 
 def layout_source(layouts=()):
@@ -688,7 +826,7 @@ void (*phantom_learned_virtual(SH4CPU *cpu,uint32_t *key))(SH4CPU*) {
         void(*fn)(SH4CPU*)=phantom_learned_function(cpu,candidate);
         if(fn){*key=candidate;return fn;}
     }
-    return 0;
+    return phantom_learned_relocated(cpu,key);
 }
 '''
     return text

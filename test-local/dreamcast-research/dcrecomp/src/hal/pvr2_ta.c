@@ -26,6 +26,7 @@ static struct {
 
     /* Face color (for intensity vertex types) */
     float face_r, face_g, face_b, face_a;
+    float face_offset[4]; /* RGBA; retained by color type 3. */
 
     /* Strip → triangle conversion */
     PVR2RenderVertex strip_prev[2];
@@ -34,6 +35,7 @@ static struct {
     /* 64-byte parameter buffering */
     uint32_t pending[8];
     uint32_t sprite_color;   /* Sprite Base Color, from the header */
+    uint32_t sprite_offset;
     int awaiting_second;   /* 0=no, 1=poly header, 2=vertex */
 
     /* Triangle buffers per list type */
@@ -59,6 +61,13 @@ static void unpack_color(uint32_t packed, float *r, float *g, float *b, float *a
 }
 static float ta_color_unit(float value) {
     return !isfinite(value) || value < 0.0f ? 0.0f : value > 1.0f ? 1.0f : value;
+}
+static void unpack_offset(uint32_t packed, uint8_t rgba[4]) {
+    rgba[0]=(uint8_t)(packed>>16); rgba[1]=(uint8_t)(packed>>8);
+    rgba[2]=(uint8_t)packed; rgba[3]=(uint8_t)(packed>>24);
+}
+static uint8_t offset_byte(float value) {
+    return (uint8_t)(ta_color_unit(value)*255.0f+0.5f);
 }
 
 static void emit_triangle_vertex(const PVR2RenderVertex *v) {
@@ -227,8 +236,10 @@ static void ta_process_polygon(const uint32_t *data, int size) {
     g_ta.strip_count = 0;
 
     /* A sprite's colour is in its header, not its vertices. */
-    if (((g_ta.pcw >> 29) & 7) == TA_PARAM_SPRITE)
+    if (((g_ta.pcw >> 29) & 7) == TA_PARAM_SPRITE) {
         g_ta.sprite_color = data[4];
+        g_ta.sprite_offset = data[5];
+    }
 
     /* Extract face color for intensity mode */
     int col_type = (g_ta.pcw >> 4) & 3;
@@ -240,6 +251,12 @@ static void ta_process_polygon(const uint32_t *data, int size) {
             c.u = data[9];  g_ta.face_r = ta_color_unit(c.f);
             c.u = data[10]; g_ta.face_g = ta_color_unit(c.f);
             c.u = data[11]; g_ta.face_b = ta_color_unit(c.f);
+            if (g_ta.pcw & 4u) {
+                c.u=data[12]; g_ta.face_offset[3]=ta_color_unit(c.f);
+                c.u=data[13]; g_ta.face_offset[0]=ta_color_unit(c.f);
+                c.u=data[14]; g_ta.face_offset[1]=ta_color_unit(c.f);
+                c.u=data[15]; g_ta.face_offset[2]=ta_color_unit(c.f);
+            }
         } else {
             c.u = data[4]; g_ta.face_a = ta_color_unit(c.f);
             c.u = data[5]; g_ta.face_r = ta_color_unit(c.f);
@@ -251,6 +268,7 @@ static void ta_process_polygon(const uint32_t *data, int size) {
 
 /* TA diagnostic counters (file scope) */
 static int type_counts[8];
+static int raw_type_counts[8];
 static int eos_count;
 static int list_type_hist[8];
 
@@ -321,6 +339,7 @@ static void ta_process_vertex(const uint32_t *data) {
         c.u = data[4]; v.u = c.f;
         c.u = data[5]; v.v = c.f;
         unpack_color(data[6], &v.r, &v.g, &v.b, &v.a);
+        if (g_ta.pcw & 4u) unpack_offset(data[7],v.offset_rgba);
         break;
 
     case 4: /* Textured, packed color, 16-bit UV */
@@ -330,6 +349,7 @@ static void ta_process_vertex(const uint32_t *data) {
         c.u = data[4] & 0xffff0000u; v.u = c.f;
         c.u = data[4] << 16; v.v = c.f;
         unpack_color(data[6], &v.r, &v.g, &v.b, &v.a);
+        if (g_ta.pcw & 4u) unpack_offset(data[7],v.offset_rgba);
         break;
 
     case 5: /* Textured, float RGBA, 32-bit UV (64-byte) */
@@ -349,6 +369,12 @@ static void ta_process_vertex(const uint32_t *data) {
         c.u = data[9];  v.r = c.f;
         c.u = data[10]; v.g = c.f;
         c.u = data[11]; v.b = c.f;
+        if (g_ta.pcw & 4u) {
+            c.u=data[12]; v.offset_rgba[3]=offset_byte(c.f);
+            c.u=data[13]; v.offset_rgba[0]=offset_byte(c.f);
+            c.u=data[14]; v.offset_rgba[1]=offset_byte(c.f);
+            c.u=data[15]; v.offset_rgba[2]=offset_byte(c.f);
+        }
         break;
 
     case 7: /* Textured, intensity, 32-bit UV */
@@ -392,6 +418,7 @@ static void ta_process_vertex(const uint32_t *data) {
             c.u = data[off[k][1]]; q[k].y = c.f;
             c.u = data[off[k][2]]; q[k].z = c.f;
             unpack_color(g_ta.sprite_color, &q[k].r, &q[k].g, &q[k].b, &q[k].a);
+            if (g_ta.pcw & 4u) unpack_offset(g_ta.sprite_offset,q[k].offset_rgba);
         }
         if (g_ta.vert_type == 16) {
             for (int k = 0; k < 3; k++) {
@@ -419,6 +446,13 @@ static void ta_process_vertex(const uint32_t *data) {
         c.u = data[3]; v.z = c.f;
         v.r = v.g = v.b = v.a = 1.0f;
         break;
+    }
+
+    if ((g_ta.vert_type == 7 || g_ta.vert_type == 8) && (g_ta.pcw & 4u)) {
+        c.u=data[7];
+        float intensity=ta_color_unit(c.f);
+        for (int k=0;k<3;k++) v.offset_rgba[k]=offset_byte(g_ta.face_offset[k]*intensity);
+        v.offset_rgba[3]=offset_byte(g_ta.face_offset[3]);
     }
 
     { static int on = -1, n;
@@ -518,6 +552,7 @@ static int ta_write_log = 0;
 
 void pvr2_ta_write(const uint32_t *data) {
     g_ta.packets_received++;
+    raw_type_counts[(data[0] >> 29) & 7u]++;
     if (ta_write_log < 3) {
         ta_write_log++;
         int para_type = (data[0] >> 29) & 7;
@@ -609,6 +644,7 @@ void pvr2_ta_reset(void) {
     }
     g_ta.log_countdown--;
     memset(type_counts, 0, sizeof(type_counts));
+    memset(raw_type_counts, 0, sizeof(raw_type_counts));
     memset(list_type_hist, 0, sizeof(list_type_hist));
     eos_count = 0;
 
@@ -637,4 +673,15 @@ void pvr2_ta_get_stats(int *packets, int *vertices, int *polygons) {
     if (packets)  *packets  = g_ta.packets_received;
     if (vertices) *vertices = g_ta.total_vertices;
     if (polygons) *polygons = g_ta.total_polygons;
+}
+
+void pvr2_ta_get_diagnostics(PVR2TADiagnostics *out) {
+    if (!out) return;
+    memcpy(out->raw_types, raw_type_counts, sizeof(raw_type_counts));
+    memcpy(out->parameter_types, type_counts, sizeof(type_counts));
+    for (int i=0; i<PVR2_NUM_LISTS; ++i) out->list_vertices[i]=g_ta.lists[i].count;
+    out->pending=g_ta.awaiting_second;
+    out->vertex_type=g_ta.vert_type;
+    out->current_list=g_ta.current_list;
+    out->pcw=g_ta.pcw;
 }

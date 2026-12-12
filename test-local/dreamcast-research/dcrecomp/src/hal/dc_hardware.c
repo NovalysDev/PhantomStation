@@ -11,8 +11,10 @@
 #include "hal/pvr2.h"
 #include "hal/dc_vmu.h"
 #include "hal/aica_pcm.h"
+#include "hal/aica_clock.h"
 #include "hal/dc_cinematic.h"
 #include "recompiler/sh4_cpu.h"
+#include "recompiler/sh4_dma.h"
 #include "platform/platform.h"
 #include <stdlib.h>
 #include <string.h>
@@ -60,6 +62,98 @@ static inline uint32_t hw_reg_idx(uint32_t addr) {
     if (addr >= 0x005F6800 && addr < 0x005FA000)
         return (addr - 0x005F6800) / 4;
     return 0;
+}
+
+/* Opt-in bounded PVR submission trace. Times use platform_get_ticks_ms(),
+ * like synthetic input. Sample short windows so a long trace still covers
+ * several button presses without writing every frame. */
+static struct {
+    int checked, enabled, dump_done;
+    unsigned count, maximum;
+    uint64_t from, until, every, window, dump_after;
+    uint32_t dump_min, dump_max;
+    const char *dump_path;
+} g_pvr_trace;
+static uint64_t pvr_trace_option(const char *name, uint64_t fallback, uint64_t limit) {
+    const char *s=getenv(name);
+    if (!s || !*s) return fallback;
+    char *end; unsigned long long n=strtoull(s,&end,10);
+    return end==s || *end ? fallback : n>limit ? limit : (uint64_t)n;
+}
+static void pvr_trace_configure(void) {
+    if (g_pvr_trace.checked) return;
+    g_pvr_trace.checked=1;
+    const char *on=getenv("DCRECOMP_PVR_TRACE");
+    g_pvr_trace.enabled=on && atoi(on)!=0;
+    g_pvr_trace.from=pvr_trace_option("DCRECOMP_PVR_TRACE_FROM_MS",19000,300000);
+    g_pvr_trace.until=pvr_trace_option("DCRECOMP_PVR_TRACE_TO_MS",46000,300000);
+    g_pvr_trace.every=pvr_trace_option("DCRECOMP_PVR_TRACE_EVERY_MS",1000,60000);
+    if (!g_pvr_trace.every) g_pvr_trace.every=1;
+    g_pvr_trace.window=pvr_trace_option("DCRECOMP_PVR_TRACE_WINDOW_MS",60,1000);
+    if (g_pvr_trace.window>g_pvr_trace.every) g_pvr_trace.window=g_pvr_trace.every;
+    g_pvr_trace.maximum=(unsigned)pvr_trace_option("DCRECOMP_PVR_TRACE_MAX_EVENTS",512,4096);
+    g_pvr_trace.dump_path=getenv("DCRECOMP_TA_DUMP_PATH");
+    g_pvr_trace.dump_after=pvr_trace_option("DCRECOMP_TA_DUMP_FROM_MS",30000,300000);
+    g_pvr_trace.dump_min=(uint32_t)pvr_trace_option("DCRECOMP_TA_DUMP_MIN_PACKETS",200,32768);
+    g_pvr_trace.dump_max=(uint32_t)pvr_trace_option("DCRECOMP_TA_DUMP_MAX_BYTES",262144,1048576);
+}
+static int pvr_trace_active(uint64_t now) {
+    pvr_trace_configure();
+    return g_pvr_trace.enabled && now>=g_pvr_trace.from && now<=g_pvr_trace.until
+        && g_pvr_trace.count<g_pvr_trace.maximum
+        && (now-g_pvr_trace.from)%g_pvr_trace.every<g_pvr_trace.window;
+}
+static void pvr_trace_state(DCHardware *hw, const char *event, uint32_t value) {
+    uint64_t now=platform_get_ticks_ms();
+    if (!pvr_trace_active(now)) return;
+    int packets,vertices,polygons; PVR2TADiagnostics d;
+    pvr2_ta_get_stats(&packets,&vertices,&polygons); pvr2_ta_get_diagnostics(&d);
+    printf("[PVR-TRACE] #%u t=%llums event=%s value=%08X frame=%d "
+           "param=%08X region=%08X ol=%08X isp=%08X itp=%08X "
+           "fbw1=%08X fbw2=%08X ctrl=%08X pitch=%u clipx=%08X clipy=%08X "
+           "packets=%d vertices=%d polygons=%d pending=%d vtype=%d list=%d pcw=%08X "
+           "raw=%d,%d,%d,%d,%d,%d,%d,%d parsed=%d,%d,%d,%d,%d,%d,%d,%d "
+           "lists=%d,%d,%d,%d,%d,%d,%d\n",
+           ++g_pvr_trace.count,(unsigned long long)now,event,value,hw->frame_count,
+           hw->hw_regs[hw_reg_idx(PVR_PARAM_BASE)],hw->hw_regs[hw_reg_idx(PVR_REGION_BASE)],
+           hw->hw_regs[hw_reg_idx(TA_OL_BASE)],hw->hw_regs[hw_reg_idx(TA_ISP_BASE)],
+           hw->hw_regs[hw_reg_idx(TA_ITP_CURRENT)],hw->pvr_render_addr,
+           hw->hw_regs[hw_reg_idx(0x005F8064u)],hw->hw_regs[hw_reg_idx(0x005F8048u)],
+           (hw->hw_regs[hw_reg_idx(0x005F804Cu)]&511u)*8u,
+           hw->hw_regs[hw_reg_idx(0x005F8068u)],hw->hw_regs[hw_reg_idx(0x005F806Cu)],
+           packets,vertices,polygons,d.pending,d.vertex_type,d.current_list,d.pcw,
+           d.raw_types[0],d.raw_types[1],d.raw_types[2],d.raw_types[3],d.raw_types[4],d.raw_types[5],d.raw_types[6],d.raw_types[7],
+           d.parameter_types[0],d.parameter_types[1],d.parameter_types[2],d.parameter_types[3],d.parameter_types[4],d.parameter_types[5],d.parameter_types[6],d.parameter_types[7],
+           d.list_vertices[0],d.list_vertices[1],d.list_vertices[2],d.list_vertices[3],d.list_vertices[4],d.list_vertices[5],d.list_vertices[6]);
+}
+static void pvr_trace_dma(DCHardware *hw,const uint8_t *ram,uint32_t mask,
+                          uint32_t source,uint32_t bytes) {
+    uint64_t now=platform_get_ticks_ms(); pvr_trace_configure();
+    if (!g_pvr_trace.enabled || !ram || now<g_pvr_trace.from || now>g_pvr_trace.until) return;
+    if (pvr_trace_active(now)) {
+        uint32_t words[8]={0};
+        for (unsigned i=0;i<32 && i<bytes;i++) ((uint8_t *)words)[i]=ram[(source+i)&mask];
+        printf("[PVR-TRACE] #%u t=%llums event=DMA src=%08X bytes=%u first=%08X,%08X,%08X,%08X,%08X,%08X,%08X,%08X\n",
+               ++g_pvr_trace.count,(unsigned long long)now,source,bytes,words[0],words[1],words[2],words[3],words[4],words[5],words[6],words[7]);
+    }
+    if (!g_pvr_trace.dump_done && g_pvr_trace.dump_path && *g_pvr_trace.dump_path
+            && now>=g_pvr_trace.dump_after && bytes/32u>=g_pvr_trace.dump_min) {
+        g_pvr_trace.dump_done=1;
+        uint32_t wanted=bytes<g_pvr_trace.dump_max?bytes:g_pvr_trace.dump_max;
+        uint32_t written=0; FILE *f=fopen(g_pvr_trace.dump_path,"wb");
+        if (f) {
+            while (written<wanted) {
+                uint32_t start=(source+written)&mask, n=mask+1u-start;
+                if (n>wanted-written) n=wanted-written;
+                size_t got=fwrite(ram+start,1,n,f); written+=(uint32_t)got;
+                if (got!=n) break;
+            }
+            fclose(f);
+        }
+        printf("[PVR-TRACE] t=%llums event=DMA_DUMP src=%08X original_bytes=%u written=%u path=%s\n",
+               (unsigned long long)now,source,bytes,written,g_pvr_trace.dump_path);
+    }
+    (void)hw;
 }
 
 /* Maple DMA trigger control. The WinCE driver used by Sega Rally 2 enables
@@ -758,12 +852,14 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
 
     switch (phys) {
     case PVR_SOFTRESET:
+        pvr_trace_state(hw,"SOFTRESET",val);
         if (val & 1) {
             printf("[PVR] Soft reset\n");
         }
         break;
 
     case PVR_STARTRENDER:
+        pvr_trace_state(hw,"STARTRENDER",val);
         dc_rythme("debut-dessin");
         hw->pvr_rendering = true;
         hw->frame_count++;
@@ -865,11 +961,13 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
         break;
 
     case TA_LIST_CONT:
+        pvr_trace_state(hw,"LIST_CONT",val);
         hw->hw_regs[hw_reg_idx(phys)] = val;
         pvr2_ta_list_continue();
         break;
 
     case TA_LIST_INIT:
+        pvr_trace_state(hw,"LIST_INIT",val);
         { static int on = -1; if (on < 0) on = getenv("PHANTOM_DC_TA_EOL_TRACE") != NULL;
           if (on) printf("[TA-INIT] t=%llums frame=%d\n", (unsigned long long)platform_get_ticks_ms(), hw->frame_count); }
         if (getenv("DCRECOMP_TEST_TA_BUFFER")) pvr2_ta_test_save_list();
@@ -914,6 +1012,7 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
                     uint32_t dest_phys = c2d_dest & 0x1FFFFFFF;
 
                     if (dest_phys >= 0x10000000 && dest_phys < 0x10800000) {
+                        pvr_trace_dma(hw,ram,ram_mask,c2d_src,c2d_len);
                         /* DMA to TA FIFO â€” send as 32-byte packets */
                         int packets = 0;
                         for (uint32_t off = 0; off + 32 <= c2d_len; off += 32) {
@@ -980,8 +1079,13 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
                 }
             }
 
-            /* Update SB_C2DSTAT to reflect end position */
-            hw->hw_regs[hw_reg_idx(SB_C2DSTAT)] = c2d_dest + c2d_len;
+            /* Sega System Architecture, sections 2.6.4-2.6.5: TA/YUV are
+             * fixed-address FIFOs. Only a direct texture transfer advances
+             * C2DSTAT; all three paths advance SAR2 and finish the SH4 DMAC. */
+            uint32_t completed_dest = c2d_dest & 0x1FFFFFFFu;
+            if (completed_dest < 0x10000000u || completed_dest >= 0x11000000u)
+                hw->hw_regs[hw_reg_idx(SB_C2DSTAT)] = c2d_dest + c2d_len;
+            sh4_dmac_complete_ch2(c2d_len);
             hw->hw_regs[hw_reg_idx(SB_C2DLEN)] = 0;
             hw->sb_istnrm |= (1 << 19); /* CH2-DMA complete interrupt */
             hw->hw_regs[hw_reg_idx(SB_C2DST)] = 0;
@@ -1894,8 +1998,21 @@ MapleController* dc_maple_get_controller(DCHardware *hw, int port) {
 
 /* ========== AICA Sound ========== */
 
+static AicaClock g_audio_clock;
+
+static void aica_clock_render(int16_t *stereo, unsigned frames) {
+    dc_ralentis_debut(RAL_SON);
+    aica_pcm_mix(g_aica_regs,sh4_get_aica_ram_ptr(),stereo,frames);
+    dc_ralentis_fin(RAL_SON);
+}
+
+unsigned dc_aica_audio_read(int16_t *stereo, unsigned frames) {
+    return aica_clock_read(&g_audio_clock,stereo,frames);
+}
+
 void dc_aica_init(DCHardware *hw) {
     aica_pcm_reset();
+    aica_clock_reset(&g_audio_clock);
     printf("[AICA] Sound processor initialized\n");
     hw->aica_arm_running = false;
 }
@@ -1999,6 +2116,11 @@ uint32_t dc_aica_bus_reads;
 
 void dc_aica_update(DCHardware *hw) {
     (void)hw;
+    uint64_t now=platform_get_ticks_ms();
+    static uint64_t arm_last_ms;
+    static uint64_t arm_wall_fraction;
+    static int64_t arm_debt;
+    aica_clock_wall(&g_audio_clock,platform_get_ticks_us(),!g_arm7.running,aica_clock_render);
     /* La réserve de la sortie son est remplie aussi pendant les longs calculs
      * du jeu (toutes les 4 ms), pas seulement entre deux images. */
     { static unsigned appels; static uint64_t dernier_us;
@@ -2007,13 +2129,14 @@ void dc_aica_update(DCHardware *hw) {
           if (us - dernier_us >= 4000) { dernier_us = us; platform_audio_pump(); }
       } }
     if (!g_arm7.running) {
+        /* Time spent in reset belongs to the sample clock, not a future
+         * catch-up burst when the ARM is released again. */
+        arm_last_ms=now; arm_debt=0;
         dc_aica_bus_reads = 0;
         return;
     }
 
     aica_advance_timer_a();
-
-    uint64_t now = platform_get_ticks_ms();
 
     /* Instructions owed for the time that has actually passed, kept as a debt
      * rather than a per-call quota.
@@ -2025,8 +2148,6 @@ void dc_aica_update(DCHardware *hw) {
      * that the game's tone bank load overtook it and failed, so turning on the
      * instrumentation was enough to break the thing being instrumented.
      * Carrying the debt lets it catch up on the next poll instead. */
-    static uint64_t arm_last_ms;
-    static int64_t  arm_debt;
     if (!arm_last_ms) arm_last_ms = now;
     {
         /* DCRECOMP_ARM7_HZ / _BURST / _DEBT override these, for working out
@@ -2039,7 +2160,11 @@ void dc_aica_update(DCHardware *hw) {
                       if (hz < 1) hz = ARM7_HZ;
                       if (maxburst < 1) maxburst = ARM7_MAX_BURST;
                       if (maxdebt < 1) maxdebt = ARM7_MAX_DEBT; }
-        arm_debt += (int64_t)(now - arm_last_ms) * (hz / 1000);
+        /* Preserve sub-instruction time for rates not divisible by 1000.
+         * Once PCM shares this clock, truncating each millisecond would
+         * otherwise slowly empty an output queue. */
+        uint64_t elapsed=(now-arm_last_ms)*(uint64_t)hz+arm_wall_fraction;
+        arm_debt+=(int64_t)(elapsed/1000u);arm_wall_fraction=elapsed%1000u;
         arm_last_ms = now;
         /* Plus the time the SH-4 spent on the G2 bus reading sound RAM or
          * registers, about 250ns a read. Compiled, a wait loop on the driver
@@ -2055,9 +2180,30 @@ void dc_aica_update(DCHardware *hw) {
         int burst = arm_debt > maxburst ? maxburst : (int)arm_debt;
         if (burst > 0) {
             g_in_arm7 = 1;
-            dc_ralentis_debut(RAL_ARM7); arm7_run(&g_arm7, burst); dc_ralentis_fin(RAL_ARM7);
+            /* A voice must move while its driver runs. WinCE checks two
+             * positions only ~216 ARM instructions apart; a whole 4000-op
+             * burst with a frozen playhead makes it stop a healthy stream.
+             * Render real samples at the same clock, at most one sample
+             * between ARM slices. Host audio only drains the resulting FIFO.
+             * The separate startup-only ARM boost remains unchanged. */
+            unsigned quantum=(unsigned)hz/AICA_CLOCK_RATE;
+            if (!quantum) quantum=1;
+            if (quantum>64) quantum=64;
+            int remaining=burst;
+            dc_ralentis_debut(RAL_ARM7);
+            while (remaining>0 && g_arm7.running) {
+                unsigned step=(unsigned)remaining<quantum ? (unsigned)remaining : quantum;
+                int ran=arm7_run(&g_arm7,(int)step);
+                if (ran<=0) break;
+                /* An exception-entry step also consumes this budget, even
+                 * though it is absent from the debug instruction counter. */
+                aica_clock_instructions(&g_audio_clock,(unsigned)ran,
+                                        (unsigned)hz,aica_clock_render);
+                remaining-=ran;
+            }
+            dc_ralentis_fin(RAL_ARM7);
             g_in_arm7 = 0;
-            arm_debt -= burst;
+            arm_debt -= burst-remaining;
         }
         { static int light = -1; static uint64_t next, last;
           if (light < 0) { const char *e = getenv("PHANTOM_DC_SON_TRACE");

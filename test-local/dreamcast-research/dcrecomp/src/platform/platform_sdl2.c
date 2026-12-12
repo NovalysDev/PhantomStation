@@ -12,6 +12,7 @@
 #include "hal/dc_cheats.h"
 #include "hal/dc_disques.h"
 #include "hal/dc_ralentis.h"
+#include "hal/dc_vmu.h"
 #include "hal/pvr2.h"
 #include <stdio.h>
 #include <stdbool.h>
@@ -127,6 +128,7 @@ void platform_sleep_ms(uint32_t ms) {
 
 #include <SDL.h>
 #include <SDL_opengl.h>
+#include "hal/aica_clock.h"
 #include "platform/phantom_controller_selection.h"
 
 uint64_t platform_get_ticks_us(void);
@@ -135,6 +137,7 @@ static SDL_Window *g_window = NULL;
 static SDL_GLContext g_gl_context = NULL;
 static SDL_AudioDeviceID g_audio_device;
 static FILE *g_audio_capture;
+static bool g_audio_prefilled;
 static uint64_t g_audio_polls, g_audio_underruns, g_audio_batches;
 /* Mesures de la sortie : ce que l'oreille entend n'est pas le PCM produit mais
  * le PCM produit plus le silence que SDL insère quand sa file est vide. On
@@ -142,6 +145,37 @@ static uint64_t g_audio_polls, g_audio_underruns, g_audio_batches;
  * réellement produits. */
 static uint64_t g_audio_mixed, g_audio_first_us, g_audio_starve_us, g_audio_starve_start, g_audio_worst_us;
 static bool g_running = true;
+
+/* Only the OS thread which created the window may pump SDL video events.
+ * Guest fibers all run on that same thread; diagnostic/audio threads do not. */
+static SDL_threadID g_window_thread;
+static uint64_t g_close_poll_at;
+static bool g_closing;
+void platform_shutdown(void);
+static void essai_fermer_si_ecoule(void);
+
+/* PHANTOM_CLOSE_WITHOUT_RENDER_BEGIN */
+static void platform_service_close(void) {
+    if (!g_window_thread || SDL_ThreadID() != g_window_thread || !g_window || g_closing) return;
+    uint64_t now = SDL_GetTicks64();
+    if (now < g_close_poll_at) return;
+    g_close_poll_at = now + 16u;
+    essai_fermer_si_ecoule();
+    SDL_PumpEvents();
+    SDL_Event quit;
+    /* Leave keyboard, controller and window events queued for their existing
+     * handlers. Re-entering platform_poll_events here could mix audio or
+     * invoke a cheat/disc action from inside an emulated device access. */
+    if (!g_running || SDL_PeepEvents(&quit, 1, SDL_GETEVENT, SDL_QUIT, SDL_QUIT) == 1) {
+        g_closing = true;
+        g_running = false;
+        printf("[PLATFORM] Window closed by user; stopping game.\n");
+        dc_vmu_close();
+        platform_shutdown();
+        exit(0);              /* Preserve the game's existing atexit RAM hook. */
+    }
+}
+/* PHANTOM_CLOSE_WITHOUT_RENDER_END */
 
 /* ---- Analyse du son pendant la partie ----------------------------------
  * Tout ce que la puce envoie aux haut-parleurs est enregistre et mesure en
@@ -420,7 +454,25 @@ static void son_close(void) {
  * (Un fil séparé avec verrou étouffait la sortie : le pilote son interroge la
  * puce sans arrêt.) */
 void platform_audio_pump(void) {
-    if (!g_audio_device) return;
+    platform_service_close();
+    if (!g_audio_device) {
+        /* Output disabled: the hardware clock still runs. Discard its PCM,
+         * rather than stopping voices or accumulating unbounded latency. */
+        int16_t sink[735*2]; unsigned got;
+        while ((got=dc_aica_audio_read(sink,735))!=0) son_feed(sink,got);
+        return;
+    }
+    if (!g_audio_prefilled) {
+        /* Output latency is silence, never future chip time. The old queue
+         * refill mixed 735 future samples at once, freezing register reads
+         * between refills while an ARM driver checked for a stopped voice. */
+        int16_t silence[735*2]={0};
+        for (unsigned i=0;i<3;i++) {
+            if (SDL_QueueAudio(g_audio_device,silence,sizeof silence)!=0) break;
+            if (g_audio_capture) fwrite(silence,1,sizeof silence,g_audio_capture);
+        }
+        g_audio_prefilled=true;
+    }
     uint32_t queued=SDL_GetQueuedAudioSize(g_audio_device);
     uint64_t now_us=platform_get_ticks_us();
     if (!g_audio_first_us) g_audio_first_us=now_us;
@@ -432,10 +484,14 @@ void platform_audio_pump(void) {
         g_audio_starve_start=0;
     }
     while (queued < 735u*4u*3u) {
-        int16_t audio[735*2]; dc_ralentis_debut(RAL_SON); dc_aica_mix(audio,735); dc_ralentis_fin(RAL_SON); son_feed(audio,735);
-        if (SDL_QueueAudio(g_audio_device,audio,sizeof audio)!=0) break;
-        ++g_audio_batches; queued += sizeof audio; g_audio_mixed+=735;
-        if (g_audio_capture) { fwrite(audio,1,sizeof audio,g_audio_capture); fflush(g_audio_capture); }
+        int16_t audio[735*2];
+        unsigned got=dc_aica_audio_read(audio,735);
+        if (!got) break;
+        son_feed(audio,got);
+        unsigned bytes=got*2u*sizeof *audio;
+        if (SDL_QueueAudio(g_audio_device,audio,bytes)!=0) break;
+        ++g_audio_batches; queued+=bytes; g_audio_mixed+=got;
+        if (g_audio_capture) { fwrite(audio,1,bytes,g_audio_capture); fflush(g_audio_capture); }
     }
 }
 static SDL_GameController *g_pads[4];
@@ -684,6 +740,10 @@ int platform_init(int width, int height, const char *title) {
         fprintf(stderr, "[PLATFORM] Window creation failed: %s\n", SDL_GetError());
         return -1;
     }
+    g_window_thread = SDL_ThreadID();
+    g_close_poll_at = 0;
+    g_closing = false;
+    g_running = true;
 
     g_gl_context = SDL_GL_CreateContext(g_window);
     if (!g_gl_context) {
@@ -699,6 +759,7 @@ int platform_init(int width, int height, const char *title) {
      * PHANTOM_DC_VSYNC=1 brings the wait back. */
     SDL_GL_SetSwapInterval(getenv("PHANTOM_DC_VSYNC") ? 1 : 0);
     if (getenv("DCRECOMP_PCM_AUDIO") || getenv("PHANTOM_DC_AUDIO")) {
+        g_audio_prefilled=false;
         g_audio_polls=g_audio_underruns=g_audio_batches=0;
         g_audio_mixed=g_audio_first_us=g_audio_starve_us=g_audio_starve_start=g_audio_worst_us=0;
         SDL_AudioSpec want = {0}, got = {0};
@@ -717,6 +778,8 @@ int platform_init(int width, int height, const char *title) {
 }
 
 void platform_shutdown(void) {
+    g_closing = true;
+    g_window_thread = 0;
     aica_pcm_diagnostic_flush();
     if (g_audio_device) {
         uint64_t now_us=platform_get_ticks_us();
@@ -994,23 +1057,7 @@ bool platform_poll_events(DCHardware *hw) {
     if (!g_pads_enumerated || SDL_GetTicks64() - g_pads_refresh_at >= 1000u)
         refresh_pads(hw);
     SDL_GameControllerUpdate(); poll_pads(hw);
-    if (g_audio_device) {
-        ++g_audio_polls; platform_audio_pump();
-    } else {
-        /* Sound off on this side, but the sound chip still plays: streamed
-         * music and movie players time themselves on its play position.
-         * Nothing consumed samples without a device, so the position stood
-         * still and Grandia II's intro movie never left its first frame. */
-        static uint64_t last_us, owed_us;
-        uint64_t now_us=platform_get_ticks_us();
-        if (last_us) {
-            uint64_t elapsed=now_us-last_us;
-            owed_us+=elapsed > 100000 ? 100000 : elapsed;
-            static int16_t sink[735*2];
-            while (owed_us >= 16667) { dc_ralentis_debut(RAL_SON); dc_aica_mix(sink,735); dc_ralentis_fin(RAL_SON); son_feed(sink,735); owed_us-=16667; }   /* 735 frames at 44.1 kHz */
-        }
-        last_us=now_us;
-    }
+    ++g_audio_polls; platform_audio_pump();
     dc_cinematic_update(hw);
     return g_running;
 }

@@ -78,14 +78,19 @@ class Generation(unittest.TestCase):
 def primitives_mmu():
     source = (HERE / 'dcrecomp/src/recompiler/sh4_cpu.c').read_text(encoding='utf-8-sig')
     parties = ['#if defined(__SSE2__)\n#include <emmintrin.h>\n#endif']
-    for signature in ('static int mmu_matches(', 'static __attribute__((noinline)) Sh4MmuResult mmu_lookup_scalar(', 'static Sh4MmuResult mmu_lookup(', 'Sh4MmuResult sh4_mmu_translate('):
+    for signature in ('static int mmu_matches(', 'static __attribute__((noinline)) Sh4MmuResult mmu_lookup_scalar(',
+                      'static __attribute__((noinline)) uint64_t mmu_refine_candidates(',
+                      'static Sh4MmuResult mmu_lookup(', 'Sh4MmuResult sh4_mmu_translate('):
         debut = source.index(signature)
         fin = source.index('{', debut) + 1
         profondeur = 1
         while profondeur:
             profondeur += (source[fin] == '{') - (source[fin] == '}')
             fin += 1
-        parties.append(source[debut:fin])
+        fonction = source[debut:fin]
+        if 'mmu_refine_candidates(' in signature:
+            fonction = '#if defined(__SSE2__)\n' + fonction + '\n#endif'
+        parties.append(fonction)
     return '\n'.join(parties)
 
 

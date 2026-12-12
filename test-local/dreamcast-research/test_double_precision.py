@@ -62,6 +62,7 @@ TEMPLATE = r'''#include <stdint.h>
 #include <math.h>
 #include "recompiler/sh4_cpu.h"
 uint32_t sh4_reloc;
+void sh4_fpu_disabled(SH4CPU *cpu, uint32_t pc, int slot) { abort(); }
 void sh4_rts_completed(SH4CPU *cpu) { (void)cpu; }
 static uint8_t code[256], pile[64];
 static uint8_t *place(uint32_t a) {
@@ -73,7 +74,21 @@ uint32_t sh4_read32(SH4CPU *cpu, uint32_t a) { uint32_t v; memcpy(&v, place(a), 
 void sh4_write32(SH4CPU *cpu, uint32_t a, uint32_t v) { memcpy(place(a), &v, 4); }
 void sh4_fmov_load(SH4CPU *cpu, int n, uint32_t a) { memcpy(&cpu->fr[n], place(a), 4); }
 void sh4_fmov_load_inc(SH4CPU *cpu, int n, int m) { sh4_fmov_load(cpu, n, cpu->r[m]); cpu->r[m] += 4; }
+uint32_t sh4_read32_noirq(SH4CPU *cpu, uint32_t a, bool *due) { return sh4_read32(cpu, a); }
+void sh4_poll_irq(SH4CPU *cpu) { abort(); }
 '''
+
+# The arithmetic fixture keeps its tiny synthetic address space; all new FP
+# memory entry points themselves come unchanged from the runtime source.
+_cpu_source=(LAB/'dcrecomp/src/recompiler/sh4_cpu.c').read_text(encoding='utf-8')
+for _signature in ('static float *fmov_pair(', 'static unsigned fmov_load_staged(',
+        'void sh4_fmov_load_at(', 'void sh4_fmov_load_inc_at(',
+        'void sh4_fpu_load_sys_at(', 'void sh4_fpu_store_sys_at('):
+    _start=_cpu_source.index(_signature)
+    _end=_cpu_source.index('{',_start)+1;_depth=1
+    while _depth:
+        _depth+=(_cpu_source[_end]=='{')-(_cpu_source[_end]=='}');_end+=1
+    TEMPLATE+='\n'+_cpu_source[_start:_end]+'\n'
 
 
 def traduire(mots):

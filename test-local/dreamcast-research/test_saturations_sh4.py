@@ -25,6 +25,7 @@ ENTETE = r'''#include <stdint.h>
 #include <string.h>
 #include <math.h>
 #include "recompiler/sh4_cpu.h"
+void sh4_fpu_disabled(SH4CPU *cpu, uint32_t pc, int slot) { abort(); }
 static uint8_t mem[64];
 static uint8_t *place(uint32_t a) { if (a >= 0x8C000000u && a < 0x8C000000u + sizeof mem) return mem + (a - 0x8C000000u); exit(3); }
 uint16_t sh4_read16(SH4CPU *cpu, uint32_t a) { uint16_t v; memcpy(&v, place(a), 2); return v; }

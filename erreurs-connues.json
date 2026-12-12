@@ -1917,6 +1917,373 @@
         ]
       },
       "validation": "Le test natif reproduit avant correction la sentinelle écrasée ; après correction 594 contrôles passent à O0/O2, avec ou sans ancien flag et plusieurs ports/adresses ; huit mutations détectées. Compilation réelle du seul hardware.c réussie. Référence primaire : Flycast maple_devs.cpp."
+    },
+    {
+      "id": "dc-wince-pc-literals-deplaces",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2",
+        "Windows CE"
+      ],
+      "date": "2026-12-05",
+      "verifie": true,
+      "titre": "Pointeurs PC-relatifs figés malgré le déplacement des DLL Windows CE",
+      "symptome": "Le même corps de DLL est refusé à de nouvelles adresses virtuelles ; les recompilations successives semblent découvrir encore des variantes du même code.",
+      "cause": "Le mode runtime-literals historique conservait les pointeurs virtuels de DLL comme constantes de traduction. Ces pointeurs changent quand Windows CE déplace le module.",
+      "correctif": "Mode runtime-pc-literals explicite uniquement pour les blocs virtuels : MOV.L/MOV.W relisent leur pool à l’exécution et les appels indirects ne déduisent plus un callee constant depuis ce pool. Le cache distingue le mode.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "--runtime-pc-literals",
+          "runtime_pc_literals"
+        ]
+      },
+      "validation": "Natif O0/O2 avec deux adresses virtuelles, MOVA aligné et mutation du code ; 50 régressions et quatre mutations ciblées passent. La suite suivante b938 passe 462 tests. Cela ne certifie pas la jouabilité de SR2 : son essai réel a ensuite révélé un autre défaut de sélection de prologue."
+    },
+    {
+      "id": "dc-wince-prologue-suite-non-prouvee",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2",
+        "Windows CE"
+      ],
+      "date": "2026-12-05",
+      "verifie": true,
+      "titre": "Mauvais prologue partagé choisi avant une continuation différente",
+      "symptome": "Arrêt SR2 à 01AC23EE après cinq sauvegardes de registres ; la sixième sauvegarde n’a pas d’entrée publique dans cette traduction, puis survient un défaut mémoire secondaire.",
+      "cause": "La politique précédente contrôlait chaque tail au moment de l’atteindre mais ne prouvait pas sa suite avant de choisir un préfixe identique. Un faux candidat pouvait déjà modifier la pile du jeu.",
+      "correctif": "Fermer les continuations directes avant sélection, en conservant les vrais appels BSR/JSR séparés. Index de préfixe suivi de toute la garde V3 et des contrôles MMU/alignement. Policy V2 incluse dans l’empreinte des caches ; anciennes métadonnées refusées.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/emission_identity.py",
+        "motifs": [
+          "checked-continuation-and-dispatch-call-v2",
+          "A gated block must identify its direct continuations"
+        ]
+      },
+      "validation": "Quatre régressions natives O0/O2 : refus du faux préfixe sans modifier pile/mémoire, bon corps avec six sauvegardes et vrai épilogue, mutation profonde refusée, continuation manquante refusée, vrais appels indépendants. La capture réelle rejette 8C9A71F8 et valide le corps déjà appris 8CA853E4 sur 73 gardes / 766 octets. Vérification réelle de la course encore requise."
+    },
+    {
+      "id": "dc-entrees-directes-apres-tables",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2",
+        "Windows CE"
+      ],
+      "date": "2026-12-05",
+      "verifie": true,
+      "titre": "Points d’entrée directs oubliés après les tables et changements de parcours des delay slots",
+      "symptome": "Le démarrage SR2 est refusé à 0001FEB0 alors que son code est déjà dans le BOOT et identique à la mémoire du jeu.",
+      "cause": "Le scan initial des branches précède certains indices de tables et d’entrées locales. Le C final contient ensuite des continuations vers 8C063E42, 8C063E52 et 8C063F96, sans wrappers publics pour les exécuter. La garde complète refuse correctement ce programme incomplet.",
+      "correctif": "Point fixe des seules continuations directes réellement atteignables dans le C émis, avec parcours prospectif des nouvelles entrées, sans redécouper les fonctions. Export refusé si une continuation vers une instruction déjà émise reste sans entrée publique. Les vraies cibles hors capture restent non prouvées et refusées.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "_promote_direct_continuation_entries",
+          "Emitted direct continuations have no public entry"
+        ]
+      },
+      "validation": "Sept tests ciblés, dont dispatcher C natif O0/O2, cascades de nouvelles entrées, étiquettes locales, cibles du même owner, pile restaurée et mutation refusée. Mutations de la détection reproduites et détectées. Sur le vrai BOOT : les trois wrappers sont présents, preuve 231 gardes / 1270 octets, aucune divergence ni continuation manquante. Cela ne remplace pas un nouvel essai du jeu et de ses commandes."
+    },
+    {
+      "id": "dc-sauts-indirects-pools-donnees",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2",
+        "Windows CE"
+      ],
+      "date": "2026-12-05",
+      "verifie": true,
+      "titre": "Sauts indirects liés à tous les candidats, y compris des pools de données déplacés",
+      "symptome": "L’intro 3D fonctionne et reçoit Start, mais les appels 01A51424 et 01A515BC sont refusés alors que leur code actif est déjà compilé.",
+      "cause": "Le C des JMP/BRAF et sa preuve proposaient tous les points intermédiaires comme destinations locales. Certains provenaient de pools MOVA et contenaient des pointeurs de DLL déplacés ; ces données inutilisées entraient donc dans la preuve du parent.",
+      "correctif": "En mode gardé, le C sélectionne la destination runtime par le relais terminal contrôlé, puis vérifie la preuve de cette seule destination avant exécution. Suppression cohérente des switches et des edges vers tous les candidats ; aucun octet simplement masqué. Les cibles BRAF constantes utiles ont une entrée publique. Les appels JSR/BSRF restent des appels avec retour.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "Checked dynamic tails now need a public shared entry."
+        ]
+      },
+      "validation": "Sept régressions C natives O0/O2 : pool inutilisé déplacé accepté, vraie cible modifiée refusée avant son écriture, latch avant slot et exécution unique en mode normal/frontière, PR/SP/relocation/scopes préservés, pile bornée sur 25000 tours, JSR/BSRF inchangés. Mutant sans vérification de destination détecté aux deux niveaux. Deux modules réels : parents 118 et 36 octets, zéro divergence/manque, douze bras déjà publics. Essai des menus et de la course encore nécessaire."
+    },
+    {
+      "id": "dc-essai-arret-premier-inconnu",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "date": "2026-12-05",
+      "verifie": true,
+      "titre": "Poursuite d’un essai après un appel inconnu et erreurs mémoire secondaires",
+      "symptome": "Après capture d’un appel manquant, l’essai reprend le code invité avec un état partiel ; un défaut mémoire ultérieur peut masquer la première cause.",
+      "cause": "phantom_unresolved enregistrait le défaut puis rendait la main au répartiteur. Ce comportement historique pouvait produire un retour invité artificiel.",
+      "correctif": "Option de diagnostic explicite DCRECOMP_TEST_STOP_ON_UNRESOLVED=1 : enregistrer et fermer les captures, puis exit(1) sans reprendre le jeu. Les hooks atexit conservent la RAM. Comportement normal inchangé sans cette option.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "DCRECOMP_TEST_STOP_ON_UNRESOLVED"
+        ]
+      },
+      "validation": "Douze processus natifs O0/O2 avec vraie learn.c et vrai hook mémoire de generic_main : captures fermées et mémoire atexit conservée, aucun code invité après l’inconnu en opt-in ; absence/0/autres valeurs préservent le comportement antérieur. Deux nouveaux tests et 34 régressions ciblées passent."
+    },
+    {
+      "id": "dc-cache-correction-perimee-bloque-version-neuve",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "date": "2026-12-05",
+      "verifie": true,
+      "titre": "Ancien correctif facultatif en cache empêchant un moteur intégré neuf de démarrer",
+      "symptome": "Après mise à jour du jeu, un marqueur de correction périmé, malformé ou sans son EXE provoque une IOException avant que le lanceur constate qu’il ne concerne plus le nouveau moteur.",
+      "cause": "CorrectedRuntime/TrialRuntime validaient les fichiers facultatifs avant leur liaison au moteur courant. Le chemin de base ne disposait pas d’une preuve de préparation liée à son SHA et à son chemin exact pour tous les anciens formats de paquet.",
+      "correctif": "Préparer et vérifier le moteur intégré depuis le manifeste ou le SHA de l’entrée ZIP legacy, puis lier cette preuve à son chemin exact. Un correctif ou essai facultatif invalide n’est jamais exécuté et rend la main au moteur intégré vérifié. Les correctifs valides restent sélectionnés selon leurs hashes. Aucune suppression des marqueurs du joueur.",
+      "controle": {
+        "fichier": "phantom_dreamcast_launcher.cs",
+        "motifs": [
+          "UniqueLauncher.VerifiedPreparedRuntimeHash(original)"
+        ]
+      },
+      "validation": "Deux blocages reproduits avant correction. Après : six tests C# et vingt exécutions natives, revue et relance indépendantes réussies. Extraction/cache mis à jour/cache absent/legacy couverts ; changement après Prepare, autre chemin et preuve après échec refusés. Marqueurs facultatifs inchangés, temporaire de mise à jour nettoyé, lanceur complet construit avec le vrai WAV. Trois sous-cas de liens ignorés faute de privilège Windows. Aucun cache personnel modifié."
+    },
+    {
+      "id": "dc-bump-textures-noires",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2"
+      ],
+      "titre": "Textures BUMP refusees : menu noir apres Start",
+      "symptome": "Apres Start, SR2 soumet des polygones textures (TCW2008A010/2008E010), mais le decodeur retourne tex=0 et la couleur de base est noire.",
+      "cause": "Le format PowerVR4 BUMP etait refuse. Les coefficients K1/K2/K3/Q des couleurs offset etaient aussi perdus entre TA et shader.",
+      "correctif": "Conserver les16bits angles via le packing4444; transporter les coefficients offset et calculer la luminosite BUMP dans le shader. IgnoreTexAlpha conserve son comportement normal pour les autres formats.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/pvr2_render.c",
+        "motifs": [
+          "uBump",
+          "vOffset"
+        ]
+      },
+      "date": "2026-12-05",
+      "verifie": false,
+      "validation": "14cas pixels GL reels passent,65536valeurs decodees,twiddle/VQ/fingerprint et ancienne regression TA passent. Validation des menus/course en jeu encore requise."
+    },
+    {
+      "id": "dc-wince-exports-charges-ignores",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2"
+      ],
+      "titre": "Exports DLL charges oublies ou filtres apres sauvegarde",
+      "symptome": "Arrets successifs dans les DLL apres Start/A ; SNDCORE01C22EAC revient bien que ses octets soient connus.",
+      "cause": "Les captures de code omettent les tables export EAT situees ailleurs en RAM. Le filtre de debuts de fonction retire aussi une vraie feuille sans prologue.",
+      "correctif": "Collecte bornee de la vraie chaine de modules WinCE avant nettoyage RAM ; preuve rejouable liant exports/init aux pages CODE completes ; autorite ciblee persistee avec le profil, les candidats et les paquets. Ni confiance globale ni gardes natives affaiblies.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "wince_proofs",
+          "wince_loaded"
+        ]
+      },
+      "date": "2026-12-05",
+      "verifie": true,
+      "gameplay_verified": false,
+      "validation": "161tests cibles passent ;30verifications independantes passent. SNDCORE7gardes40octets0missing0diff et SaveLoad/idempotence reels. Course encore a tester."
+    },
+    {
+      "id": "dc-wince-forwarders-pris-pour-code",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2"
+      ],
+      "titre": "Renvois exports PE pris pour des fonctions SH4",
+      "symptome": "Des chaines de renvoi DLL.symbole sont emises comme entrees de fonctions parce que leur section est marquee CODE.",
+      "cause": "La lecture ROM testait CODE sans exclure les RVAs internes au repertoire des exports.",
+      "correctif": "Exclure les renvois dans la plage export avant classification CODE, ainsi que les ordinaux vides ; fin de plage exclusive.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/wince_boot.py",
+        "motifs": [
+          "def forwarded",
+          "Zero RVAs"
+        ]
+      },
+      "date": "2026-12-05",
+      "verifie": true,
+      "gameplay_verified": false,
+      "validation": "8tests ROM dont2regressions echouaient avantfix. BOOTreel5132vers5127 : exactement5forwarders retires,aucuneentreelegitime retiree."
+    },
+    {
+      "id": "dc-ram-area3-mirrors-lost",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2"
+      ],
+      "titre": "Ecritures perdues dans les miroirs de RAM SH4",
+      "symptome": "DMA TA lit uniquement des zeros ; seuls le fond rouge et sa grille apparaissent.",
+      "cause": "PREF traduit les Store Queues en 0EF13000/0EF33000, miroirs Area3 valides, mais les six acces RAM ne reconnaissaient que 0Cxxxxxx.",
+      "correctif": "Acces RAM 8/16/32 en lecture/ecriture acceptent toute Area3 et appliquent le masque RAM reel avec controle de bornes. Gardes heritage testees sur adresse canonique ; MMU/QACR inchanges.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/recompiler/sh4_cpu.c",
+        "motifs": [
+          "sh4_ram_area",
+          "sh4_ram_pointer"
+        ]
+      },
+      "date": "2026-12-06",
+      "verifie": true,
+      "gameplay_verified": false,
+      "validation": "16 cas et 2112 assertions scalar/inline O0/O2 ; 7 regressions MMU. Test permanent miroirs vert. Vraies voitures/textes/menus visibles apres correctif, course non validee."
+    },
+    {
+      "id": "dc-c2dma-completion-registers",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2"
+      ],
+      "titre": "Registres DMAC2 non termines apres transfert graphique",
+      "symptome": "SAR2 et DMATCR2/CHCR2 restent dans leur etat precedent apres un transfert C2DMA.",
+      "cause": "La fin de transfert Holly ne repercutait pas la progression au controleur DMAC du SH4.",
+      "correctif": "Avancer SAR2, vider DMATCR2 et lever CHCR2.TE. Garder C2DSTAT pour TA/YUV ; progresser pour le chemin texture direct.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/recompiler/sh4_cpu.c",
+        "motifs": [
+          "sh4_dmac_complete_ch2"
+        ]
+      },
+      "date": "2026-12-06",
+      "verifie": true,
+      "gameplay_verified": false,
+      "validation": "35 echecs avant, zero apres. Regression permanente 266 assertions incluant PREF/TLB/miroir RAM puis C2DMA et paquet TA identique non nul."
+    },
+    {
+      "id": "dc-pvr2-offset-gouraud",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2"
+      ],
+      "titre": "Couleur offset et choix flat/Gouraud ignores",
+      "symptome": "Des couleurs additives ordinaires sont perdues ; le rendu de la voiture reste a verifier.",
+      "cause": "Le shader ne consommait l'offset que comme coefficients BUMP et interpolait toujours la couleur de base.",
+      "correctif": "Respecter PCW.Gouraud et PCW.Offset ; ajouter seulement RGB apres texture/shading, sans changer l'alpha ou les coefficients BUMP plats.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/pvr2_render.c",
+        "motifs": [
+          "uGouraud",
+          "uOffset",
+          "vOffsetSmooth"
+        ]
+      },
+      "date": "2026-12-11",
+      "verifie": true,
+      "gameplay_verified": false,
+      "validation": "25 cas de pixels du vrai pipeline TA/decodeur/OpenGL passent, dont 11 nouveaux et 14 anciens temoins. 9 nouveaux cas echouaient avant. Aucun resultat reel de voiture corrigee a ce stade."
+    },
+    {
+      "id": "dc-wince-lazy-fpu-fd",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2"
+      ],
+      "titre": "Etat FPU de la mauvaise tache et exception SR.FD ignoree",
+      "symptome": "Plantage pendant selection de voiture sur lecture nulle ; les FMOV scalaires peuvent avancer de 8 octets au lieu de 4.",
+      "cause": "Le traducteur ignore SR.FD, donc le noyau n'attribue jamais le FPU. Les wrappers d'interruption restaurent aussi un ancien snapshot FPU et effacent le FD laisse par le noyau, en contradiction avec son proprietaire lazy-FPU.",
+      "correctif": "Delivrer EXPEVT 800/820 avant effets des instructions FPU, y compris LDS/STS FPUL/FPSCR, puis verifier RTE et FD efface. En mode exceptions WinCE, conserver FPU et FD post-noyau a la sortie TMU/Holly ; mode historique conserve. Stager les transferts FPU, recontroler FD apres MMU, valider registres/adresse puis livrer le poll materiel differe, sans verrou global de fibre. LDS(.L) FPSCR et FRCHG utilisent le meme changement de banque FR/XF.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/recompiler/sh4_cpu.c",
+        "motifs": [
+          "sh4_fpu_disabled",
+          "guest_fpu",
+          "guest_fd"
+        ]
+      },
+      "date": "2026-12-11",
+      "verifie": true,
+      "gameplay_verified": false,
+      "validation": "48 cas CPU/emission synthetiques, 8 cas TMU/Holly et 32 cas transferts atomiques/banques O0/O2 passent, incluant des fibres Windows dans le gestionnaire MMU. Les anciens defauts sont reproduits et les temoins historiques conserves. Validation du jeu encore requise."
+    },
+    {
+      "id": "dc-trans-opaque-depth",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2"
+      ],
+      "titre": "Surfaces noires et morceaux de carrosserie manquants",
+      "symptome": "Sur la Peugeot 206, des faces de roues ou du fond recouvraient la carrosserie et ses autocollants dans les menus.",
+      "cause": "Le tri des transparents par materiau ne resout pas les recouvrements entre triangles opaques du meme objet. La profondeur restait en lecture seule.",
+      "correctif": "Prepasse de profondeur generique pour les seuls triangles RGB565 opaques en tri automatique, sans modifier le tri des vrais transparents.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/pvr2_render.c",
+        "tests": "test_pvr2_translucent_depth + test_pvr2_bump : 34 controles pixels",
+        "preuve_native": "work/reprise-20261205/voiture-analyse-20261211/audit-production.json",
+        "motifs": [
+          "translucent_opaque_depth(vertices,list->count);"
+        ]
+      },
+      "date": "2026-12-11",
+      "verifie": true,
+      "rendu_jeu_verifie": true,
+      "fluidite_complete_verifiee": false
+    },
+    {
+      "id": "dc-rts-pc-apres-slot",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Reprise sur un ancien epilogue apres RTS",
+      "symptome": "Sur Sega Rally 2 : registres de l appelant dans un epilogue deja termine, ecriture NULL+0x14 puis gestionnaire MMU sans retour.",
+      "cause": "Le RTS genere signalait le retour sans publier sa destination dans cpu->pc. Une reprise pouvait rejouer le dernier epilogue avec les registres deja depiles.",
+      "correctif": "Memoriser PR avant le slot, executer le slot puis publier la destination memorisee dans PC avant sh4_rts_completed. Un slot qui change PR ne change pas la destination de ce RTS.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "uint32_t phantom_rts_target = cpu->pr;",
+          "cpu->pc = phantom_rts_target;"
+        ]
+      },
+      "date": "2026-12-12",
+      "verifie": true,
+      "validation": "292 cas natifs RTS et 108 cas BSR, ancien epilogue rejoue reproduit et mutant PC=PR apres slot rejete. Deux essais SR2 de 240s, cache ON/OFF meme EXE, aucun fatal ni appel inconnu, fermeture propre. Ne certifie pas tous les jeux."
+    },
+    {
+      "id": "dc-read32-irq-utlb-order",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "READ32 utilisait une ancienne adresse physique apres interruption",
+      "symptome": "Une interruption modifie l UTLB entre la traduction et la lecture, puis la lecture utilise l ancienne page.",
+      "cause": "READ32 traduisait avant de livrer son interruption materielle, contrairement aux lectures 8 et 16 bits.",
+      "correctif": "Traduire apres le point de poll. Les acces sans livraison immediate conservent le poll differe et les transferts flottants restent atomiques.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/recompiler/sh4_cpu.c",
+        "motifs": [
+          "Translate after the poll, as the byte/word paths do."
+        ]
+      },
+      "date": "2026-12-12",
+      "verifie": true,
+      "validation": "8 tests / 672 executions natives TMU/Holly, RTE, remappage UTLB, P4/MMU/timers, noirq et FMOV, O0/O2. Ancien defaut et mutations detectes. Deux essais SR2240s propres apres lot correctif."
+    },
+    {
+      "id": "dc-guard-local-page-scratch",
+      "console": "DC",
+      "jeux": [
+        "Sega Rally 2"
+      ],
+      "titre": "Recherches MMU repetees pendant une seule preuve de code",
+      "symptome": "FPS bas en course ; chaque petit segment de preuve recommencait la recherche MMU pour la meme page.",
+      "cause": "La preuve compare tous les octets, souvent par segments de deux octets, mais retraduisait les memes pages de son instantane CPU.",
+      "correctif": "Memo temporaire de traductions brutes reussies pour une seule preuve ; aucune comparaison d octets memorisee, aucun resultat du walker memorise. Invalidation avant walker, URC du shadow identique.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/emission_identity.py",
+        "motifs": [
+          "PHANTOM_GUARD_LOCAL_PAGES_DISABLE",
+          "memory->page_valid=0;"
+        ]
+      },
+      "date": "2026-12-12",
+      "verifie": true,
+      "fluidite_complete_verifiee": false,
+      "validation": "9 groupes natifs en modes ON/OFF du meme EXE, mutations et regressions de gardes passent. SR2:2runs240s propres. Course HUD~26-40s, meme EXE:14.998FPS ON /10.218FPS OFF, +46.8%; fenetre decalee de0.25s jeu. Voir work/reprise-20261205/performance-20261212/comparaison-native-rts-irq-cache.json. FPS encore bas."
     }
   ]
 }

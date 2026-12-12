@@ -186,7 +186,8 @@ def moteur_empreinte() -> str:
                       for p in racine.rglob('*')
                       if p.is_file() and (p.suffix in ('.c', '.h') or p.name == 'CMakeLists.txt'))
     fichiers += [LAB / name for name in TRANSLATOR_SOURCES]
-    fichiers += [LAB / 'apprentissage.py', LAB / 'sofdec_cinema.py', LAB / 'grandia_cinema.py']
+    fichiers += [LAB / 'apprentissage.py', LAB / 'wince_loaded_modules.py',
+                 LAB / 'sofdec_cinema.py', LAB / 'grandia_cinema.py']
     for p in fichiers:
         h.update(p.relative_to(LAB).as_posix().encode('utf-8') + b'\0')
         h.update(p.read_bytes().replace(b'\r\n', b'\n'))
@@ -244,7 +245,7 @@ def build_learned(image: Path, boot: bytes, boot_path: Path, info: dict, work: P
     log('Routine d’interruption Sega reconnue sur le disque.' if irq else
         'Routine d’interruption Sega absente : le moteur utilisera celle que le jeu installe.')
     learned=learn.Learned(learn.cache_root(info['boot_sha1']))
-    played=learned.merge_sessions(0x8c010000+len(boot))
+    played=learned.merge_sessions(0x8c010000+len(boot),boot_code=boot)
     if played: log(f'{played} point(s) d’entrée découvert(s) pendant tes parties.')
     repris=reprendre_apprentissage_des_jeux(learned,info['boot_sha1'],log)
     from bootstrap_copies import seed_copied_boot
@@ -259,9 +260,10 @@ def build_learned(image: Path, boot: bytes, boot_path: Path, info: dict, work: P
     game=work/'game'; build_dir=work/'build'; main_cache=work/'principal'
     # --stable-files : entre deux essais, seuls les fichiers C changés sont recompilés.
     options=list(LEARNING_OPTIONS)
-    def recompile(binary, src, inc, base, entries):
+    def recompile(binary, src, inc, base, entries, *, runtime_pc_literals=False):
         run_command([sys.executable,LAB/'dcrecomp/tools/static_recompile.py',binary,src,inc,
-                     '--base',hex(base),'--entries',entries,*options],env=env)
+                     '--base',hex(base),'--entries',entries,*options,
+                     *(['--runtime-pc-literals'] if runtime_pc_literals else [])],env=env)
     configured=False
     exe=build_dir/'pal_probe.exe'
     # A kept work folder must not reuse code from an older translator.
@@ -326,7 +328,7 @@ def build_learned(image: Path, boot: bytes, boot_path: Path, info: dict, work: P
         log(f'Apprentissage : essai {attempt+1} du jeu en arrière-plan (environ 1 min 30)…')
         run_dir=work/f'essai-{attempt+1}'
         learn.learning_run(exe,runtime_boot_path or boot_path,image,run_dir,rythme=rythme)
-        new=learned.merge_run(run_dir,boot_end)
+        new=learned.merge_run(run_dir,boot_end,boot_code=boot)
         if new: new+=archive_siblings(learned,image,log)
         learned.save()
         if not new:
@@ -373,16 +375,17 @@ def wire_learned(learned, work, game, env, boot, log):
     with no hand-written profile, so no disc is left out of the learning.
     """
     import apprentissage as learn
-    played = learned.merge_sessions(0x8c010000 + len(boot))
+    played = learned.merge_sessions(0x8c010000 + len(boot),boot_code=boot)
     if played:
         log(f'{played} point(s) d’entrée découvert(s) pendant tes parties.')
     if learned.blocks or learned.main:
         log(f'Reprise de ce qui a été appris sur ce disque : {len(learned.blocks)} bloc(s) de code, '
             f'{len(learned.main)} entrée(s) du programme principal.')
     translator = _translator_stamp()
-    def recompile(binary, src, inc, base, entries):
+    def recompile(binary, src, inc, base, entries, *, runtime_pc_literals=False):
         run_command([sys.executable, LAB/'dcrecomp/tools/static_recompile.py', str(binary), str(src), str(inc),
-                     '--base', hex(base), '--entries', str(entries), *LEARNING_OPTIONS], env=env)
+                     '--base', hex(base), '--entries', str(entries), *LEARNING_OPTIONS,
+                     *(['--runtime-pc-literals'] if runtime_pc_literals else [])], env=env)
     table = []
     if learned.blocks:
         log(f'Traduction de {len(learned.blocks)} bloc(s) de code chargé(s) par le jeu…')
@@ -538,7 +541,7 @@ def build(image: Path, destination: Path, log=print) -> Path:
                 log(f'Apprentissage : essai {attempt+1} du jeu en arrière-plan (environ 1 min 30)…')
                 run_dir=work/f'essai-{attempt+1}'
                 learn.learning_run(exe,boot_path,image,run_dir)
-                new=learned.merge_run(run_dir,boot_end)
+                new=learned.merge_run(run_dir,boot_end,boot_code=layout.code)
                 learned.save()
                 if not new:
                     log('Aucun nouveau code découvert : apprentissage terminé.'); break

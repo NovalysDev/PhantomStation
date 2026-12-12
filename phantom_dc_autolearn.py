@@ -133,13 +133,49 @@ def _snapshot_profile(learned, destination):
     learned.save()
 
 
-def _check_snapshot(folder):
+def _proof_files(folder):
+    """Only complete, replayed WinCE proofs referenced by this profile."""
+    profile=folder/'profil.json'
+    if not profile.is_file(): return []
+    data=json.loads(profile.read_text(encoding='utf-8'))
+    if not isinstance(data,dict): raise ValueError('Profil d’apprentissage invalide.')
+    _learn_module()
+    import wince_loaded_modules as wince
+    refs=data.get('wince_proofs',[])
+    if (not isinstance(refs,list) or len(refs)>wince.MAX_PROOFS or
+            any(not isinstance(x,str) or not re.fullmatch(r'[0-9a-f]{64}',x) for x in refs)):
+        raise ValueError('Provenance Windows CE invalide.')
+    # Check before replay: even a correctly named file must stay in this root.
+    for item in folder.iterdir():
+        if item.name.startswith(('wince-proof-','wince-chunk-')) and (
+                item.is_symlink() or not item.is_file() or getattr(item.lstat(),'st_file_attributes',0)&0x400):
+            raise ValueError('Fichier de provenance Windows CE invalide.')
+    valid=wince.load_proofs(folder,refs)
+    if set(valid)!=set(refs): raise ValueError('Preuve Windows CE incomplète ou modifiée.')
+    return [path for path,_name in wince.proof_files(folder,refs)]
+
+
+def _check_snapshot(folder, *, validate_proofs=True):
     if not folder.is_dir() or folder.is_symlink() or getattr(folder.lstat(), 'st_file_attributes', 0) & 0x400:
         raise ValueError('Dossier du moteur d’essai invalide.')
     for item in folder.iterdir():
         if (item.is_symlink() or not item.is_file() or getattr(item.lstat(), 'st_file_attributes', 0) & 0x400 or
-            not (item.name in ('profil.json', 'metadata.json') or re.fullmatch(r'bloc-[0-9a-f]{12}\.bin', item.name))):
+            not (item.name in ('profil.json', 'metadata.json') or re.fullmatch(r'bloc-[0-9a-f]{12}\.bin', item.name)
+                 or re.fullmatch(r'wince-(?:proof-[0-9a-f]{64}\.json|chunk-[0-9a-f]{64}\.bin)',item.name))):
             raise ValueError('Contenu inattendu dans le dossier d’apprentissage.')
+    if validate_proofs:
+        expected={path.name for path in _proof_files(folder)}
+        actual={p.name for p in folder.iterdir() if p.name.startswith(('wince-proof-','wince-chunk-'))}
+        if actual!=expected: raise ValueError('Provenance Windows CE non référencée.')
+
+
+def _copy_learning_files(source, destination):
+    dependencies=_proof_files(source)
+    files=[p for p in source.iterdir() if p.name=='profil.json' or re.fullmatch(r'bloc-[0-9a-f]{12}\.bin',p.name)]
+    for item in files+dependencies:
+        if item.is_symlink() or not item.is_file() or getattr(item.lstat(),'st_file_attributes',0)&0x400:
+            raise ValueError('Bloc d’apprentissage invalide.')
+        shutil.copy2(item,destination/item.name)
 
 
 def _snapshot_digest(folder):
@@ -156,7 +192,7 @@ def _remove_snapshot(folder):
     resolved = folder.resolve(strict=True)
     if resolved.parent != parent or not re.fullmatch(r'[0-9a-f]{32}', resolved.name):
         raise ValueError('Suppression du candidat refusée.')
-    _check_snapshot(resolved)
+    _check_snapshot(resolved,validate_proofs=False)
     for item in resolved.iterdir(): item.unlink()
     resolved.rmdir()
 
@@ -261,11 +297,13 @@ def prepare(game, builder=None, smoke=None, siblings=None):
         boot_id = _boot_id(boot)
         source = _local() / 'Dreamcast-apprentissage' / boot_id
         learn = _learn_module()
+        from wince_boot import split_boot
+        boot_code=split_boot(boot.read_bytes()).code
         if game.get('path'): _reprendre_apprentissage(learn, game, source, boot_id)
         before, merged = learn.Learned(source), learn.Learned(source)
         for session in sorted(source.glob('partie-*')):
             if session.is_dir() and not session.is_symlink():
-                merged.merge_run(session, 0x8c010000 + boot.stat().st_size)
+                merged.merge_run(session, 0x8c010000 + len(boot_code),boot_code=boot_code)
         # Un programme appris en jouant (un boss) amène ses voisins de la même
         # archive du disque : ils sont préparés ensemble, sans attendre de les
         # avoir tous atteints, une partie à chaque fois.
@@ -358,10 +396,7 @@ def prepare(game, builder=None, smoke=None, siblings=None):
             snapshot = sandbox_local / 'PhantomStation/Dreamcast-apprentissage' / boot_id
             state.parent.mkdir(parents=True, exist_ok=True)
             stage.mkdir(exist_ok=False)
-            for item in snapshot.iterdir():
-                if item.name == 'profil.json' or re.fullmatch(r'bloc-[0-9a-f]{12}\.bin', item.name):
-                    if item.is_symlink() or not item.is_file(): raise ValueError('Bloc d’apprentissage invalide.')
-                    shutil.copy2(item, stage / item.name)
+            _copy_learning_files(snapshot,stage)
             metadata = {'version': 1, 'id': _identity(game), 'disque': boot_id, 'original': original_hash,
                         'base': base_hash, 'candidat': candidate_hash, 'empreinte': fingerprint,
                         'profil': _snapshot_digest(stage), 'moteur': moteur or _moteur_actuel() or ''}
@@ -397,7 +432,7 @@ def prepare(game, builder=None, smoke=None, siblings=None):
                 if resolved != folder or resolved.parent != scratch_root: raise ValueError('Nettoyage temporaire refusé.')
                 shutil.rmtree(resolved)
             if stage.exists():
-                _check_snapshot(stage)
+                _check_snapshot(stage,validate_proofs=False)
                 for item in stage.iterdir(): item.unlink()
                 stage.rmdir()
 
@@ -434,6 +469,22 @@ def _merge_confirmed_profile(game, state, boot_id):
     prior = path.read_bytes() if path.exists() else None
     old = json.loads(prior) if prior is not None else {'principal': [], 'blocs': []}
     incoming = json.loads((state / 'profil.json').read_text(encoding='utf-8'))
+    # Copy only replayed dependencies before publishing the profile that names
+    # them. Concurrent/later discoveries keep their own valid proof references.
+    _proof_files(actual)
+    dependencies=_proof_files(state)
+    references=sorted(set(old.get('wince_proofs',[]))|set(incoming.get('wince_proofs',[])))
+    import wince_loaded_modules as wince
+    if len(references)>wince.MAX_PROOFS:
+        raise ValueError('Trop de preuves Windows CE : le profil précédent est conservé.')
+    for source in dependencies:
+        target=actual/source.name
+        if target.exists():
+            if target.is_symlink() or getattr(target.lstat(),'st_file_attributes',0)&0x400 or _sha(target)!=_sha(source):
+                raise ValueError('Conflit entre preuves Windows CE enregistrées.')
+        else:
+            with source.open('rb') as src,target.open('xb') as dst: shutil.copyfileobj(src,dst,1024*1024)
+    if references: old['wince_proofs']=references
     if not isinstance(old.get('principal'), list) or not isinstance(old.get('blocs'), list):
         raise ValueError('Profil d’apprentissage invalide.')
     old['principal'] = sorted(set(old['principal']) | set(incoming['principal']))
@@ -449,7 +500,7 @@ def _merge_confirmed_profile(game, state, boot_id):
             with source.open('rb') as src, target.open('xb') as dst: shutil.copyfileobj(src, dst, 1024*1024)
         previous = by_name.get(name)
         if previous:
-            if any(previous.get(k) != entry.get(k) for k in ('base', 'taille', 'source')):
+            if any(previous.get(k) != entry.get(k) for k in ('base', 'taille', 'source', 'virtuel')):
                 raise ValueError('Conflit dans le profil d’apprentissage.')
             previous['cibles'] = sorted(set(previous['cibles']) | set(entry['cibles']))
         else:

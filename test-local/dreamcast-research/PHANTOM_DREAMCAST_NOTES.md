@@ -16,7 +16,7 @@ It reads the user's Crazy Taxi Europe CHD and translates that game's SH-4 boot e
 
 ## Verify
 
-Run from `C:\Users\OZ\Documents\Claude\PS1-Recomp-VF` with the local toolchain in PATH:
+Run from `the repository root` with the local toolchain in PATH:
 
 ```
 python -m unittest discover -s test-local/dreamcast-research -p test_recompiler_slots.py -v
@@ -1281,3 +1281,330 @@ MMU supplémentaire n'est établie. Les cycles sont arrêtés pour publier le lo
 de correctifs validés avec cette limite explicite ; aucun jeu personnel remplacé.
 Trois anciens EXE privés ont été supprimés (1,70 Go) après contrôle des chemins
 et processus ; journaux, captures, profils et cache de compilation actif gardés.
+
+
+### Reprise du 5 décembre : corriger SR2 avant toute nouvelle publication
+
+La publication des sources du 4 décembre ne validait pas la jouabilité de SR2.
+Le propriétaire demande de poursuivre sa correction ; toute nouvelle publication
+est suspendue pendant cette reprise. Les travaux restent dans le dossier IA du
+Bureau, avec le cache SR2 existant, sans remplacer les jeux ou sauvegardes personnels.
+
+- Les nouvelles captures ne révélaient pas toujours de nouveaux modules : le même
+  code Windows CE était chargé à différentes adresses virtuelles. Les littéraux
+  PC-relatifs de ces blocs sont maintenant lus à l'exécution, y compris les
+  pointeurs virtuels de DLL. L'option explicite `--runtime-pc-literals` reste
+  réservée aux blocs virtuels ; les autres blocs gardent leur fonctionnement.
+- Le nouveau choix de DLL à une autre adresse utilise un préfixe comme index,
+  puis revérifie toute la preuve V3, la traduction MMU et l'alignement. Le préfixe
+  seul n'autorise jamais l'exécution et aucun succès de garde n'est mémorisé.
+- La suite de cette première correction passe 462 tests, sans échec, avec cinq
+  tests ignorés faute de fichiers de jeu configurés. Empreinte `b938924c3f9be810befb029579d61c02b5ba5f56acd92e359cedc8968aaac244`.
+  Un essai réel échoue néanmoins après 17,356 s à `01AC23EE`, avant toute image
+  ou commande : ces tests ne prouvent donc pas que le jeu est jouable.
+- Cette nouvelle erreur est un mauvais choix de prologue : cinq sauvegardes
+  identiques ont été exécutées avant une continuation différente. Le vrai corps
+  est déjà appris dans `bloc-81f266645931.bin`, à `8CA853E4`. Il ne manque pas
+  d'apprentissage pour ce passage. La preuve réelle couvre 347 instructions,
+  73 gardes et 766 octets, sans divergence.
+- La politique `checked-continuation-and-dispatch-call-v2` ferme désormais les
+  continuations directes avant de sélectionner un préfixe. Les vrais appels
+  BSR/JSR gardent leur contrôle séparé. Les anciennes métadonnées sont invalidées,
+  y compris dans le cache des blocs appris. Quatre régressions natives à O0/O2
+  prouvent le rejet sans modifier la pile, l'exécution du bon épilogue et le
+  refus d'un corps modifié ; sept formes de branches ont aussi été revues.
+- Reconstruction de l'empreinte `f0d2d8e04e447dc04110d3628f5c8b377128be4b87391b07237b9122384ebbe6`
+  terminée en 538,511 s, avec seulement quatre cibles natives modifiées, sans
+  boucle d'apprentissage ni copie supplémentaire du gros EXE. Les 83 blocs
+  et toutes leurs anciennes cibles sont préservés.
+- La suite complète de cette étape exécute 466 tests : deux échecs de sous-tests
+  dans la même ancienne assertion qui attendait une liste de dépendances vide,
+  aucune erreur et cinq tests ignorés. Cette attente a été corrigée pour vérifier
+  explicitement la dépendance vers la feuille suivante ; les sept tests du module
+  repassent ensuite. Le rapport complet échoué reste conservé et ne doit pas être
+  présenté comme une suite complète réussie.
+- Le nouvel essai visible échoue après 2,134 s, sans menu ni commande : premier
+  appel `0001FEB0`, puis `01BD102C`, enfin un défaut MMU secondaire. Pour le premier,
+  le BOOT est identique sur 225 gardes / 1 254 octets mais manque trois wrappers
+  `8C063E42`, `8C063E52`, `8C063F96`. Les tables et les nouvelles entrées modifient
+  le parcours des delay slots après le scan initial des branches. La correction
+  en cours expose les continuations directes du C réellement émis par un point
+  fixe, sans redécouper les fonctions ni assouplir les gardes. L'export refuse
+  désormais une continuation vers une instruction déjà émise sans entrée publique.
+- Pour `01BD102C`, la capture entière de 12 Kio est identique au bloc déjà connu
+  `ffdf4d347f54`. Une seule cible `8CC3002C` lui est ajoutée : 83 blocs inchangés,
+  13 960 anciennes cibles préservées, 13 961 au total. La preuve couvre 190 octets
+  jusqu'au vrai RTS ; réimport sans ajout et trois entrées altérées refusées.
+  Aucun doublon du module n'a été ajouté. Profil privé uniquement.
+- Empreinte suivante `058822f74c106451f2ee6b06a6c86e67a45bedc684a964933d367e1422b01ef6` :
+  suite complète réussie (473 tests, zéro échec/erreur, cinq ignorés), reconstruction
+  SR2 en 685,885 s pour 47 cibles natives modifiées. L'essai visible dure 196,639 s :
+  animation 3D réelle, deux voitures, Start reçu par le jeu (FFF7), gâchette droite
+  à 255, sortie audio non nulle. Fermeture par la croix, code 0 et SDL shutdown,
+  sans arrêt forcé ni changement des fichiers protégés. Cela reste une intro,
+  sans validation des menus ou d'une course.
+- Après Start, `01A51424` et `01A515BC` sont refusés. Les corps sont déjà compilés,
+  mais leurs JMP/BRAF proposent tous les points intermédiaires comme bras locaux,
+  y compris des pools de pointeurs déplacés. La garde et le C sont donc modifiés
+  ensemble : relais terminal contrôlé vers la seule destination runtime, puis
+  preuve propre à cette destination. Les continuations directes restent fermées,
+  le mode non gardé et les vrais appels JSR/BSRF sont conservés. Les deux modules
+  réels passent ensuite leurs preuves (118 et 36 octets) ; les douze bras utiles
+  sont publics. Aucun nouvel import de code n'est nécessaire. Sept tests C natifs
+  O0/O2 couvrent aussi les slots, contextes, mutations et une pile bornée ; huit
+  tests d'entrées et des mutations privées complètent le contrôle.
+- Option d'essai `DCRECOMP_TEST_STOP_ON_UNRESOLVED=1` : capture du premier défaut,
+  puis exit(1) sans faux retour invité ; captures fermées et mémoire conservée par
+  atexit. Douze processus natifs et 34 régressions ciblées passent. Le protocole
+  d'observation active désormais cette option et exige un manifeste liant les
+  hashes des sources, de l'EXE et du profil, pour refuser une ancienne construction.
+- Nouvelle validation/reconstruction en cours sur
+  `314aa1ee06e2d969e2e3d27f079c2cb83040c8daae2779be5b4e96f9e83c17ea`.
+  Sources DC figées pendant ces opérations. Un ancien EXE privé b938 de
+  691 556 352 octets a été supprimé après contrôle exact de son chemin, SHA et
+  absence de processus ; journaux/captures et cache actif conservés.
+- Lanceur : anciens correctifs/candidats facultatifs invalides ne bloquent plus
+  le moteur intégré préparé et vérifié par SHA lié à son chemin exact. Corrections
+  valides conservées, marqueurs du joueur inchangés. Six tests C# / vingt cas natifs
+  passent, avec revue et relance indépendantes ; trois sous-cas de liens ignorés
+  faute de privilège Windows. Le vrai WAV explicite reste embarqué avec son
+  interrupteur. Aucun jeu personnel ou cache réel AppData/Documents n'est modifié.
+- Preuves : `work/reprise-20261205/candidat-manuel.json`,
+  `closure-real-proof/result.json`, `continuation-contract-review.json`,
+  `construction-fermetures.json` et `validation-continuations/verification-dreamcast.json`.
+  État détaillé de reprise : `work/reprise-20261205/etat-reprise.json`.
+  Il faut encore observer les menus, une vraie course et la réponse aux commandes
+  avant d'annoncer SR2 corrigé. `gameplay_verified` reste faux.
+
+### Reprise du 5 décembre : textures BUMP et validation après Start
+
+- Suite CPU/traducteur de la source `314aa1ee` : 483 tests, aucun échec ni
+  erreur, 5 ignorés. Le profil passe ensuite à 85 blocs et 14 913 cibles :
+  imports stricts de callbacks/modules observés, anciennes connaissances
+  intégralement conservées. Voir `callbacks-batch/applied.json` et
+  `callbacks-module-01979300/applied.json` sous `work/reprise-20261205`.
+- Cause graphique confirmée sur le vrai essai SR2 : les polygones du logo
+  utilisent le format PowerVR BUMP (TCW `2008A010`/`2008E010`). Le décodeur
+  refusait ce format et le TA perdait les coefficients de luminosité offset.
+  Le décodeur conserve maintenant les 16 bits des angles, le TA transmet les
+  coefficients, et le shader calcule la luminosité. L'alpha des autres formats
+  garde son comportement précédent. Les coefficients BUMP sont ceux du dernier
+  sommet du triangle, même si les couleurs de base sont interpolées.
+  Référence : [System Architecture, §3.4.7.3, p.118](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=118).
+- Test de pixels sur le vrai pipeline TA/décodeur/OpenGL : huit échecs avant
+  correction. Une revue trouve aussi l'interpolation erronée des coefficients
+  (11 obtenu au lieu de 51). Après correction, 14 cas passent : angles, Q,
+  saturation, ignore-alpha, UV32/UV16, couleurs flottantes, dernier sommet,
+  sprite et témoins ARGB4444/RGB565. Le test du décodeur vérifie les 65 536
+  valeurs, les dispositions twiddled/VQ et l'invalidation du cache. L'ancien
+  test TA passe aussi. Rapports `pvr2-bump-*.log` et `guard-recovery/bump-review.json`.
+- Construction SR2 uniquement : 24 cibles natives, puis mise à jour du seul
+  rendu (4 cibles, sans retraduction du jeu). Source finale
+  `e9720aad76715354bfcaf70625805fe1bfb66ea1fd24b1144aaf0edd954f1b59`,
+  EXE `eed16bf8fe7b3303aeda2509c26bfdef1b36cb04997fbac191994bb0e64ea18d`.
+  La sonde de disponibilité `--test-runtime` passe (ce n'est pas une validation
+  de compatibilité du jeu). Aucun disque recopié.
+- Essai réel `course-bump.json` : Start et A reçus par le jeu, logo en relief
+  visible à la place du noir. L'ancien callback `01979300` est franchi, puis
+  premier arrêt sur `01AA102C` : variante de module de 8 Kio dont deux octets
+  d'instructions diffèrent des candidats déjà connus. Les gardes refusent
+  correctement ces candidats ; import strict en préparation. Menus et vraie
+  course toujours **non validés**. Aucun paquet personnel modifié et aucune
+  nouvelle publication autorisée par cet état d'essai.
+
+### Reprise du 6 au 10 décembre : menus visibles, attente sonore isolée
+
+- Cause de l'absence des voitures et des textes : les Store Queues écrivaient
+  correctement vers les miroirs RAM `0EF13000` / `0EF33000`, mais les accès
+  mémoire du moteur ne reconnaissaient que `0Cxxxxxx`. Les six accès 8/16/32
+  acceptent maintenant toute Area3 et appliquent le masque de RAM réel avec
+  contrôle des bornes. MMU et QACR sont conservés. Référence Sega :
+  [System Architecture, p.17](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=17).
+  Seize cas / 2 112 assertions et les régressions MMU passent. Les vrais écrans
+  SELECT GAME, SELECT CAR, SELECT TRANSMISSION et NAME ENTRY sont visibles.
+- C2DMA : SAR2 progresse, DMATCR2 revient à zéro et CHCR2.TE est levé après le
+  transfert. C2DSTAT conserve son traitement propre aux chemins TA/YUV et
+  texture directe. Le test permanent couvre 266 assertions, dont la chaîne
+  TLB → PREF → miroir RAM → paquet TA non nul et identique.
+- Le callback mselect `0197B2F8` puis 212 autres débuts de fonction autorisés
+  par sa vraie table `.pdata` ont été prouvés et ajoutés au profil privé.
+  Le seul jeu reconstruit est SR2 ; profil 90 blocs / 15 785 cibles / 148
+  entrées principales, EXE `da1ae7324f0c4223c890eaa65e4f47ce5ff013fff3aa5165bb5166cc3c832189`.
+  Essais : `course-pdata-20261206`, `gel-nom-20261206`, `gel-son-20261206`.
+- Nouvel arrêt après validation du nom : le jeu attend la fin d'un arrêt de
+  buffer DSOUND. Les callbacks et les tâches sonores continuent à s'exécuter ;
+  aucune preuve ne justifie de modifier EventModify ou de fabriquer une IRQ.
+  Les deux voix de streaming ont été arrêtées à 735 échantillons, et l'anneau
+  des notifications de progression est vide. Voir
+  `work/reprise-20261205/confirmation-stop-20261210.json`.
+- Cause sonore reproduite avec la véritable routine ARM du pilote : ses deux
+  attentes utilisent 16 tours, beaucoup plus courts qu'un bloc de mixage de
+  735 échantillons. Sans progression du mixer pendant l'exécution ARM : voix
+  coupée et statut zéro. Avec progression synchronisée : trois échantillons
+  réels produits, position 100 → 103, aucune coupure. Correction de l'horloge
+  et de la réserve PCM en préparation ; cette reproduction seule ne valide
+  pas encore une course.
+- Correctif de fermeture sans nouvelle image : service limité à SDL_QUIT sur
+  le fil Windows propriétaire de la fenêtre, avant la garde audio. Les autres
+  événements restent en file ; fermeture VMU/SDL et atexit RAM conservés.
+  Onze tests natifs passent et cinq mutations sont détectées. La croix doit
+  encore être vérifiée sur l'essai réel après reconstruction.
+- Collecte `.pdata` intégrée avec la feature explicite `sh4-pdata-v1` ; les
+  anciennes preuves compactes restent rejouées en mode exports/init. Tables
+  invalides refusées sans perdre ces anciennes sources ; gardes et confiance
+  disque inchangées. Revue indépendante : 125 tests réussis, anciennes et
+  nouvelles preuves réelles de 30 modules rejouées. Le lot complémentaire
+  proposé (+493 cibles / un bloc de 1 700 octets) exige encore la preuve de
+  toutes ses gardes natives avant application.
+- Aucune nouvelle publication, aucun paquet personnel ou sauvegarde modifié.
+  `gameplay_verified` reste faux jusqu'à une vraie course et ses commandes.
+
+### Reprise du 11 décembre : programme principal et contexte FPU
+
+- L'horloge AICA synchronisée et la réserve PCM sont intégrées. Les essais
+  réels `course-horloge-20261211` et `course-programme-complet-20261211`
+  franchissent l'ancienne attente DSOUND après NAME ENTRY. Ce passage ne
+  constitue pas une validation de course.
+- Le programme principal chargé est identifié par le vrai PROCESS WinCE et
+  sa table `.pdata` (feature `sh4-process-pdata-v1`). Les 2 366 fonctions
+  typées sont comparées au CODE du véritable RALLY2.EXE lu dans le disque.
+  Le bloc principal auparavant tronqué est complété par 6 640 octets
+  identiques au disque ; anciennes données et cibles restent conservées.
+  Preuves privées : `main-pdata-20261211` et `course-callbacks-20261211`.
+- Le dernier arrêt normal est une destination interne de switch, `0004725C`,
+  et non un nouveau début de fonction. Huit tables indexées ont été bornées
+  par leurs véritables comparaisons et comparées à la RAM et au disque. Dix
+  destinations natives manquantes sont ajoutées, avec leurs gardes complètes.
+  Profil privé : 91 blocs, 17 032 cibles, 164 entrées principales ; aucune
+  baisse des gardes ou de l'autorité disque. Voir `main-switches-20261211`.
+- La voiture présente encore des surfaces noires. Le shader omettait la
+  couleur offset ordinaire et ignorait le choix flat/Gouraud du polygone.
+  Onze nouveaux cas de pixels couvrent ces deux comportements ; neuf
+  échouaient auparavant. Après correction, les 25 cas du pipeline réel
+  TA/décodeur/OpenGL passent, dont les 14 témoins BUMP/alpha précédents.
+  Le lien avec chaque surface noire de SR2 reste à vérifier en jeu.
+- Des essais plus lents s'arrêtent aussi sur une lecture nulle pendant la
+  sélection de voiture. Le noyau conserve un FPSCR scalaire pour la tâche,
+  mais son propriétaire FPU reste nul. Le traducteur ne testait jamais SR.FD,
+  donc les exceptions lazy-FPU du noyau n'étaient pas exécutées. Le contrôle
+  est ajouté avant toute instruction FPU et avant LDS/STS FPUL/FPSCR :
+  EXPEVT 800 hors slot, 820 dans un slot, VBR+100, reprise exacte contrôlée.
+  Le noyau conserve la responsabilité de restaurer les registres ; aucun
+  FPSCR n'est forcé dans le moteur. Référence :
+  [Renesas SH-4 Software Manual, §5.6.2(11–12)](https://www.renesas.com/en/document/mas/sh-4-software-manual?language=en#page=131).
+  Les 48 cas natifs synthétiques O0/O2 et huit cas TMU/Holly passent. En
+  mode WinCE, les interruptions conservent l'état FPU et le FD laissés par
+  le noyau ; les témoins du mode historique restent inchangés.
+- Deux défauts associés sont aussi reproduits puis corrigés avant la
+  reconstruction finale : un poll matériel au milieu d'un FMOV pouvait
+  modifier son propriétaire FPU avant la validation des registres, et LDS
+  FPSCR ne changeait pas la banque FR/XF. Les nouveaux transferts mémoires
+  préparent leurs valeurs dans le cadre local, recontrôlent FD après les
+  défauts MMU, valident FR et l'adresse, puis livrent l'interruption différée.
+  Aucun verrou global ne reste levé pendant une suspension de fibre. Un
+  helper commun applique le changement de banque lors de LDS(.L) et FRCHG.
+  Trente-deux cas natifs O0/O2 couvrent aussi un vrai changement de fibre
+  Windows dans le gestionnaire MMU. La lecture RAM réelle est contrôlée
+  séparément pour sa livraison normale ou différée d'interruption.
+  La première préparation de reconstruction a été arrêtée avant compilation
+  native pour regrouper ces correctifs. La course et la voiture restent à
+  qualifier sur le programme finalement construit.
+- Aucun nouveau paquet, push GitHub ou message public à ce stade. Les sons
+  de démarrage et leur interrupteur sont conservés. Travail sous Dossier IA,
+  sans copie du disque et sans modification des jeux/sauvegardes personnels.
+
+### Vérification native du 11 décembre : carrosserie rétablie
+
+- La cause restante des trous noirs est reproduite avec les vrais triangles
+  et la mémoire vidéo du jeu : le tri par matériau laisse les faces opaques
+  éloignées recouvrir celles de devant dans la liste des transparents.
+  Une prépasse de profondeur limitée aux triangles réellement opaques
+  (RGB565, modulation RGBA, mélange alpha standard, trois alphas à 1,
+  aucun volume/ombre/accumulateur) corrige le recouvrement. Le tri existant
+  des vrais transparents est conservé. Neuf contrôles pixels supplémentaires
+  passent, ainsi que les 25 témoins BUMP, alpha, offset et Gouraud.
+- Le programme `0c5aec25e338efedf1352f83cffb222197d6f16ebd45f7a11d64d8a2335b277d`
+  a été observé en sélection et en transmission : carrosserie et autocollants
+  de la Peugeot 206 visibles sous plusieurs angles. La preuve native est
+  `work/reprise-20261205/course-voiture-mmu-20261211/voiture-selection-corrigee.png`.
+  Les deux essais n'ont ni erreur fatale ni cible native manquante. La course
+  atteint 171 km/h ; fermeture manuelle par la croix pendant la course,
+  sortie 0 et arrêt SDL propre, sans arrêt forcé.
+- Les FPS restent en cours de correction. Le premier raffinement SIMD des
+  pages 4 Kio passe les tests fonctionnels, mais sa seconde boucle ralentit
+  les appels mémoire réellement relevés. Il ne faut pas présenter son
+  benchmark synthétique favorable comme un gain de FPS. Les variantes sont
+  comparées avec 196 contextes MMU du jeu, puis devront être revérifiées dans
+  le programme reconstruit. Les gardes natives complètes restent conservées.
+- Le raffinement retenu est ensuite séparé du chemin simple et déroule ses
+  seize groupes à indices constants ; les groupes à un seul candidat sont
+  également filtrés. Aucun résultat de traduction n'est mis en cache et
+  chaque survivant passe encore les vérifications complètes de taille,
+  ASID, partage, droits et double correspondance. Les 435 200 comparaisons
+  différentielles O0/O2/scalaires et les témoins de mutation passent. Les
+  32 tests MMU/FPU/mémoire et les 36 tests des gardes passent après mise à
+  jour de leurs extractions du helper réel et d'une dépendance de fixture.
+- Construction incrémentale `96908c9c2f83a9d349c9c37bb2420e4d268c71656120cb10c543e85b97baa2ee`,
+  programme `cc5c3b8f06c6e2e056616ef612a1f07675d4a924b07a69e1ff72c8baf83c13f7` :
+  quatre minutes natives, sortie 0, aucune erreur fatale ni cible manquante,
+  sources/profil/disque inchangés. Sur une phase de course proche, le débit
+  passe de 8,30 à 9,67 images rendues/s (+16,5 %), et la médiane des images
+  lentes de 119 à 99 ms. Les trajectoires et les instants HUD diffèrent
+  légèrement : le gain est indicatif, la fluidité reste basse. Voir
+  `performance-20261211/comparaison-native-fps.json`. Les variantes privées
+  supplémentaires n'apportent pas de gain global établi ; elles ne sont pas
+  intégrées. Aucun autre jeu recompilé, aucune nouvelle publication.
+
+
+### Reprise du 12 décembre : FPS et reprise après interruption
+
+- La vérification complète du code conserve toutes les comparaisons d’octets.
+  Un cache de traduction de pages de 1 Kio est limité à une seule vérification,
+  dans un instantané du CPU. Les résultats du walker et les échecs ne sont pas
+  mémorisés ; un appel au walker invalide les traductions locales. Le compteur
+  URC du CPU temporaire conserve les mêmes avances que les recherches originales.
+- Les essais plus rapides ont révélé un plantage noyau : retour sur un ancien
+  PC d’épilogue, puis écriture à `0x14`. RTS mémorise désormais PR avant son
+  instruction de délai, puis publie cette destination dans PC après le délai.
+  Les instructions qui changent PR dans le délai restent correctement gérées.
+- READ32 pouvait traduire l’adresse, livrer une interruption qui change l’UTLB,
+  puis lire l’ancienne adresse physique. La traduction suit maintenant le point
+  de livraison de l’interruption, comme les lectures de 8 et 16 bits. Les accès
+  flottants différés et les accès P4 conservent leurs règles propres.
+- Validation ciblée : 65 tests de gardes/MMU/FPU/RTS, 86 tests de continuations
+  et 8 tests d’ordre READ32 réussis. Les preuves natives comprennent les slots
+  qui modifient PR et 672 exécutions READ32/interruption/UTLB à O0/O2.
+- Moteur `3dc30d...`, exécutable `40514c8d...` : deux essais de 240 s avec son et
+  rendu réels terminent avec code 0 et arrêt SDL propre, cache local activé puis
+  désactivé dans le même exécutable. Aucun défaut fatal, appel inconnu ou erreur
+  de continuation. Sources, profil privé, disque original et sauvegardes protégés.
+- Sur une portion comparable du même circuit (HUD ~26–40 s), environ 15,0 FPS
+  avec le cache contre 10,2 sans, soit +46,8 %. Le décalage entre les fenêtres
+  est de 0,25 seconde de jeu ; une deuxième fenêtre donne +47,6 %. Comparaison
+  avec l’ancien moteur stable : ~10,8 vers ~15,0 FPS. Les moyennes cumulées des
+  menus ne servent pas à ces mesures. La fluidité reste basse.
+- Une pause de rendu de 7,9 s apparaît après la fin de course ; CPU, IRQ et ARM7
+  continuent et le rendu reprend. Ce n’est pas le plantage précédent. Sa cause
+  précise reste à étudier avant de la déclarer corrigée.
+- O2 est retenu uniquement pour les deux tables d’identité. Deux commandes C
+  sur 592 changées ; les routines traduites et les 654 sources/en-têtes générés
+  conservent leurs octets. Moteur final `f70e7ed6...`. Deux essais de 240 s de ce
+  moteur terminent proprement. Le petit gain isolé O2 reste indicatif (~2,6 %).
+- Deux variantes supplémentaires (retour sur clé absente et comparaison courte
+  2/4/8) ont passé 38 tests puis un essai natif propre, mais leurs FPS ne gagnent
+  pas nettement. Elles sont retirées : les 654 empreintes générées retrouvent
+  exactement l’état pré-essai. Les preuves de l’essai rejeté sont conservées.
+- Dernier exécutable réellement testé puis empaqueté : `186b21e7...`, essai
+  `fps-final-retenu-20261212.json`, 241,394 s, retour 0, arrêt SDL propre,
+  empreintes protégées inchangées. Course ~26–41 s : 15,284 FPS ; ancienne
+  référence ~24–39 s : 10,807 FPS (+41,4 %). Fenêtre voisine : 14,709 FPS.
+- Un seul livrable local est créé : `outputs/Sega Rally 2 - corrige.exe`,
+  768451507 octets, SHA256 `0105e8aab94ec86f8d74148a61a582094369532f58b269e25993ce49c4cd219f`.
+  Archive relue/CRC/SHA vérifiés ; profil 91 blocs/17032 cibles/164 entrées/3
+  preuves WinCE. Le paquet source avait changé depuis le plan : son ID actuel
+  `b43ae30e8569465dbb133787e14ef9ca` est préservé. Disque et BOOT identiques aux
+  entrées natives testées. Ancien paquet et sauvegardes non modifiés.
+  Le WAV réel de démarrage et son choix ON/OFF sont conservés. Aucune publication.
+- Rapports : `work/reprise-20261205/performance-20261212/`,
+  `construction-fps-rts-irq-20261212.json`, `construction-tables-o2-20261212.json`.
+  Aucune installation ni publication réalisée pendant ces corrections.

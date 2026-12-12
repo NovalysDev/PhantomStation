@@ -7,6 +7,7 @@
  */
 
 #include "recompiler/sh4_cpu.h"
+#include "recompiler/sh4_dma.h"
 #include "hal/dc_hardware.h"
 #include "hal/pvr2.h"
 #include "platform/platform.h"
@@ -537,6 +538,65 @@ static void exception_continue(SH4CPU *cpu) {
     sh4_call_indirect(cpu);
 }
 
+/* SH7750 5.6.2(11-12): FD is also checked for LDS/STS FPUL/FPSCR. Windows
+ * CE uses these exceptions to save the previous FPU owner and restore the
+ * current thread's FPSCR and registers. Executing with FD set bypasses that
+ * restoration and can, for example, turn a scalar FMOV into an 8-byte load.
+ *
+ * The native instruction has not started yet. A delay-slot branch may already
+ * have latched its destination in cpu->pc: retain it while the guest handler
+ * returns to the preceding branch. We then execute the slot once, using the
+ * FPU state that the handler restored. A redirected/non-returning handler is
+ * explicitly refused, as for a non-restartable MMU access. */
+void sh4_fpu_disabled(SH4CPU *cpu, uint32_t instruction_pc, int delay_slot) {
+    if (!(cpu->sr & SR_FD)) return;
+    uint32_t restart = instruction_pc - (delay_slot ? 2u : 0u);
+    if (!g_accurate_p4 || !cpu->vbr || (cpu->vbr & 3u) || (cpu->sr & SR_BL)) {
+        fprintf(stderr, "[FATAL] FPU disabled exception unavailable: instruction=%08X sr=%08X vbr=%08X\n",
+                instruction_pc, cpu->sr, cpu->vbr);
+        exit(1);
+    }
+    uint32_t previous_pc = cpu->pc;
+    int previous_redirect = g_exception_redirected, previous_kind = g_guest_return_kind;
+    static int trace = -1; static unsigned lines, retry_lines;
+    if (trace < 0) trace = getenv("PHANTOM_DC_FPU_TRACE") != NULL;
+    /* A scheduler may save/release the FPU again before the native relay
+     * returns from the guest's RTE. Hardware then decodes this same instruction
+     * with FD set and raises another exception. Retry that decode, without
+     * clearing FD or changing the guest's FP state on the host. */
+    for (unsigned attempt = 1; attempt <= 16; ++attempt) {
+        uint32_t previous_rte = sh4_rte_count;
+        cpu->pc = restart;
+        cpu->expevt = delay_slot ? 0x820u : 0x800u;
+        if (trace && lines++ < 128)
+            fprintf(stderr, "[FPU-DISABLED] instruction=%08X restart=%08X event=%03X sr=%08X fpscr=%08X\n",
+                    instruction_pc, restart, cpu->expevt, cpu->sr, cpu->fpscr);
+        g_guest_return_kind = GUEST_RETURN_NONE;
+        sh4_take_exception(cpu, cpu->vbr + 0x100u);
+        if (sh4_rte_count == previous_rte || cpu->pc != restart ||
+                (g_instruction_exceptions && g_guest_return_kind != GUEST_RETURN_RTE) ||
+                ((cpu->sr & SR_FD) && (cpu->sr & SR_BL))) {
+            fprintf(stderr, "[FATAL] FPU disabled handler did not restore instruction: instruction=%08X restart=%08X pc=%08X sr=%08X fpscr=%08X rte=%u->%u kind=%d spc=%08X ssr=%08X\n",
+                    instruction_pc, restart, cpu->pc, cpu->sr, cpu->fpscr,
+                    previous_rte, sh4_rte_count, g_guest_return_kind, cpu->spc, cpu->ssr);
+            exit(1);
+        }
+        if (!(cpu->sr & SR_FD)) {
+            cpu->pc = previous_pc;
+            g_exception_redirected = previous_redirect;
+            g_guest_return_kind = previous_kind;
+            return;
+        }
+        if (trace && retry_lines++ < 128)
+            fprintf(stderr, "[FPU-RETRY] instruction=%08X attempt=%u rte=%u sr=%08X fpscr=%08X\n",
+                    instruction_pc, attempt, sh4_rte_count, cpu->sr, cpu->fpscr);
+    }
+    fprintf(stderr, "[FATAL] FPU disabled state persisted after 16 exact returns: instruction=%08X pc=%08X sr=%08X fpscr=%08X rte=%u kind=%d spc=%08X ssr=%08X\n",
+            instruction_pc, cpu->pc, cpu->sr, cpu->fpscr, sh4_rte_count,
+            g_guest_return_kind, cpu->spc, cpu->ssr);
+    exit(1);
+}
+
 /* Défaut de traduction pris par le gestionnaire du jeu, puis accès refait.
  *
  * Le SH-4 range l'adresse dans TEA et PTEH.VPN, le code dans EXPEVT, et
@@ -567,7 +627,7 @@ static int mmu_exception(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access, Sh4Mmu
       if (n++ < limite)
           fprintf(stderr, "[MMU] exception %03X adresse %08X -> %08X pc=%08X pr=%08X\n",
                   cpu->expevt, addr, vector, cpu->pc, cpu->pr); }
-    uint32_t from = cpu->pc, rte = sh4_rte_count, avant[16], pr = cpu->pr;
+    uint32_t from = cpu->pc, rte = sh4_rte_count, avant[16], pr = cpu->pr, fpscr = cpu->fpscr, sr = cpu->sr;
     memcpy(avant, cpu->r, sizeof avant);
     int redirected = g_exception_redirected, kind = g_guest_return_kind;
     g_guest_return_kind = GUEST_RETURN_NONE;
@@ -580,7 +640,7 @@ static int mmu_exception(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access, Sh4Mmu
     fprintf(stderr, "[MMU] le gestionnaire %08X du défaut %03X (adresse %08X) n'est pas revenu à l'accès : "
             "pc=%08X au lieu de %08X\n", vector, mmu_event(access, result), addr, cpu->pc, from);
     /* Les registres au moment du défaut : le gestionnaire les a déjà changés. */
-    fprintf(stderr, "[MMU]   au défaut : pr=%08X", pr);
+    fprintf(stderr, "[MMU]   au défaut : pr=%08X fpscr=%08X sr=%08X", pr, fpscr, sr);
     for (int i = 0; i < 16; i++) fprintf(stderr, " r%d=%08X", i, avant[i]);
     fprintf(stderr, "\n");
     return 0;
@@ -601,6 +661,7 @@ static int tmu_deliver(SH4CPU *cpu) {
     }
     if (best < 0 || !cpu->vbr || (cpu->sr & SR_BL) || ((cpu->sr & SR_IMASK) >> 4) >= prio) return 0;
 
+    int guest_fpu = g_instruction_exceptions;
     SH4IrqFrame f;
     memcpy(f.r, cpu->r, sizeof f.r);
     f.pc = cpu->pc; f.pr = cpu->pr; f.sr = cpu->sr; f.gbr = cpu->gbr;
@@ -618,11 +679,20 @@ static int tmu_deliver(SH4CPU *cpu) {
     if ((g_tmu.tcr[best] & 0x120) == 0x120) g_tmu.refused[best]++;
     exception_continue(cpu);
 
+    /* A lazy-FPU kernel can have run another owner while this task was
+     * parked. Its RTE deliberately returns with FD=1 and that owner's FPU
+     * state still live. Restoring a host snapshot here would disagree with
+     * the kernel's ownership record and suppress the next lazy restore. */
+    uint32_t guest_fd = cpu->sr & SR_FD;
     sh4_sp_loads = sp_loads;
     memcpy(cpu->r, f.r, sizeof f.r);
     cpu->pc = f.pc; cpu->pr = f.pr; cpu->sr = f.sr; cpu->gbr = f.gbr;
-    cpu->mach = f.mach; cpu->macl = f.macl; cpu->fpul = f.fpul; cpu->fpscr = f.fpscr;
-    memcpy(cpu->fr, f.fr, sizeof f.fr); memcpy(cpu->xf, f.xf, sizeof f.xf);
+    cpu->mach = f.mach; cpu->macl = f.macl;
+    if (guest_fpu) cpu->sr = (cpu->sr & ~SR_FD) | guest_fd;
+    else {
+        cpu->fpul = f.fpul; cpu->fpscr = f.fpscr;
+        memcpy(cpu->fr, f.fr, sizeof f.fr); memcpy(cpu->xf, f.xf, sizeof f.xf);
+    }
     return 1;
 }
 static int irq_blocked(void) {
@@ -878,6 +948,7 @@ void sh4_poll_irq(SH4CPU *cpu) {
         { g_irq_repeats++; return; }
     g_irq_repeats++;
 
+    int guest_fpu = g_instruction_exceptions;
     SH4IrqFrame f;
     memcpy(f.r, cpu->r, sizeof f.r);
     f.pc = cpu->pc; f.pr = cpu->pr; f.sr = cpu->sr; f.gbr = cpu->gbr;
@@ -905,13 +976,18 @@ void sh4_poll_irq(SH4CPU *cpu) {
     g_irq_depth--; g_in_irq = g_irq_depth > 0;
     exception_continue(cpu);
 
+    /* Match TMU delivery: in WinCE the guest owns lazy FPU state and FD. */
+    uint32_t guest_fd = cpu->sr & SR_FD;
     sh4_sp_loads = sp_loads;
     memcpy(cpu->r, f.r, sizeof f.r);
     cpu->pc = f.pc; cpu->pr = f.pr; cpu->sr = f.sr; cpu->gbr = f.gbr;
     cpu->mach = f.mach; cpu->macl = f.macl;
-    cpu->fpul = f.fpul; cpu->fpscr = f.fpscr;
-    memcpy(cpu->fr, f.fr, sizeof f.fr);
-    memcpy(cpu->xf, f.xf, sizeof f.xf);
+    if (guest_fpu) cpu->sr = (cpu->sr & ~SR_FD) | guest_fd;
+    else {
+        cpu->fpul = f.fpul; cpu->fpscr = f.fpscr;
+        memcpy(cpu->fr, f.fr, sizeof f.fr);
+        memcpy(cpu->xf, f.xf, sizeof f.xf);
+    }
 }
 
 /* LDC Rm,SR in code translated with --irq-on-sr. Lowering SR.IMASK or
@@ -1049,6 +1125,26 @@ void sh4_fmov_store(SH4CPU *cpu, int m, uint32_t addr) {
 
 void sh4_fmov_load_inc(SH4CPU *cpu, int n, int m) {
     uint32_t addr = cpu->r[m];
+    /* Bounded, opt-in observation of the guest's transfer mode. In particular,
+     * a scalar caller entered with SZ=1 advances its address register twice as
+     * far. Do not repair that state here: the original guest mode is evidence. */
+    { static int initialized, sz = -1; static uint32_t from, to; static unsigned lines;
+      if (!initialized) {
+          const char *a = getenv("DCRECOMP_TRACE_FMOV_FROM");
+          const char *b = getenv("DCRECOMP_TRACE_FMOV_TO");
+          const char *c = getenv("DCRECOMP_TRACE_FMOV_SZ");
+          from = a ? (uint32_t)strtoul(a, NULL, 0) : 0;
+          to = b ? (uint32_t)strtoul(b, NULL, 0) : from;
+          if (c) sz = atoi(c) != 0;
+          initialized = 1;
+      }
+      if (from && cpu->pc >= from && cpu->pc <= to && lines < 128 &&
+          (sz < 0 || sz == ((cpu->fpscr & FPSCR_SZ) != 0))) {
+          lines++;
+          fprintf(stderr, "[FMOV-INC] pc=%08X pr=%08X fpscr=%08X fr=%d base=r%d address=%08X step=%u\n",
+                  cpu->pc, cpu->pr, cpu->fpscr, n, m, addr, (cpu->fpscr & FPSCR_SZ) ? 8u : 4u);
+      }
+    }
     sh4_fmov_load(cpu, n, addr);
     cpu->r[m] += (cpu->fpscr & FPSCR_SZ) ? 8 : 4;
 }
@@ -1056,6 +1152,83 @@ void sh4_fmov_load_inc(SH4CPU *cpu, int n, int m) {
 void sh4_fmov_store_dec(SH4CPU *cpu, int m, int n) {
     cpu->r[n] -= (cpu->fpscr & FPSCR_SZ) ? 8 : 4;
     sh4_fmov_store(cpu, m, cpu->r[n]);
+}
+
+/* A host memory read may run a synchronous MMU handler, which can suspend
+ * this frame, run another guest task and leave its FPU state live. Stage
+ * memory values in this frame, then let the kernel restore this task before
+ * touching FR. The poll flag also belongs to this frame, so other fibers
+ * remain interruptible while it is suspended. */
+static unsigned fmov_load_staged(SH4CPU *cpu, int n, uint32_t addr,
+                                 uint32_t pc, int slot, bool *poll_due) {
+    if (cpu->sr & SR_FD) sh4_fpu_disabled(cpu, pc, slot);
+    unsigned size = (cpu->fpscr & FPSCR_SZ) ? 8u : 4u;
+    uint32_t words[2];
+    words[0] = sh4_read32_noirq(cpu, addr, poll_due);
+    if (size == 8u) words[1] = sh4_read32_noirq(cpu, addr + 4u, poll_due);
+    if (cpu->sr & SR_FD) sh4_fpu_disabled(cpu, pc, slot);
+    float *dest = size == 8u ? fmov_pair(cpu, n) : &cpu->fr[n];
+    memcpy(dest, words, size);
+    return size;
+}
+
+static unsigned fmov_store_staged(SH4CPU *cpu, int m, uint32_t addr,
+                                  uint32_t pc, int slot) {
+    if (cpu->sr & SR_FD) sh4_fpu_disabled(cpu, pc, slot);
+    unsigned size = (cpu->fpscr & FPSCR_SZ) ? 8u : 4u;
+    uint32_t words[2];
+    const float *source = size == 8u ? fmov_pair(cpu, m) : &cpu->fr[m];
+    memcpy(words, source, size);
+    sh4_write32(cpu, addr, words[0]);
+    if (size == 8u) sh4_write32(cpu, addr + 4u, words[1]);
+    if (cpu->sr & SR_FD) sh4_fpu_disabled(cpu, pc, slot);
+    return size;
+}
+
+void sh4_fmov_load_at(SH4CPU *cpu, int n, uint32_t addr, uint32_t pc, int slot) {
+    bool poll_due = false;
+    fmov_load_staged(cpu, n, addr, pc, slot, &poll_due);
+    if (poll_due) sh4_poll_irq(cpu);
+}
+
+void sh4_fmov_load_inc_at(SH4CPU *cpu, int n, int m, uint32_t pc, int slot) {
+    if (cpu->sr & SR_FD) sh4_fpu_disabled(cpu, pc, slot);
+    uint32_t addr = cpu->r[m];
+    bool poll_due = false;
+    unsigned size = fmov_load_staged(cpu, n, addr, pc, slot, &poll_due);
+    cpu->r[m] = addr + size;
+    if (poll_due) sh4_poll_irq(cpu);
+}
+
+void sh4_fmov_store_at(SH4CPU *cpu, int m, uint32_t addr, uint32_t pc, int slot) {
+    fmov_store_staged(cpu, m, addr, pc, slot);
+}
+
+void sh4_fmov_store_dec_at(SH4CPU *cpu, int m, int n, uint32_t pc, int slot) {
+    if (cpu->sr & SR_FD) sh4_fpu_disabled(cpu, pc, slot);
+    uint32_t addr = cpu->r[n] - ((cpu->fpscr & FPSCR_SZ) ? 8u : 4u);
+    fmov_store_staged(cpu, m, addr, pc, slot);
+    cpu->r[n] = addr;
+}
+
+void sh4_fpu_load_sys_at(SH4CPU *cpu, int n, int fpscr, uint32_t pc, int slot) {
+    if (cpu->sr & SR_FD) sh4_fpu_disabled(cpu, pc, slot);
+    uint32_t addr = cpu->r[n];
+    bool poll_due = false;
+    uint32_t value = sh4_read32_noirq(cpu, addr, &poll_due);
+    if (cpu->sr & SR_FD) sh4_fpu_disabled(cpu, pc, slot);
+    if (fpscr) sh4_set_fpscr(cpu, value); else cpu->fpul = value;
+    cpu->r[n] = addr + 4u;
+    if (poll_due) sh4_poll_irq(cpu);
+}
+
+void sh4_fpu_store_sys_at(SH4CPU *cpu, int n, int fpscr, uint32_t pc, int slot) {
+    if (cpu->sr & SR_FD) sh4_fpu_disabled(cpu, pc, slot);
+    uint32_t addr = cpu->r[n] - 4u;
+    uint32_t value = fpscr ? cpu->fpscr : cpu->fpul;
+    sh4_write32(cpu, addr, value);
+    if (cpu->sr & SR_FD) sh4_fpu_disabled(cpu, pc, slot);
+    cpu->r[n] = addr;
 }
 
 /* DIV1 Rm,Rn, straight out of the SH-4 manual. Q and M live in SR; each step
@@ -1090,12 +1263,7 @@ void sh4_div1(SH4CPU *cpu, int n, int m) {
 }
 
 void sh4_frchg(SH4CPU *cpu) {
-    for (int i = 0; i < 16; i++) {
-        float t = cpu->fr[i];
-        cpu->fr[i] = cpu->xf[i];
-        cpu->xf[i] = t;
-    }
-    cpu->fpscr ^= FPSCR_FR;
+    sh4_set_fpscr(cpu, cpu->fpscr ^ FPSCR_FR);
 }
 
 void sh4_aica_arm_released(void) {
@@ -1131,6 +1299,13 @@ uint32_t sh4_get_ram_mask(void) {
 uint32_t sh4_get_dmac_reg(int idx) {
     if (!g_cpu_ref || idx < 0 || idx >= 17) return 0;
     return g_cpu_ref->dmac_regs[idx];
+}
+
+void sh4_dmac_complete_ch2(uint32_t bytes) {
+    if (!g_cpu_ref) return;
+    g_cpu_ref->dmac_regs[8] += bytes;
+    g_cpu_ref->dmac_regs[10] = 0;
+    g_cpu_ref->dmac_regs[11] |= 2u;
 }
 
 void sh4_init_ex(SH4CPU *cpu, uint32_t ram_size) {
@@ -1321,6 +1496,30 @@ static __attribute__((noinline)) Sh4MmuResult mmu_lookup_scalar(SH4CPU *cpu, uin
     return SH4_MMU_OK;
 }
 
+#if defined(__SSE2__)
+/* Keep the crowded-page refinement out of the common sparse lookup's
+ * register allocation. Constant group indices avoid a second scan with
+ * variable shifts. This rejects only impossible small-page candidates;
+ * every surviving entry still takes the complete mmu_matches check. */
+static __attribute__((noinline)) uint64_t mmu_refine_candidates(SH4CPU *cpu, uint32_t addr, uint64_t candidates) {
+    const __m128i small_mask = _mm_set1_epi32((int)0xFFFFF000u);
+    const __m128i small_wanted = _mm_set1_epi32((int)(addr & 0xFFFFF000u));
+    const __m128i big_bit = _mm_set1_epi32(0x80u), zero = _mm_setzero_si128();
+    #pragma clang loop unroll(full)
+    for (unsigned first = 0; first < 64; first += 4) {
+        unsigned bits = (unsigned)((candidates >> first) & 15u);
+        if (!bits) continue;
+        __m128i address = _mm_loadu_si128((const __m128i *)(cpu->utlb_addr + first));
+        __m128i data = _mm_loadu_si128((const __m128i *)(cpu->utlb_data1 + first));
+        __m128i small = _mm_cmpeq_epi32(_mm_and_si128(data, big_bit), zero);
+        __m128i same = _mm_cmpeq_epi32(_mm_and_si128(address, small_mask), small_wanted);
+        unsigned reject = (unsigned)_mm_movemask_ps(_mm_castsi128_ps(_mm_andnot_si128(same, small)));
+        candidates &= ~((uint64_t)reject << first);
+    }
+    return candidates;
+}
+#endif
+
 static Sh4MmuResult mmu_lookup(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access, uint32_t *physical) {
 #if defined(__SSE2__)
     /* Every supported page size includes VPN[31:20]. A valid entry with
@@ -1337,10 +1536,6 @@ static Sh4MmuResult mmu_lookup(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access, 
     __m128i entries_b60 = _mm_loadu_si128((const __m128i *)(cpu->utlb_addr + 60));
     unsigned bits_b60 = (unsigned)_mm_movemask_ps(_mm_castsi128_ps(
         _mm_cmpeq_epi32(_mm_and_si128(entries_b60, coarse_mask), wanted)));
-    /* This hint only selects cost. Keep the unchanged full scan separate
-     * so its loop does not inherit register moves from the sparse path. */
-    if (bits_b0 == 15u && bits_b60 == 15u)
-        return mmu_lookup_scalar(cpu, addr, access, physical);
     unsigned urc = (((cpu->mmucr >> 10) & 63u) + 1u) & 63u;
     if (urc == ((cpu->mmucr >> 18) & 63u)) urc = 0;
     cpu->mmucr = (cpu->mmucr & ~0xFC00u) | (urc << 10);
@@ -1353,6 +1548,12 @@ static Sh4MmuResult mmu_lookup(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access, 
         unsigned bits = (unsigned)_mm_movemask_ps(_mm_castsi128_ps(same));
         candidates |= (uint64_t)bits << first;
     }
+    /* A crowded 1 MiB region can contain dozens of unrelated small pages.
+     * Refine those groups using VPN[31:12] only for 1/4 KiB entries. Large
+     * pages keep the coarse filter; full scalar checks below still decide
+     * size, ASID, sharing, permissions and multiple hits. No state is cached. */
+    if (candidates & (candidates - 1u))
+        candidates = mmu_refine_candidates(cpu, addr, candidates);
     while (candidates) {
         unsigned i = (unsigned)__builtin_ctzll(candidates);
         candidates &= candidates - 1u;
@@ -1617,6 +1818,22 @@ int sh4_handle_instruction_exception(SH4CPU *cpu) {
 }
 
 
+/* Area 3 decodes 64 MiB, even with 16 MiB fitted: 0D/0E/0F are RAM
+ * images (Dreamcast System Architecture, table 2-1). WinCE intentionally
+ * fills its 0CFxxxxx DMA buffers through SQ -> 0EFxxxxx. Restricting the
+ * physical aperture to ram_size silently discarded those bursts. The
+ * allocation mask chooses the image; check the complete access as well. */
+static int sh4_ram_area(uint32_t phys) {
+    return phys - DC_RAM_BASE < 0x04000000u;
+}
+
+static uint8_t *sh4_ram_pointer(SH4CPU *cpu, uint32_t phys, unsigned size) {
+    if (!cpu || !cpu->ram || !size || size > cpu->ram_size || !sh4_ram_area(phys)) return NULL;
+    uint32_t offset = phys & cpu->ram_mask;
+    if (offset > cpu->ram_size - size) return NULL;
+    return cpu->ram + offset;
+}
+
 static uint32_t translate_addr_cpu(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access) {
     /* P2 area (0xA0000000-0xBFFFFFFF): kernel, uncached */
     if (addr >= 0xA0000000 && addr < 0xC0000000) {
@@ -1788,8 +2005,9 @@ uint8_t sh4_read8(SH4CPU *cpu, uint32_t addr) {
         return (uint8_t)v;
     }
 
-    if (phys >= DC_RAM_BASE && phys < DC_RAM_BASE + cpu->ram_size) {
-        return cpu->ram[phys & cpu->ram_mask];
+    uint8_t *ram = sh4_ram_pointer(cpu, phys, 1);
+    if (ram) {
+        return *ram;
     }
     if (phys >= DC_VRAM_BASE && phys < DC_VRAM_BASE + DC_VRAM_SIZE) {
         return cpu->vram[phys - DC_VRAM_BASE];
@@ -1831,8 +2049,11 @@ uint16_t sh4_read16(SH4CPU *cpu, uint32_t addr) {
         return (uint16_t)v;
     }
 
-    if (phys >= DC_RAM_BASE && phys < DC_RAM_BASE + cpu->ram_size) {
-        return *(uint16_t *)(cpu->ram + (phys & cpu->ram_mask));
+    uint8_t *ram = sh4_ram_pointer(cpu, phys, 2);
+    if (ram) {
+        uint16_t value;
+        memcpy(&value, ram, sizeof value);
+        return value;
     }
     if (phys >= DC_VRAM_BASE && phys < DC_VRAM_BASE + DC_VRAM_SIZE) {
         return *(uint16_t *)(cpu->vram + (phys - DC_VRAM_BASE));
@@ -1860,7 +2081,7 @@ uint16_t sh4_read16(SH4CPU *cpu, uint32_t addr) {
 }
 
 
-uint32_t sh4_read32(SH4CPU *cpu, uint32_t addr) {
+static uint32_t sh4_read32_impl(SH4CPU *cpu, uint32_t addr, bool *poll_due) {
     if (sh4_mmu_user_refused(cpu, addr)) sh4_mmu_abort(cpu, addr, SH4_MMU_READ, SH4_MMU_BAD_ADDRESS);
     uint32_t mmu_value;
     if (mmu_register(cpu, addr, 0, &mmu_value)) return mmu_value;
@@ -1878,14 +2099,6 @@ uint32_t sh4_read32(SH4CPU *cpu, uint32_t addr) {
         return cpu->utlb_data2[(addr >> 8) & 63];
     }
 
-    uint32_t phys = translate_addr_cpu(cpu, addr, SH4_MMU_READ);
-    uint32_t p4 = zone7_p4(cpu, addr, phys);
-    if (p4) {
-        uint32_t v = p4_read32(cpu, p4);
-        zone7_trace(cpu, addr, p4, v, 32, 0);
-        return v;
-    }
-
     g_read_seq++;
     /* Check often. sh4_poll_irq consults the clock only when it has to, so
      * the cost of a check with nothing pending is a load and a branch - and
@@ -1898,7 +2111,10 @@ uint32_t sh4_read32(SH4CPU *cpu, uint32_t addr) {
      * its flag with a byte read used to stop all three dead. That is what made
      * an interrupt take most of a second to arrive during ChuChu Rocket's
      * sound init, and it is the same starvation Crazy Taxi's init sits in. */
-    if ((g_read_seq & 0xFF) == 0) sh4_poll_irq(cpu);
+    if ((g_read_seq & 0xFF) == 0) {
+        if (poll_due) *poll_due = true;
+        else sh4_poll_irq(cpu);
+    }
     if ((g_read_seq & 0x3FFFFF) == 0) {
         printf("[HEARTBEAT] t=%llums arm7=%lluk read32 #%uM addr=0x%08X pc=0x%08X pr=0x%08X sr=0x%08X irq=%llu reent=%llu masked=%llu\n",
                (unsigned long long)platform_get_ticks_ms(),
@@ -1915,8 +2131,21 @@ uint32_t sh4_read32(SH4CPU *cpu, uint32_t addr) {
         if (trace) sh4_dump_native_stack("heartbeat");
     }
 
-    if (phys >= DC_RAM_BASE && phys < DC_RAM_BASE + cpu->ram_size) {
-        uint32_t value = *(uint32_t *)(cpu->ram + (phys & cpu->ram_mask));
+    /* A delivered interrupt may remap the UTLB before this instruction.
+     * Translate after the poll, as the byte/word paths do. A noirq caller
+     * only records its deferred poll above and still commits before delivery. */
+    uint32_t phys = translate_addr_cpu(cpu, addr, SH4_MMU_READ);
+    uint32_t p4 = zone7_p4(cpu, addr, phys);
+    if (p4) {
+        uint32_t v = p4_read32(cpu, p4);
+        zone7_trace(cpu, addr, p4, v, 32, 0);
+        return v;
+    }
+
+    uint8_t *ram = sh4_ram_pointer(cpu, phys, 4);
+    if (ram) {
+        uint32_t value;
+        memcpy(&value, ram, sizeof value);
         static int watch_read = -1;
         if (watch_read < 0) watch_read = getenv("DCRECOMP_TEST_WATCH_READ") != NULL;
         if (watch_read && phys == 0x0cffa344u) {
@@ -1991,6 +2220,14 @@ uint32_t sh4_read32(SH4CPU *cpu, uint32_t addr) {
     return 0;
 }
 
+uint32_t sh4_read32(SH4CPU *cpu, uint32_t addr) {
+    return sh4_read32_impl(cpu, addr, NULL);
+}
+
+uint32_t sh4_read32_noirq(SH4CPU *cpu, uint32_t addr, bool *poll_due) {
+    return sh4_read32_impl(cpu, addr, poll_due);
+}
+
 float sh4_read_float(SH4CPU *cpu, uint32_t addr) {
     union { uint32_t u; float f; } conv;
     conv.u = sh4_read32(cpu, addr);
@@ -2023,10 +2260,12 @@ void sh4_write8(SH4CPU *cpu, uint32_t addr, uint8_t val) {
     }
     watch_check(phys, (uint32_t)val);
 
-    if (phys >= DC_RAM_BASE && phys < DC_RAM_BASE + cpu->ram_size) {
+    uint8_t *ram = sh4_ram_pointer(cpu, phys, 1);
+    if (ram) {
         /* Protect allocator vtable data from byte writes */
-        if (g_legacy_guards && phys >= 0x0C1733A4 && phys <= 0x0C1733B3) return;
-        cpu->ram[phys & cpu->ram_mask] = val;
+        uint32_t canonical = DC_RAM_BASE + (phys & cpu->ram_mask);
+        if (g_legacy_guards && canonical >= 0x0C1733A4 && canonical <= 0x0C1733B3) return;
+        *ram = val;
         return;
     }
     if (phys >= DC_VRAM_BASE && phys < DC_VRAM_BASE + DC_VRAM_SIZE) {
@@ -2075,8 +2314,9 @@ void sh4_write16(SH4CPU *cpu, uint32_t addr, uint16_t val) {
     }
     watch_check(phys, (uint32_t)val);
 
-    if (phys >= DC_RAM_BASE && phys < DC_RAM_BASE + cpu->ram_size) {
-        *(uint16_t *)(cpu->ram + (phys & cpu->ram_mask)) = val;
+    uint8_t *ram = sh4_ram_pointer(cpu, phys, 2);
+    if (ram) {
+        memcpy(ram, &val, sizeof val);
         return;
     }
     if (phys >= DC_VRAM_BASE && phys < DC_VRAM_BASE + DC_VRAM_SIZE) {
@@ -2187,21 +2427,24 @@ void sh4_write32(SH4CPU *cpu, uint32_t addr, uint32_t val) {
     }
     watch_check(phys, val);
 
-    if (phys >= DC_RAM_BASE && phys < DC_RAM_BASE + cpu->ram_size) {
+    uint8_t *ram = sh4_ram_pointer(cpu, phys, 4);
+    if (ram) {
         /* Protect allocator vtable data (4 function pointers at 0x0C1733A4-0x0C1733B0)
          * These get corrupted by memset/memfill operations during init.
          * The ROM values are the correct function pointers. */
-        if (g_legacy_guards && phys >= 0x0C1733A4 && phys <= 0x0C1733B0) {
+        uint32_t canonical = DC_RAM_BASE + (phys & cpu->ram_mask);
+        if (g_legacy_guards && canonical >= 0x0C1733A4 && canonical <= 0x0C1733B0) {
             return; /* Block all writes to vtable data region */
         }
         /* Protect allocator vtable pointer */
-        if (g_legacy_guards && phys == 0x0C2FB7A4) {
-            uint32_t cur = *(uint32_t *)(cpu->ram + (phys & cpu->ram_mask));
+        if (g_legacy_guards && canonical == 0x0C2FB7A4) {
+            uint32_t cur;
+            memcpy(&cur, ram, sizeof cur);
             if (cur == 0x8C1733A4 && val != 0x8C1733A4 && val != 0 && val != 0xFFFFFFFF) {
                 return;
             }
         }
-        *(uint32_t *)(cpu->ram + (phys & cpu->ram_mask)) = val;
+        memcpy(ram, &val, sizeof val);
         return;
     }
     if (phys >= DC_VRAM_BASE && phys < DC_VRAM_BASE + DC_VRAM_SIZE) {

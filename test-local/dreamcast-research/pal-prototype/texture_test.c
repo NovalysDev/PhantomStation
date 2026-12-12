@@ -17,6 +17,27 @@ static void expect(const uint8_t *rgba, unsigned x, unsigned y,
 int main(void) {
     uint8_t *v=calloc(8u*1024u*1024u,1), rgba[8*8*4]; int w=0,h=0; uint32_t palette[1024]={0};
     assert(v);
+    /* BUMP stores two complete angle bytes, represented as four nibbles by
+     * the GL upload. Check every possible value, not just black/white texels. */
+    for (unsigned first=0;first<65536;first+=64) {
+        for (unsigned i=0;i<64;i++) put16(v,i*2,(uint16_t)(first+i));
+        assert(pvr2_decode_texture(v,0,(4u<<27)|(1u<<26),rgba,sizeof rgba,&w,&h,NULL,0));
+        for (unsigned i=0;i<64;i++) {
+            unsigned p=first+i;
+            expect(rgba,i%8,i/8,((p>>8)&15)*17,((p>>4)&15)*17,(p&15)*17,((p>>12)&15)*17);
+        }
+    }
+    /* BUMP uses the same twiddled and VQ addresses as other 16-bit formats. */
+    memset(v,0,4096); put16(v,9*2,0xabcd);
+    assert(pvr2_decode_texture(v,0,4u<<27,rgba,sizeof rgba,&w,&h,NULL,0));
+    expect(rgba,2,1,187,204,221,170);
+    memset(v,0,4096); v[2048+2]=3; put16(v,3*8+2,0xabcd);
+    assert(pvr2_decode_texture(v,0,(4u<<27)|(1u<<30),rgba,sizeof rgba,&w,&h,NULL,0));
+    expect(rgba,2,1,187,204,221,170);
+    uint64_t before=pvr2_texture_fingerprint(v,0,(4u<<27)|(1u<<30),NULL,0);
+    v[3*8+2]^=1;
+    assert(before!=pvr2_texture_fingerprint(v,0,(4u<<27)|(1u<<30),NULL,0));
+    memset(v,0,4096);
     /* Linear ARGB1555: red at (2,1), transparent blue at (0,0). */
     put16(v,0,0x001f); put16(v,(1*8+2)*2,0xfc00);
     assert(pvr2_decode_texture(v,0,1u<<26,rgba,sizeof rgba,&w,&h,palette,0));

@@ -102,8 +102,20 @@ int main(void) {
                 compiler.generate_header(str(stage / 'include/game/game_functions.h'))
             self.assertEqual(write_boot_signatures(stage, boot), 1)
             cpu_source = (LAB / 'dcrecomp/src/recompiler/sh4_cpu.c').read_text(encoding='utf-8-sig')
-            mmu = '\n'.join(extract_function(cpu_source, signature) for signature in (
-                'static int mmu_matches(', 'static __attribute__((noinline)) Sh4MmuResult mmu_lookup_scalar(', 'static Sh4MmuResult mmu_lookup(', 'Sh4MmuResult sh4_mmu_translate('))
+            mmu_parts = []
+            for signature in ('static int mmu_matches(',
+                              'static __attribute__((noinline)) Sh4MmuResult mmu_lookup_scalar(',
+                              'static __attribute__((noinline)) uint64_t mmu_refine_candidates(',
+                              'static Sh4MmuResult mmu_lookup(', 'Sh4MmuResult sh4_mmu_translate('):
+                function = extract_function(cpu_source, signature)
+                if 'mmu_refine_candidates(' in signature:
+                    function = '#if defined(__SSE2__)\n' + function + '\n#endif'
+                elif 'mmu_lookup_scalar(' in signature:
+                    # The scalar fallback is compiled only when this harness
+                    # selects it; keep -Werror for all functions under test.
+                    function = '#if !defined(__SSE2__)\n' + function + '\n#endif'
+                mmu_parts.append(function)
+            mmu = '\n'.join(mmu_parts)
             code = '''#include <assert.h>
 #include <string.h>
 #if defined(__SSE2__)

@@ -92,7 +92,7 @@ int pvr2_decode_texture(const uint8_t *vram, uint32_t tsp, uint32_t tcw,
      * the YUV converter writes rows of TEXT_CONTROL's length. */
     unsigned pitch = w;
     if (stride && !paletted) { if (!linear || !g_stride) return 0; pitch = g_stride; }
-    if ((format > 3 && !paletted) || (yuv && vq) ||
+    if ((format > 4 && !paletted) || (yuv && vq) ||
         (paletted && (!palette || vq)) || capacity < (size_t)w * h * 4) return 0;
     uint32_t base = (tcw & 0x1fffffu) * 8u;
     uint32_t data_base = base;
@@ -157,6 +157,9 @@ int pvr2_decode_texture(const uint8_t *vram, uint32_t tsp, uint32_t tcw,
             d[0]=(uint8_t)((r<<3)|(r>>2)); d[1]=(uint8_t)((g<<2)|(g>>4));
             d[2]=(uint8_t)((b<<3)|(b>>2)); d[3]=255;
         } else {
+            /* ARGB4444 and BUMP share the same 16-bit channel packing. BUMP
+             * retains every nibble here; the shader reconstructs S/R angles
+             * and combines them with the polygon's offset coefficients. */
             d[0]=(uint8_t)(((p>>8)&15)*17); d[1]=(uint8_t)(((p>>4)&15)*17);
             d[2]=(uint8_t)((p&15)*17); d[3]=(uint8_t)(((p>>12)&15)*17);
         }

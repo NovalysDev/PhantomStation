@@ -170,7 +170,12 @@ def module_entries(code: bytes, function_start=None) -> set[int]:
     gwes sont dans des sections compressées : l'apprentissage les trouve."""
     found: set[int] = set()
 
+    def forwarded(module: RomModule, virtual: int) -> bool:
+        rva,size=module.exports
+        return bool(size and module.vbase+rva <= virtual < module.vbase+rva+size)
+
     def candidate(module: RomModule, virtual: int) -> None:
+        if forwarded(module,virtual): return
         target = module.physical(virtual)
         if target >= 0 and not target & 1 and (function_start is None
                                                 or function_start(_image_offset(code, target))):
@@ -187,8 +192,14 @@ def module_entries(code: bytes, function_start=None) -> set[int]:
             functions = _image_offset(code, module.physical(module.vbase + functions, code_only=False),
                                       4 * max(count, 1))
             if functions >= 0 and 0 < count < 4096:
-                named += [module.vbase + _u32(code, functions + 4 * k) for k in range(count)]
+                # Export RVAs inside the export directory are strings naming
+                # another DLL/function, including when its section has CODE
+                # flags. Zero RVAs are empty ordinal slots, not functions.
+                named += [module.vbase+rva for k in range(count)
+                          if (rva:=_u32(code,functions+4*k))>0
+                          and not forwarded(module,module.vbase+rva)]
         for virtual in named:
+            if forwarded(module,virtual): continue
             target = module.physical(virtual)
             if target >= 0 and not target & 1:
                 found.add(target)

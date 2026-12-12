@@ -109,10 +109,11 @@ class Traduction(unittest.TestCase):
             etape = dossier / 'etape'
             (etape / 'src/game').mkdir(parents=True)
             (etape / 'include/game').mkdir(parents=True)
-            def recompile(binary, src, inc, base, entries):
+            def recompile(binary, src, inc, base, entries, *, runtime_pc_literals=False):
                 lance = subprocess.run([sys.executable, str(HERE / 'dcrecomp/tools/static_recompile.py'), str(binary),
                                         str(src), str(inc), '--base', hex(base), '--entries', str(entries),
-                                        *builder.LEARNING_OPTIONS], capture_output=True, text=True, timeout=120,
+                                        *builder.LEARNING_OPTIONS,
+                                        *(['--runtime-pc-literals'] if runtime_pc_literals else [])], capture_output=True, text=True, timeout=120,
                                        env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
                 self.assertEqual(lance.returncode, 0, lance.stdout + lance.stderr)
             lignes = learning.translate_block(bloc, dossier, recompile, etape, 'essai-modules')

@@ -2,7 +2,7 @@
  * PowerVR2 OpenGL Renderer
  *
  * Renders PVR2 triangle lists using OpenGL 3.3 core.
- * Currently renders colored triangles without texturing.
+ * Decodes the TA's color/texture state and renders triangle lists.
  */
 
 #include "hal/pvr2.h"
@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <math.h>
 #include <string.h>
+#include <stddef.h>
 
 #ifdef HAS_OPENGL
 
@@ -29,6 +30,8 @@ static GLuint g_render_fbo, g_render_color, g_render_depth;
 static int g_render_width=640, g_render_height=480;
 static GLint  g_uniform_screen_size;
 static GLint  g_uniform_textured;
+static GLint  g_uniform_bump;
+static GLint  g_uniform_gouraud, g_uniform_offset;
 static GLint  g_uniform_shading, g_uniform_alpha, g_uniform_ignore_tex_alpha;
 static GLint  g_uniform_clamp_u, g_uniform_clamp_v, g_uniform_flip_u, g_uniform_flip_v, g_uniform_show_uv;
 static GLint  g_uniform_filtre;
@@ -126,6 +129,51 @@ static const PVR2RenderVertex *sort_translucent(const PVR2TriList *list) {
     }
     return g_sorted_vertices;
 }
+
+/* A translucent list may also contain fully opaque surfaces. Material-level
+ * sorting cannot resolve their internal overlap: a later rear face replaces
+ * a nearer face because sorted translucency does not write depth. RGB565 has
+ * no texture alpha, so this narrow blend/shading combination is opaque when
+ * all three vertex alphas are one. Volumes, shadows and accumulator selection
+ * retain the existing path. */
+static int translucent_triangle_opaque(const PVR2RenderVertex *v) {
+    uint32_t tsp=v->tsp;
+    return (v->pcw & (8u|64u|128u)) == 8u &&
+           ((v->tcw >> 27) & 7u) == 1u && ((tsp >> 6) & 3u) == 3u &&
+           ((tsp >> 29) & 7u) == 4u && ((tsp >> 26) & 7u) == 5u &&
+           !(tsp & (3u << 24)) &&
+           v[0].a == 1.0f && v[1].a == 1.0f && v[2].a == 1.0f;
+}
+
+static void translucent_opaque_depth(const PVR2RenderVertex *vertices, int count) {
+    int first=0;
+    while (first+2<count && !translucent_triangle_opaque(vertices+first)) first+=3;
+    if (first+2>=count) return;
+
+    GLboolean color_mask[4], depth_mask;
+    GLint depth_func, textured;
+    glGetBooleanv(GL_COLOR_WRITEMASK,color_mask);
+    glGetBooleanv(GL_DEPTH_WRITEMASK,&depth_mask);
+    glGetIntegerv(GL_DEPTH_FUNC,&depth_func);
+    glGetUniformiv(g_shader,g_uniform_textured,&textured);
+    glColorMask(GL_FALSE,GL_FALSE,GL_FALSE,GL_FALSE);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_GEQUAL);
+    /* Only the existing reciprocal-depth calculation is needed. The same
+     * uploaded, TA-culled triangles and active viewport/scissor are used. */
+    glUniform1i(g_uniform_textured,0);
+    for (int cursor=first; cursor+2<count;) {
+        if (!translucent_triangle_opaque(vertices+cursor)) { cursor+=3; continue; }
+        int begin=cursor;
+        do { cursor+=3; }
+        while (cursor+2<count && translucent_triangle_opaque(vertices+cursor));
+        glDrawArrays(GL_TRIANGLES,begin,cursor-begin);
+    }
+    glUniform1i(g_uniform_textured,textured);
+    glDepthFunc((GLenum)depth_func);
+    glDepthMask(depth_mask);
+    glColorMask(color_mask[0],color_mask[1],color_mask[2],color_mask[3]);
+}
 static int    g_width = 640;
 static int    g_height = 480;
 
@@ -137,7 +185,14 @@ static const char *vert_shader_src =
     "layout(location = 0) in vec3 aPos;\n"
     "layout(location = 1) in vec2 aUV;\n"
     "layout(location = 2) in vec4 aColor;\n"
+    "layout(location = 3) in vec4 aOffset;\n"
     "out vec4 vColor;\n"
+    "flat out vec4 vColorFlat;\n"
+    "out vec4 vOffsetSmooth;\n"
+    /* Bump coefficients belong to the polygon, using the last strip vertex
+     * even if its base colors are Gouraud shaded. System Architecture 3.4.7.3:
+     * https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=118 */
+    "flat out vec4 vOffset;\n"
     "out vec3 vUV;\n"
     "uniform vec2 uScreenSize;\n"
     "void main() {\n"
@@ -146,6 +201,9 @@ static const char *vert_shader_src =
     "    float z = max(aPos.z, 0.000001);\n"
     "    gl_Position = vec4(x, y, 0.0, 1.0);\n"
     "    vColor = aColor;\n"
+    "    vColorFlat = aColor;\n"
+    "    vOffsetSmooth = aOffset;\n"
+    "    vOffset = aOffset;\n"
     "    vUV = vec3(aUV * z, z);\n"
     "}\n";
 
@@ -153,9 +211,15 @@ static const char *vert_shader_src =
 static const char *frag_shader_src =
     "#version 330 core\n"
     "in vec4 vColor;\n"
+    "flat in vec4 vColorFlat;\n"
+    "in vec4 vOffsetSmooth;\n"
+    "flat in vec4 vOffset;\n"
     "in vec3 vUV;\n"
     "uniform sampler2D uTexture;\n"
     "uniform bool uTextured;\n"
+    "uniform bool uBump;\n"
+    "uniform bool uGouraud;\n"
+    "uniform bool uOffset;\n"
     "uniform int uShading;\n"
     "uniform bool uUseAlpha;\n"
     "uniform bool uIgnoreTexAlpha;\n"
@@ -202,18 +266,30 @@ static const char *frag_shader_src =
     "    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);\n"
     "}\n"
     "void main() {\n"
-    "    vec4 color = vColor;\n"
+    "    vec4 color = uGouraud ? vColor : vColorFlat;\n"
     "    if (!uUseAlpha) color.a = 1.0;\n"
     "    if (uTextured) {\n"
     "      vec2 uv = vUV.xy / max(vUV.z, 0.000001);\n"
     "      vec4 texel = lire_texture(uv);\n"
-    "      if (uIgnoreTexAlpha) texel.a = 1.0;\n"
+    /* PowerVR bump: high byte encodes S (0..pi/2), low byte R (0..2pi).
+     * Offset A/R/G/B carry K1/K2/K3/Q, not an ordinary RGB color.
+     * Formula: Dreamcast System Architecture, section 3.4.7.3.1;
+     * reference https://github.com/flyinghead/flycast/blob/master/core/rend/gles/gles.cpp */
+    "      if (uBump) {\n"
+    "        float s = (texel.a * 240.0 + texel.r * 15.0) * (1.57079632679 / 255.0);\n"
+    "        float r = (texel.g * 240.0 + texel.b * 15.0) * (6.28318530718 / 255.0);\n"
+    "        float light = vOffset.a + vOffset.r * sin(s) + vOffset.g * cos(s) * cos(r - 6.28318530718 * vOffset.b);\n"
+    "        texel = vec4(1.0, 1.0, 1.0, clamp(light, 0.0, 1.0));\n"
+    "      } else if (uIgnoreTexAlpha) texel.a = 1.0;\n"
     "      if (uShowUV) color = vec4(fract(uv.x), fract(uv.y), 0.0, 1.0);\n"
     "      else if (uShading == 0) color = texel;\n"
     "      else if (uShading == 1) { color.rgb *= texel.rgb; color.a = texel.a; }\n"
     "      else if (uShading == 2) color.rgb = mix(color.rgb, texel.rgb, texel.a);\n"
     "      else color *= texel;\n"
     "    }\n"
+    /* Ordinary specular RGB is added after texture shading. Its alpha is not
+     * part of the addition; bump coefficients retain their separate meaning. */
+    "    if (uOffset && !uBump && !uShowUV) color.rgb += (uGouraud ? vOffsetSmooth : vOffset).rgb;\n"
     "    if (uPunch && floor(color.a * 255.0 + 0.5) < uPunchRef) discard;\n"
     "    if (uPunch) color.a = 1.0;\n"
     "    gl_FragDepth = log2(1.0 + max(vUV.z, 0.0) * 100000.0) / 34.0;\n"
@@ -278,6 +354,9 @@ int pvr2_render_init(int width, int height) {
 
     g_uniform_screen_size = glGetUniformLocation(g_shader, "uScreenSize");
     g_uniform_textured = glGetUniformLocation(g_shader, "uTextured");
+    g_uniform_bump = glGetUniformLocation(g_shader, "uBump");
+    g_uniform_gouraud = glGetUniformLocation(g_shader, "uGouraud");
+    g_uniform_offset = glGetUniformLocation(g_shader, "uOffset");
     g_uniform_shading = glGetUniformLocation(g_shader, "uShading");
     g_uniform_alpha = glGetUniformLocation(g_shader, "uUseAlpha");
     g_uniform_ignore_tex_alpha = glGetUniformLocation(g_shader, "uIgnoreTexAlpha");
@@ -314,6 +393,10 @@ int pvr2_render_init(int width, int height) {
         sizeof(PVR2RenderVertex), (void*)(5 * sizeof(float)));
     glEnableVertexAttribArray(2);
 
+    glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE,
+        sizeof(PVR2RenderVertex), (void*)offsetof(PVR2RenderVertex,offset_rgba));
+    glEnableVertexAttribArray(3);
+
     glBindVertexArray(0);
 
     /* Render internally at the chosen scale, independently of the size of the
@@ -340,6 +423,7 @@ int pvr2_render_init(int width, int height) {
     glClearColor(0.0f, 0.0f, 0.1f, 1.0f);
     glDisable(GL_CULL_FACE);
     glEnable(GL_DEPTH_TEST);
+    glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
     glClearDepth(0.0);
     glDepthFunc(GL_GEQUAL);
 
@@ -864,6 +948,9 @@ void pvr2_render_frame(void) {
             glDepthMask(GL_TRUE);
         }
 
+        if (draw_order[i] == PVR2_LIST_TRANS && tri_auto)
+            translucent_opaque_depth(vertices,list->count);
+
         /* TA vertices carry the texture settings active when emitted. Preserve
          * their order, splitting only where those settings change. */
         for (int cursor = 0; cursor < list->count;) {
@@ -1005,9 +1092,13 @@ void pvr2_render_frame(void) {
               if (from < 0) { const char *a = getenv("DCRECOMP_TRACE_GEOM_FROM"), *b = getenv("DCRECOMP_TRACE_GEOM_TO");
                               from = a ? atoi(a) : 0; to = b ? atoi(b) : 0; }
               if (from && dbg_frame >= (unsigned)from && dbg_frame <= (unsigned)to)
-                  printf("[GEOM] frame %u list=%d count=%d pcw=%08X tsp=%08X tcw=%08X tex=%d %dx%d xy=%.0f,%.0f uv=%.3f,%.3f rgba=%.2f,%.2f,%.2f,%.2f\n",
+                  printf("[GEOM] frame %u list=%d count=%d pcw=%08X tsp=%08X tcw=%08X tex=%d %dx%d xy=%.0f,%.0f uv=%.3f,%.3f rgba=%.2f,%.2f,%.2f,%.2f offset=%u,%u,%u,%u gouraud=%u offset-on=%u last-rgba=%.2f,%.2f,%.2f,%.2f last-offset=%u,%u,%u,%u\n",
                          dbg_frame, draw_order[i], end - first, v->pcw, v->tsp, v->tcw, textured, w, h, v->x, v->y, v->u, v->v,
-                         v->r, v->g, v->b, v->a); }
+                         v->r, v->g, v->b, v->a, v->offset_rgba[0], v->offset_rgba[1], v->offset_rgba[2], v->offset_rgba[3],
+                         (v->pcw >> 1) & 1u, (v->pcw >> 2) & 1u,
+                         vertices[end-1].r, vertices[end-1].g, vertices[end-1].b, vertices[end-1].a,
+                         vertices[end-1].offset_rgba[0], vertices[end-1].offset_rgba[1],
+                         vertices[end-1].offset_rgba[2], vertices[end-1].offset_rgba[3]); }
             if (dbg_at && dbg_frame == (unsigned)dbg_at)
                 printf("[GEOM] list=%d count=%d pcw=%08X isp=%08X tsp=%08X tcw=%08X tex=%d xyz=%.1f,%.1f,%.8g uv=%.3f,%.3f rgba=%.2f,%.2f,%.2f,%.2f\n", draw_order[i],end-first,v->pcw,v->isp,v->tsp,v->tcw,textured,v->x,v->y,v->z,v->u,v->v,v->r,v->g,v->b,v->a);
             static const GLenum comparisons[8] = { GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL,
@@ -1022,6 +1113,9 @@ void pvr2_render_frame(void) {
                             (v->isp & (1u << 26)) ? GL_FALSE : GL_TRUE);
             }
             glUniform1i(g_uniform_textured, textured);
+            glUniform1i(g_uniform_bump, textured && ((v->tcw >> 27) & 7u) == 4u);
+            glUniform1i(g_uniform_gouraud, (v->pcw >> 1) & 1u);
+            glUniform1i(g_uniform_offset, (v->pcw >> 2) & 1u);
             glUniform1i(g_uniform_shading, (v->tsp >> 6) & 3);
             glUniform1i(g_uniform_alpha, (v->tsp >> 20) & 1);
             glUniform1i(g_uniform_ignore_tex_alpha, (v->tsp >> 19) & 1);

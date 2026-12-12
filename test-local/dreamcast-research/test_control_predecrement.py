@@ -22,6 +22,7 @@ class ControlPredecrement(unittest.TestCase):
 #include <string.h>
 #include <setjmp.h>
 #include "recompiler/sh4_cpu.h"
+void sh4_fpu_disabled(SH4CPU *cpu, uint32_t pc, int slot) { abort(); }
 static SH4CPU state,before;static jmp_buf escape;
 static unsigned trap,attempts,writes;static uint32_t address,value;
 void sh4_write32(SH4CPU*c,uint32_t a,uint32_t v){
@@ -29,6 +30,14 @@ void sh4_write32(SH4CPU*c,uint32_t a,uint32_t v){
  ++attempts;if(trap)longjmp(escape,1);++writes;address=a;value=v;
 }
 ''']
+        # Exercise the actual FP system-register store helper, including its
+        # commit-after-store behavior. FD is clear in this memory-fault fixture.
+        source=(LAB/'dcrecomp/src/recompiler/sh4_cpu.c').read_text(encoding='utf-8')
+        start=source.index('void sh4_fpu_store_sys_at(')
+        end=source.index('{',start)+1;depth=1
+        while depth:
+            depth+=(source[end]=='{')-(source[end]=='}');end+=1
+        code.append(source[start:end]+'\n')
         rows=[]
         for opcode,field in forms:
             for n in range(16):

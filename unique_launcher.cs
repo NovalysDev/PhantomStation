@@ -183,6 +183,8 @@ class UniqueLauncher : Form {
     public static string PreparedGameTitle;
     public static string PreparedGameId;
     public static bool PreparedDocumentsSaves;
+    public static string PreparedRuntimePath { get; private set; }
+    public static string PreparedRuntimeHash { get; private set; }
     bool started;
 
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
@@ -409,7 +411,34 @@ class UniqueLauncher : Form {
         if (new FileInfo(update).Length != entry.Length) { File.Delete(update); throw new IOException("Disque du jeu endommagé : " + name); }
         File.Move(update, path);
     }
+    // Optional executables and their markers may never follow cache links.
+    public static bool SafeCacheFile(string path) {
+        try {
+            var attributes = File.GetAttributes(path);
+            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0) return false;
+            string parent = Path.GetDirectoryName(Path.GetFullPath(path));
+            while (!String.IsNullOrEmpty(parent)) {
+                if ((File.GetAttributes(parent) & FileAttributes.ReparsePoint) != 0) return false;
+                parent = Path.GetDirectoryName(parent);
+            }
+            return true;
+        } catch (IOException) { return false; }
+          catch (UnauthorizedAccessException) { return false; }
+          catch (System.Security.SecurityException) { return false; }
+    }
+    public static string VerifiedPreparedRuntimeHash(string runtime) {
+        if (String.IsNullOrEmpty(PreparedRuntimeHash) ||
+            !String.Equals(Path.GetFullPath(runtime), PreparedRuntimePath, StringComparison.OrdinalIgnoreCase) ||
+            !SafeCacheFile(runtime)) throw new IOException("Le moteur intégré n’a pas été vérifié.");
+        string actual;
+        using (var sha = SHA256.Create()) using (var stream = File.OpenRead(runtime))
+            actual = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
+        if (actual != PreparedRuntimeHash) throw new IOException("Le moteur intégré a changé après sa vérification.");
+        return actual;
+    }
     public static string Prepare() {
+        PreparedRuntimePath = null;
+        PreparedRuntimeHash = null;
         using (var archive = ZipFile.OpenRead(PackagePath)) {
             var manifest = archive.GetEntry("phantom-package.txt");
             if (manifest == null) throw new Exception("Archive du jeu absente.");
@@ -424,6 +453,14 @@ class UniqueLauncher : Form {
             PreparedDocumentsSaves = lines.Length > 4 && lines[4].Trim() == "documents-saves-v1";
             var expectedHash = lines.Length > 2 ? lines[2].Trim() : "";
             Guid parsed; if (!Guid.TryParseExact(id, "N", out parsed) || Path.GetFileName(exe) != exe || (expectedHash.Length != 0 && (expectedHash.Length != 64 || !System.Text.RegularExpressions.Regex.IsMatch(expectedHash, "^[0-9a-f]+$")))) throw new Exception("Identité du jeu invalide.");
+            // Legacy manifests omitted this hash. Derive their baseline from
+            // the packaged entry, never from a self-asserted optional repair.
+            if (expectedHash.Length == 0) {
+                var executableEntry = archive.GetEntry(exe);
+                if (executableEntry == null) throw new Exception("Exécutable absent de l’archive.");
+                using (var sha = SHA256.Create()) using (var stream = executableEntry.Open())
+                    expectedHash = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
+            }
             PreparedGameId = id;
             string titleFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PhantomStation", "Titres", id + ".txt");
             if (File.Exists(titleFile)) {
@@ -455,20 +492,30 @@ class UniqueLauncher : Form {
                         Directory.Move(tmp, root);
                     }
                     string cachedExe = Path.Combine(root, exe);
-                    if (expectedHash.Length != 0 && File.Exists(cachedExe)) {
-                        string actual;
-                        using (var sha = SHA256.Create()) using (var stream = File.OpenRead(cachedExe))
+                    if (File.Exists(cachedExe) && !SafeCacheFile(cachedExe))
+                        throw new IOException("Le moteur du cache est un lien ou un fichier invalide.");
+                    if (expectedHash.Length != 0) {
+                        string actual = null;
+                        if (File.Exists(cachedExe)) using (var sha = SHA256.Create()) using (var stream = File.OpenRead(cachedExe))
                             actual = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
                         if (actual != expectedHash) {
                             string update = cachedExe + ".mise-a-jour-" + Guid.NewGuid().ToString("N");
-                            var entry = archive.GetEntry(exe);
-                            if (entry == null) throw new Exception("Exécutable absent de l'archive.");
-                            using (var input = entry.Open()) using (var output = new FileStream(update, FileMode.CreateNew, FileAccess.Write)) input.CopyTo(output);
-                            string updatedHash;
-                            using (var sha = SHA256.Create()) using (var stream = File.OpenRead(update))
-                                updatedHash = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
-                            if (updatedHash != expectedHash) throw new Exception("Mise à jour du programme endommagée.");
-                            File.Replace(update, cachedExe, null);
+                            bool created = false;
+                            try {
+                                var entry = archive.GetEntry(exe);
+                                if (entry == null) throw new Exception("Exécutable absent de l'archive.");
+                                using (var input = entry.Open()) using (var output = new FileStream(update, FileMode.CreateNew, FileAccess.Write)) {
+                                    created = true; input.CopyTo(output);
+                                }
+                                string updatedHash;
+                                using (var sha = SHA256.Create()) using (var stream = File.OpenRead(update))
+                                    updatedHash = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
+                                if (updatedHash != expectedHash) throw new Exception("Mise à jour du programme endommagée.");
+                                if (File.Exists(cachedExe)) File.Replace(update, cachedExe, null);
+                                else File.Move(update, cachedExe);
+                            } finally {
+                                if (created && File.Exists(update)) File.Delete(update);
+                            }
                         }
                     }
                     // The intro has its own small executable in the cache, so it
@@ -528,6 +575,9 @@ class UniqueLauncher : Form {
             }
             string game = Path.Combine(root, exe);
             if (!File.Exists(game)) throw new Exception("Exécutable du jeu introuvable : " + game);
+            if (!SafeCacheFile(game)) throw new IOException("Le moteur du cache est un lien ou un fichier invalide.");
+            PreparedRuntimePath = Path.GetFullPath(game);
+            PreparedRuntimeHash = expectedHash;
             return game;
         }
     }

@@ -38,6 +38,7 @@ typedef struct {
     float u, v;          /* Texture coordinates */
     float r, g, b, a;    /* Base color (RGBA 0-1) */
     uint32_t pcw, isp, tsp, tcw; /* Per-polygon texture state */
+    uint8_t offset_rgba[4]; /* Offset color; bump maps use K2,K3,Q,K1. */
 } PVR2RenderVertex;
 
 /* Per-list triangle buffer */
@@ -69,6 +70,15 @@ const PVR2TriList* pvr2_ta_get_list(int list_type);
 
 /* Get TA statistics for current frame */
 void pvr2_ta_get_stats(int *packets, int *vertices, int *polygons);
+
+/* Bounded opt-in hardware diagnostics; no parser state is changed. */
+typedef struct {
+    int raw_types[8], parameter_types[8], list_vertices[PVR2_NUM_LISTS];
+    int pending, vertex_type, current_list;
+    uint32_t pcw;
+} PVR2TADiagnostics;
+void pvr2_ta_get_diagnostics(PVR2TADiagnostics *out);
+
 
 /* ========== OpenGL Renderer API ========== */
 

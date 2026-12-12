@@ -164,11 +164,16 @@ void phantom_unresolved(SH4CPU*c){(void)c;unresolved_calls++;}
         sources="\n".join(source for v in all_variants for source in v["sources"])
         cpu_source=(LAB/'dcrecomp/src/recompiler/sh4_cpu.c').read_text(encoding='utf-8-sig')
         mmu=[]
-        for signature in ('static int mmu_matches(', 'static __attribute__((noinline)) Sh4MmuResult mmu_lookup_scalar(', 'static Sh4MmuResult mmu_lookup(', 'Sh4MmuResult sh4_mmu_translate('):
+        for signature in ('static int mmu_matches(', 'static __attribute__((noinline)) Sh4MmuResult mmu_lookup_scalar(',
+                          'static __attribute__((noinline)) uint64_t mmu_refine_candidates(',
+                          'static Sh4MmuResult mmu_lookup(', 'Sh4MmuResult sh4_mmu_translate('):
             first=cpu_source.index(signature);last=cpu_source.index('{',first)+1;depth=1
             while depth:
                 depth+=(cpu_source[last]=='{')-(cpu_source[last]=='}');last+=1
-            mmu.append(cpu_source[first:last])
+            function=cpu_source[first:last]
+            if 'mmu_refine_candidates(' in signature:
+                function='#if defined(__SSE2__)\n'+function+'\n#endif'
+            mmu.append(function)
         extra_files=[]
         if original:
             original_text,original_stats=identity.original_table_source(original['registry'])
@@ -644,7 +649,7 @@ class SharedGuardSize(unittest.TestCase):
         lab=self.folder/"lab";tools=lab/"dcrecomp/tools";tools.mkdir(parents=True)
         for name in ("static_recompile.py","emission_identity.py","sh4_disasm.py"):
             (tools/name).write_bytes((TOOLS/name).read_bytes())
-        for name in ("apprentissage.py","replaced_boot.py"):
+        for name in ("apprentissage.py","replaced_boot.py","wince_loaded_modules.py"):
             (lab/name).write_bytes((HERE/name).read_bytes())
         binary=self.folder/"synthetic.bin"
         data=bytearray(b'\x11'*0x120);data[:8]=words(0xb07e,9,0xb,9);data[0x100:0x106]=words(0xe007,0xb,9)

@@ -51,6 +51,12 @@ if(PHANTOM_DC_GENERIC_TEST)
   # seconds.
   # "SHELL:" keeps CMake from dropping it as a duplicate of the -O2 before -O0.
   target_compile_options(dcrecomp_core PRIVATE "SHELL:-O2")
+  # Complete code identities are checked at each native dispatch. Optimise
+  # their two bounded runtime loops independently of generated guest routines.
+  set_property(SOURCE
+    "${PAL_GENERATED_DIR}/src/game/boot_signatures.c"
+    "${PAL_GENERATED_DIR}/src/game/learned_table.c"
+    APPEND PROPERTY COMPILE_OPTIONS -O2)
   # Main RAM accessed inline from translated code (recompiler/sh4_cpu.h).
   target_compile_definitions(pal_probe PRIVATE SH4_FAST_RAM)
 else()

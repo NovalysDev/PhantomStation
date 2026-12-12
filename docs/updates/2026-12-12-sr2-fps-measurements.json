@@ -1,0 +1,72 @@
+{
+  "date": "2026-12-12",
+  "scope": "Sega Rally 2 Dreamcast, local native rendering, selected Desert race windows",
+  "engine_fingerprint": "f70e7ed63eba2142d2d03ba501c3c3673081bc7fbb39948633c62088671cb16e",
+  "native_runtime_sha256": "186b21e73824a9e1632b71173c2660360fb98478f27811bda23db8fd28e020ff",
+  "method": "Delta rendered-frame count / delta timestamps of completed native PPM captures. Cumulative menu FPS is excluded. HUD phase windows differ slightly, so gains are indicative.",
+  "windows": [
+    {
+      "run": "baseline",
+      "label": "reference_course",
+      "hud_start_seconds": 24.1,
+      "hud_end_seconds": 38.85,
+      "rendered_frames": 295,
+      "wall_seconds": 27.2961303,
+      "rendered_fps": 10.807392724088805
+    },
+    {
+      "run": "baseline",
+      "label": "earlier_reference_course",
+      "hud_start_seconds": 6.4,
+      "hud_end_seconds": 15.25,
+      "rendered_frames": 177,
+      "wall_seconds": 17.9708963,
+      "rendered_fps": 9.849258325529373
+    },
+    {
+      "run": "final",
+      "label": "final_nearest_course_phase",
+      "hud_start_seconds": 26.3,
+      "hud_end_seconds": 41.05,
+      "rendered_frames": 295,
+      "wall_seconds": 19.3007372,
+      "rendered_fps": 15.284390277071903
+    },
+    {
+      "run": "final",
+      "label": "final_earlier_course_phase",
+      "hud_start_seconds": 23.35,
+      "hud_end_seconds": 38.1,
+      "rendered_frames": 295,
+      "wall_seconds": 20.0557627,
+      "rendered_fps": 14.708989351973138
+    },
+    {
+      "run": "final",
+      "label": "final_early_course_phase",
+      "hud_start_seconds": 5.65,
+      "hud_end_seconds": 14.5,
+      "rendered_frames": 177,
+      "wall_seconds": 14.2321944,
+      "rendered_fps": 12.436592350087631
+    }
+  ],
+  "native_validation": {
+    "retained_source_runs_seconds": [
+      240,
+      240
+    ],
+    "final_exact_binary_seconds": 240,
+    "fatal_errors": 0,
+    "unresolved_calls": 0,
+    "clean_shutdown": true,
+    "audio_and_rendering_enabled": true,
+    "full_game_certified": false
+  },
+  "remaining": [
+    "Low course FPS",
+    "About7.9 seconds without rendered frames after the race, then rendering resumes",
+    "Other circuits and full-game completion not certified"
+  ],
+  "release_scope": "Development sources and real screenshots; v1.0.10 portable assets unchanged."
+}

@@ -120,6 +120,8 @@ class Source(unittest.TestCase):
         for taille, acces in ((8, 'READ'), (16, 'READ'), (32, 'READ'), (8, 'WRITE'), (16, 'WRITE'), (32, 'WRITE')):
             nom = ('uint%d_t sh4_read%d(SH4CPU *cpu, uint32_t addr) {' % (taille, taille) if acces == 'READ'
                    else 'void sh4_write%d(SH4CPU *cpu, uint32_t addr, uint%d_t val) {' % (taille, taille))
+            if taille == 32 and acces == 'READ':
+                nom = 'static uint32_t sh4_read32_impl(SH4CPU *cpu, uint32_t addr, bool *poll_due) {'
             with self.subTest(fonction=nom):
                 corps = fonction(nom)
                 traduction = '    uint32_t phys = translate_addr_cpu(cpu, addr, SH4_MMU_%s);\n' % acces
@@ -136,6 +138,8 @@ class Source(unittest.TestCase):
 
     def test_l_acces_direct_passe_par_les_memes_blocs(self):
         self.assertIn('    if (addr >= 0xFF000000) return p4_read32(cpu, addr);',
+                      fonction('static uint32_t sh4_read32_impl(SH4CPU *cpu, uint32_t addr, bool *poll_due) {'))
+        self.assertIn('return sh4_read32_impl(cpu, addr, NULL);',
                       fonction('uint32_t sh4_read32(SH4CPU *cpu, uint32_t addr) {'))
         self.assertIn('        if (addr >= 0xFF000000) { p4_write32(cpu, addr, val); return; }',
                       fonction('void sh4_write32(SH4CPU *cpu, uint32_t addr, uint32_t val) {'))

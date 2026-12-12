@@ -22,7 +22,8 @@ import sys
 _identity_tools = Path(__file__).resolve().parent / 'dcrecomp/tools'
 if _identity_tools.is_dir() and str(_identity_tools) not in sys.path:
     sys.path.insert(0, str(_identity_tools))
-from emission_identity import FORMAT, FILENAME, registry_from_metadata, write_table, add_checked_tail_resolver
+from emission_identity import FORMAT, FILENAME, GATE_POLICY, registry_from_metadata, write_table, add_checked_tail_resolver
+import wince_loaded_modules as wince_loaded
 
 SIGNATURE_BYTES = 32
 MAX_BLOCK_TARGETS = 4096
@@ -724,17 +725,20 @@ class Learned:
         self.root = root
         self.main: set[int] = set()
         self.blocks: list[dict] = []
+        self.wince_proofs: dict = {}
         state = root / 'profil.json'
         if state.is_file():
             data = json.loads(state.read_text(encoding='utf-8'))
             self.main = {int(x, 16) for x in data.get('principal', [])}
+            self.wince_proofs = wince_loaded.load_proofs(root, data.get('wince_proofs', []))
             for b in data.get('blocs', []):
                 path = root / b['fichier']
                 if path.is_file():
                     data = path.read_bytes(); base = int(b['base'], 16); disc = b.get('source') != 'fenetre'
                     virtuel = int(b['virtuel'], 16) if b.get('virtuel') is not None else None
                     targets = {int(x, 16) for x in b['cibles']}
-                    targets = {x for x in targets if plausible_entry(data, x - base, disc, virtuel)}
+                    named = wince_loaded.named_targets(data, base, virtuel, self.wince_proofs)
+                    targets = {x for x in targets if plausible_entry(data, x - base, disc, virtuel) or x in named}
                     if targets:
                         bloc = {'base': base, 'data': data, 'file': b['fichier'], 'targets': targets, 'disc': disc}
                         if virtuel is not None: bloc['virtuel'] = virtuel
@@ -808,6 +812,7 @@ class Learned:
         (--continue-past-end)."""
         for p in [b for b in self.blocks if _classe(b) is not None]:
             debut, fin = p['base'], p['base'] + len(p['data'])
+            named = wince_loaded.named_targets(p['data'], debut, p['virtuel'], self.wince_proofs)
             reste = []
             for b in self.blocks:
                 b_fin = b['base'] + len(b['data'])
@@ -817,7 +822,7 @@ class Learned:
                 if b.get('disc'): p['disc'] = True
                 for t in sorted(b['targets']):
                     if (lo <= t < hi and len(p['targets']) < MAX_BLOCK_TARGETS
-                            and plausible_entry(p['data'], t - debut, bool(p.get('disc')), p['virtuel'])):
+                            and (plausible_entry(p['data'], t - debut, bool(p.get('disc')), p['virtuel']) or t in named)):
                         p['targets'].add(t)
                 for a, z in ((b['base'], lo), (hi, b_fin)):
                     cibles = {t for t in b['targets'] if a <= t < z}
@@ -829,6 +834,7 @@ class Learned:
 
     def save(self):
         self.root.mkdir(parents=True, exist_ok=True)
+        self.wince_proofs = wince_loaded.save_proofs(self.root, self.wince_proofs)
         blocks = []
         for b in self.blocks:
             path = self.root / b['file']
@@ -839,7 +845,10 @@ class Learned:
             if b.get('virtuel') is not None: bloc['virtuel'] = f"0x{b['virtuel']:08X}"
             blocks.append(bloc)
         tmp = self.root / 'profil.json.tmp'
-        tmp.write_text(json.dumps({'principal': [f'0x{t:08X}' for t in sorted(self.main)], 'blocs': blocks},
+        state = {'principal': [f'0x{t:08X}' for t in sorted(self.main)], 'blocs': blocks}
+        if self.wince_proofs:
+            state['wince_proofs'] = sorted(self.wince_proofs)
+        tmp.write_text(json.dumps(state,
                                   indent=1) + '\n', encoding='utf-8')
         os.replace(tmp, self.root / 'profil.json')
 
@@ -860,25 +869,27 @@ class Learned:
                     b['targets'].add(t); nouveau += 1
         return nouveau
 
-    def merge_sessions(self, boot_end: int) -> int:
+    def merge_sessions(self, boot_end: int, *, boot_code: bytes | None = None) -> int:
         """Take in what the game met during normal play (see the launcher)."""
         new = 0
         if not self.root.is_dir(): return 0
         for session in sorted(self.root.glob('partie-*')):
             if not session.is_dir(): continue
-            new += self.merge_run(session, boot_end)
+            new += self.merge_run(session, boot_end, boot_code=boot_code)
             session.rename(session.with_name('fusionnee-' + session.name[len('partie-'):]))
         if new: self.save()
         return new
 
-    def merge_run(self, run_dir: Path, boot_end: int) -> int:
+    def merge_run(self, run_dir: Path, boot_end: int, *, boot_code: bytes | None = None,
+                  persist_proofs: bool = True) -> int:
         """Add what one hidden run reported; returns how many things were new."""
         listing = run_dir / 'appels.txt'
         # Le recorder ne crée le relevé qu'au premier appel inconnu. Même
         # sans cet appel, les tables gardées dans la mémoire de l'essai
         # peuvent désigner de nouvelles méthodes des modules déjà connus.
         lines = _recorder_lines(listing) if listing.is_file() and listing.resolve().parent == run_dir.resolve() else ()
-        new = 0
+        new = wince_loaded.merge_capture(self, run_dir, _nom_bloc, MAX_BLOCK_TARGETS,
+                                         persist=persist_proofs, boot_code=boot_code)
         for line in lines:
             parts = line.split()
             if len(parts) in (2, 3) and parts[0] == 'principal':
@@ -918,6 +929,19 @@ class Learned:
                 # dans un bloc de même disposition (_classe).
                 capture = {'base': base, 'virtuel': virtuel}
                 if not data: continue
+                if virtuel is not None:
+                    # The verified module chain can already have projected a
+                    # named export into an existing complete CODE section.
+                    # Physical page relocation must not create another copy.
+                    named_live = (virtuel + t-base) & 0x01ffffff
+                    already_projected = False
+                    for block in self.blocks:
+                        if block.get('virtuel') is None: continue
+                        projected = block['base'] + ((named_live-block['virtuel']) & 0x01ffffff)
+                        if (projected in block['targets'] and projected in wince_loaded.named_targets(
+                                block['data'], block['base'], block['virtuel'], self.wince_proofs)):
+                            already_projected = True; break
+                    if already_projected: continue
                 if virtuel is not None and not disc:
                     # Mêmes octets qu'un programme du disque vu en ligne : même
                     # confiance, comme ci-dessous pour un bloc trouvé.
@@ -957,7 +981,8 @@ class Learned:
                 entry_data = owner['data'] if owner is not None else data
                 entry_base = owner['base'] if owner is not None else base
                 entry_virtuel = owner.get('virtuel') if owner is not None else virtuel
-                if not plausible_entry(entry_data, t - entry_base, disc, entry_virtuel):
+                named = wince_loaded.named_targets(entry_data, entry_base, entry_virtuel, self.wince_proofs)
+                if not plausible_entry(entry_data, t - entry_base, disc, entry_virtuel) and t not in named:
                     continue
                 if owner is None:
                     owner = {'base': base, 'data': data, 'file': _nom_bloc(base, data, virtuel),
@@ -986,13 +1011,16 @@ def fichiers_a_ranger(boot_sha1: str) -> list[tuple[Path, str]]:
     racine = cache_root(boot_sha1)
     profil = racine / 'profil.json'
     if not profil.is_file(): return []
-    try: blocs = json.loads(profil.read_text(encoding='utf-8')).get('blocs', [])
+    try:
+        state = json.loads(profil.read_text(encoding='utf-8'))
+        blocs = state.get('blocs', [])
     except ValueError: return []
     fichiers = [(profil, 'apprentissage/profil.json')]
     for b in blocs:
         nom = str(b.get('fichier', ''))
         if re.fullmatch(r'bloc-[0-9a-f]{12}\.bin', nom) and (racine / nom).is_file():
             fichiers.append((racine / nom, 'apprentissage/' + nom))
+    fichiers.extend(wince_loaded.proof_files(racine, state.get('wince_proofs', [])))
     return fichiers
 
 
@@ -1007,6 +1035,9 @@ def fusionner_paquet(learned: 'Learned', paquet: Path, boot_sha1: str) -> int:
             data = json.loads(z.read('apprentissage/profil.json').decode('utf-8'))
         except (KeyError, ValueError, UnicodeError):
             return 0
+        incoming_proofs = wince_loaded.zip_proofs(z, data.get('wince_proofs', []), learned.root, persist=False)
+        combined_proofs = wince_loaded.combine_proofs(learned.wince_proofs, incoming_proofs)
+        learned.wince_proofs = wince_loaded.save_proofs(learned.root, combined_proofs)
         nouveau = 0
         for t in data.get('principal', []):
             v = int(t, 16)
@@ -1025,12 +1056,19 @@ def fusionner_paquet(learned: 'Learned', paquet: Path, boot_sha1: str) -> int:
                     continue
                 virtuel = int(virtuel, 16) if virtuel is not None else None
                 if nom != _nom_bloc(base, octets, virtuel): continue
+                disc = b.get('source') != 'fenetre'
+                named = wince_loaded.named_targets(octets, base, virtuel, learned.wince_proofs)
+                cibles = {t for t in cibles if plausible_entry(octets, t-base, disc, virtuel) or t in named}
+                if not cibles: continue
                 bloc = {'base': base, 'data': octets, 'file': nom,
-                        'targets': cibles, 'disc': b.get('source') != 'fenetre'}
+                        'targets': cibles, 'disc': disc}
                 if virtuel is not None: bloc['virtuel'] = virtuel
                 learned.blocks.append(bloc)
                 nouveau += len(cibles)
             else:
+                named = wince_loaded.named_targets(existant['data'], existant['base'], existant.get('virtuel'), learned.wince_proofs)
+                cibles = {t for t in cibles if plausible_entry(existant['data'], t-existant['base'],
+                          bool(existant.get('disc')), existant.get('virtuel')) or t in named}
                 plus = cibles - existant['targets']
                 existant['targets'] |= plus; nouveau += len(plus)
     # Un jeu compilé avant la fusion des fenêtres en apporte encore des copies.
@@ -1101,13 +1139,18 @@ def translate_block(block: dict, work: Path, recompile, stage: Path, translator:
         targets |= fonctions_du_module(block['data'], block['base'], block['virtuel'])
     targets_text = ''.join(f'0x{t:08X}\n' for t in sorted(targets))
     marker = out / 'cibles.txt'
-    stamp = f'# {translator} {FORMAT}\n' + targets_text
+    runtime_pc_literals = block.get('virtuel') is not None
+    stamp = f'# {translator} {FORMAT} {GATE_POLICY} runtime-pc-literals={int(runtime_pc_literals)}\n' + targets_text
     if not (marker.is_file() and marker.read_text(encoding='ascii') == stamp):
         if out.exists(): shutil.rmtree(out)
         out.mkdir(parents=True)
         (out / 'bloc.bin').write_bytes(block['data'])
         (out / 'entrees.txt').write_text(targets_text, encoding='ascii')
-        recompile(out / 'bloc.bin', out / 'src/game', out / 'include/game', block['base'], out / 'entrees.txt')
+        if runtime_pc_literals:
+            recompile(out / 'bloc.bin', out / 'src/game', out / 'include/game', block['base'],
+                      out / 'entrees.txt', runtime_pc_literals=True)
+        else:
+            recompile(out / 'bloc.bin', out / 'src/game', out / 'include/game', block['base'], out / 'entrees.txt')
         marker.write_text(stamp, encoding='ascii')
     import json
     metadata_path = out / 'src/game' / FILENAME
@@ -1153,7 +1196,12 @@ def translate_block(block: dict, work: Path, recompile, stage: Path, translator:
         for name in FUNC_DEF.findall(text):
             if name not in by_name:
                 raise ValueError('An emitted function has no complete identity proof')
-            entries.append(by_name[name])
+            row = by_name[name]
+            if runtime_pc_literals:
+                # Only this path supplies runtime PC-relative literals and
+                # permits the separately guarded virtual-relocation fallback.
+                row = dict(row, virtual_block=True)
+            entries.append(row)
     registry_path = stage / 'src/game' / ('guards-' + key + '.json')
     _write_if_changed(registry_path, json.dumps(registry, sort_keys=True, separators=(',', ':')))
     if nouveaux_legers:
@@ -1180,7 +1228,7 @@ def patch_dispatch(stage: Path):
     path = stage / 'src/game/dispatch_table.c'
     text = path.read_text(encoding='utf-8')
     if 'phantom_learned_function' in text:
-        checked = add_checked_tail_resolver(_virtual_lookup(text))
+        checked = _test_stop_on_unresolved(add_checked_tail_resolver(_virtual_lookup(text)))
         if checked != text:
             path.write_text(checked, encoding='utf-8', newline='\n')
         return
@@ -1225,8 +1273,42 @@ def patch_dispatch(stage: Path):
                         '              if (cpu->r[15] != sp0 || (sh4_sp_loads != sp_loads && cpu->pr != ret))\n'
                         '                  phantom_stack_switched(cpu, sp0, ret, sh4_sp_loads != sp_loads); }\n', 1)
     text = text.replace(miss, '    else {\n        phantom_unresolved(cpu);\n' + miss[len('    else {\n'):], 1)
-    text = add_checked_tail_resolver(_virtual_lookup(text))
+    text = _test_stop_on_unresolved(add_checked_tail_resolver(_virtual_lookup(text)))
     path.write_text(text, encoding='utf-8', newline='\n')
+
+
+def _test_stop_on_unresolved(text: str) -> str:
+    """Optional first-failure boundary, after the recorder closed its files.
+
+    The normal dispatcher and its terminal copy both record before calling
+    this helper. It never returns to guest callers in this explicitly enabled
+    test mode; exit runs the existing RAM/AICA atexit hook instead of inventing
+    a guest RTS, unwinding a partial prologue, or jumping across native fibers.
+    """
+    recorder = '        phantom_unresolved(cpu);\n'
+    guarded = recorder + '        phantom_test_stop_on_unresolved(cpu);\n'
+    signature = 'static void phantom_test_stop_on_unresolved(SH4CPU *cpu) {'
+    if signature in text:
+        if text.count(guarded) != text.count(recorder):
+            raise RuntimeError('Arrêt de diagnostic incomplet dans le répartiteur Dreamcast.')
+        return text
+    anchor = 'void sh4_call_indirect(SH4CPU *cpu) {\n'
+    if text.count(anchor) != 1 or text.count(recorder) != 2:
+        raise RuntimeError('Table de répartition Dreamcast inattendue pour le diagnostic.')
+    helper = r'''#include <stdlib.h>
+/* Test-only: capture first, then terminate without returning to guest code. */
+static void phantom_test_stop_on_unresolved(SH4CPU *cpu) {
+    const char *stop = getenv("DCRECOMP_TEST_STOP_ON_UNRESOLVED");
+    if (stop && stop[0] == '1' && stop[1] == '\0') {
+        fprintf(stderr, "[DISPATCH] unresolved call to 0x%08X (pr=0x%08X) [test stop]\n",
+                cpu->pc, cpu->pr);
+        fflush(NULL);
+        exit(1);
+    }
+}
+
+'''
+    return text.replace(recorder, guarded).replace(anchor, helper + anchor, 1)
 
 
 # Code appris dans une autre disposition des pages Windows CE (voir
@@ -1313,6 +1395,15 @@ def _valid_learning_records(out: Path, code: bytes, known_blocks: list[dict] | N
     if listing.resolve().parent != run:
         return False
     lines = _recorder_lines(listing)
+    proofs = {}
+    pointer = out / wince_loaded.RUN_MANIFEST
+    try:
+        if pointer.resolve().parent == run and pointer.is_file():
+            state = json.loads(pointer.read_bytes())
+            if isinstance(state, dict) and state.get('format') == 'phantom-wince-module-run-v1':
+                proofs = wince_loaded.load_proofs(out, state.get('proofs'))
+    except (OSError, ValueError, TypeError):
+        pass
     found = False
     for line in lines:
         parts = line.split()
@@ -1362,7 +1453,8 @@ def _valid_learning_records(out: Path, code: bytes, known_blocks: list[dict] | N
                             and block['data'][off:off + len(data)] == data):
                         disc = True
                         break
-            if not plausible_entry(data, target - base, disc, virtual):
+            named = wince_loaded.named_targets(data, base, virtual, proofs)
+            if not plausible_entry(data, target - base, disc, virtual) and target not in named:
                 return False
         else:
             return False
@@ -1381,7 +1473,8 @@ def _learning_progress_after_error(out: Path, boot: Path) -> int:
         learned = Learned(root)
         if not _valid_learning_records(out, layout.code, learned.blocks):
             return 0
-        return learned.merge_run(out, 0x8C010000 + len(layout.code))
+        return learned.merge_run(out, 0x8C010000 + len(layout.code), boot_code=layout.code,
+                                 persist_proofs=False)
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
         # A missing/corrupt record, boot or cache cannot turn an error into
         # a successful learning step. The caller keeps its strict failure.
@@ -1433,6 +1526,7 @@ def learning_run(exe: Path, boot: Path, disc: Path, out: Path, seconds: int = 75
             result = subprocess.run([str(exe), str(boot), str(disc)], cwd=exe.parent, env=env, stdout=log,
                                     stderr=subprocess.STDOUT, timeout=seconds + 20,
                                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            wince_loaded.capture_ram(memoire, out)
             garder_mots_memoire(memoire, out / MOTS_MEMOIRE, memoire_propre)
             if os.getenv('PHANTOM_DC_STRICT_LEARN') == '1' and result.returncode:
                 progress = _learning_progress_after_error(out, boot) if result.returncode == 1 else 0
@@ -1442,6 +1536,7 @@ def learning_run(exe: Path, boot: Path, disc: Path, out: Path, seconds: int = 75
                     return
                 raise RuntimeError('Le moteur d’essai s’est arrêté avec le code ' + str(result.returncode) + '.')
         except subprocess.TimeoutExpired:
+            wince_loaded.capture_ram(memoire, out)
             garder_mots_memoire(memoire, out / MOTS_MEMOIRE, memoire_propre)
             if os.getenv('PHANTOM_DC_STRICT_LEARN') == '1':
                 raise RuntimeError('Le moteur d’essai ne s’est pas fermé dans le délai prévu.')

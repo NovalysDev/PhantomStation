@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
@@ -95,43 +95,46 @@ class DreamcastGameForm : Form {
     // Optional local repair for this exact cached runtime. The original game
     // package is untouched; a repair is never used for a different build.
     static string CorrectedRuntime(string original) {
+        // The packaged baseline must remain verified even when optional
+        // repairs are stale, incomplete, unreadable, or were changed locally.
+        string originalHash=UniqueLauncher.VerifiedPreparedRuntimeHash(original);
         string folder=Path.GetDirectoryName(original);
         string marker=Path.Combine(folder,"dreamcast-correction.sha256");
-        if(!File.Exists(marker)) return original;
-        if(new FileInfo(marker).Length>256) throw new IOException("La vérification de la correction Dreamcast est invalide.");
-        string[] lines=File.ReadAllLines(marker);
-        if(lines.Length!=2 || !System.Text.RegularExpressions.Regex.IsMatch(lines[0],"^[0-9a-f]{64}$") ||
-           !System.Text.RegularExpressions.Regex.IsMatch(lines[1],"^[0-9a-f]{64}$"))
-            throw new IOException("La vérification de la correction Dreamcast est invalide.");
-        string corrected=Path.Combine(folder,"dreamcast-correction.exe");
-        if(!File.Exists(corrected)) throw new IOException("Le moteur Dreamcast corrigé est introuvable.");
-        using(var sha=System.Security.Cryptography.SHA256.Create()) {
-            string originalHash, correctedHash;
-            using(var f=File.OpenRead(original)) originalHash=BitConverter.ToString(sha.ComputeHash(f)).Replace("-","").ToLowerInvariant();
-            using(var f=File.OpenRead(corrected)) correctedHash=BitConverter.ToString(sha.ComputeHash(f)).Replace("-","").ToLowerInvariant();
-            if(originalHash!=lines[0]) return original;
-            if(correctedHash!=lines[1])
-                throw new IOException("Le moteur Dreamcast corrigé est endommagé ; il n’a pas été lancé.");
-        }
-        return corrected;
+        try {
+            if(!UniqueLauncher.SafeCacheFile(marker) || new FileInfo(marker).Length>256) return original;
+            string[] lines=File.ReadAllLines(marker);
+            if(lines.Length!=2 || !System.Text.RegularExpressions.Regex.IsMatch(lines[0],"^[0-9a-f]{64}$") ||
+               !System.Text.RegularExpressions.Regex.IsMatch(lines[1],"^[0-9a-f]{64}$") || lines[0]!=originalHash) return original;
+            string corrected=Path.Combine(folder,"dreamcast-correction.exe");
+            if(!UniqueLauncher.SafeCacheFile(corrected)) return original;
+            using(var sha=System.Security.Cryptography.SHA256.Create()) using(var f=File.OpenRead(corrected))
+                if(BitConverter.ToString(sha.ComputeHash(f)).Replace("-","").ToLowerInvariant()!=lines[1]) return original;
+            return corrected;
+        } catch(IOException) { return original; }
+          catch(UnauthorizedAccessException) { return original; }
+          catch(System.Security.SecurityException) { return original; }
     }
     static string TrialRuntime(string original) {
         string baseline=CorrectedRuntime(original);
         if(Environment.GetEnvironmentVariable("PHANTOM_DC_TRIAL")!="1") return baseline;
         string folder=Path.GetDirectoryName(original), marker=Path.Combine(folder,"dreamcast-candidat.sha256");
         string trial=Path.Combine(folder,"dreamcast-candidat.exe");
-        if(!File.Exists(marker)||!File.Exists(trial)||new FileInfo(marker).Length>256) return baseline;
-        string[] lines=File.ReadAllLines(marker);
-        if(lines.Length!=3) return baseline;
-        foreach(string line in lines) if(!System.Text.RegularExpressions.Regex.IsMatch(line,"^[0-9a-f]{64}$")) return baseline;
-        using(var sha=System.Security.Cryptography.SHA256.Create()) {
-            string first, current, candidate;
-            using(var f=File.OpenRead(original)) first=BitConverter.ToString(sha.ComputeHash(f)).Replace("-","").ToLowerInvariant();
-            using(var f=File.OpenRead(baseline)) current=BitConverter.ToString(sha.ComputeHash(f)).Replace("-","").ToLowerInvariant();
-            using(var f=File.OpenRead(trial)) candidate=BitConverter.ToString(sha.ComputeHash(f)).Replace("-","").ToLowerInvariant();
-            if(first!=lines[0]||current!=lines[1]||candidate!=lines[2]) return baseline;
-        }
-        return trial;
+        try {
+            if(!UniqueLauncher.SafeCacheFile(marker)||!UniqueLauncher.SafeCacheFile(trial)||new FileInfo(marker).Length>256) return baseline;
+            string[] lines=File.ReadAllLines(marker);
+            if(lines.Length!=3) return baseline;
+            foreach(string line in lines) if(!System.Text.RegularExpressions.Regex.IsMatch(line,"^[0-9a-f]{64}$")) return baseline;
+            using(var sha=System.Security.Cryptography.SHA256.Create()) {
+                string first, current, candidate;
+                using(var f=File.OpenRead(original)) first=BitConverter.ToString(sha.ComputeHash(f)).Replace("-","").ToLowerInvariant();
+                using(var f=File.OpenRead(baseline)) current=BitConverter.ToString(sha.ComputeHash(f)).Replace("-","").ToLowerInvariant();
+                using(var f=File.OpenRead(trial)) candidate=BitConverter.ToString(sha.ComputeHash(f)).Replace("-","").ToLowerInvariant();
+                if(first!=lines[0]||current!=lines[1]||candidate!=lines[2]) return baseline;
+            }
+            return trial;
+        } catch(IOException) { return baseline; }
+          catch(UnauthorizedAccessException) { return baseline; }
+          catch(System.Security.SecurityException) { return baseline; }
     }
     async void StartGame(object sender,EventArgs e) {
         play.Enabled=false;

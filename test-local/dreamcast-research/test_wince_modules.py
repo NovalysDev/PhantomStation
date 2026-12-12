@@ -56,6 +56,36 @@ def image(compressed_exports=False, romhdr=True):
 
 
 class WinceModules(unittest.TestCase):
+    def test_forwarder_in_code_section_is_not_an_export_function(self):
+        code=bytearray(image())
+        # A PE export points inside the export directory: this is a forwarder
+        # string, even when the image marks that entire section executable.
+        struct.pack_into('<I',code,0x3400+24+20,0x60000020)
+        struct.pack_into('<I',code,0x2834,0x2028)
+        code[0x2828:0x282c]=b'X.f\0'
+        found=module_entries(bytes(code))
+        self.assertNotIn(0x8c012828,found)
+        self.assertIn(0x8c012000,found)
+
+    def test_export_directory_end_is_exclusive(self):
+        code=bytearray(image())
+        struct.pack_into('<I',code,0x3400+24+20,0x60000020)
+        struct.pack_into('<I',code,0x2834,0x2040)
+        struct.pack_into('<2H',code,0x2840,0x000b,0x0009)
+        self.assertIn(0x8c012840,module_entries(bytes(code)))
+
+    def test_named_export_holes_odd_and_forwarded_targets_are_excluded(self):
+        code=bytearray(image())
+        struct.pack_into('<I',code,0x3400+24+20,0x60000020)
+        struct.pack_into('<I',code,0x2814,5)
+        struct.pack_into('<5I',code,0x2830,0x1000,0,0x1021,0x2028,0x2050)
+        struct.pack_into('<2H',code,0x2850,0x000b,0x0009)
+        found=module_entries(bytes(code))
+        self.assertIn(0x8c012000,found)
+        self.assertIn(0x8c012850,found)
+        self.assertNotIn(0x8c012021,found)
+        self.assertNotIn(0x8c012828,found)
+
     def test_lit_la_table_des_modules(self):
         modules = rom_modules(image())
         self.assertEqual([m.name for m in modules], ['prog.exe', 'lib.dll'])

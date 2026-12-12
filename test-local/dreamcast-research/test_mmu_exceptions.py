@@ -149,6 +149,7 @@ class MmuExceptionTests(unittest.TestCase):
                  function('void sh4_take_exception('), function('void sh4_sr_restored('),
                  function('void sh4_ldtlb('), function('static int mmu_matches('),
                  function('static __attribute__((noinline)) Sh4MmuResult mmu_lookup_scalar('),
+                 '#if defined(__SSE2__)\n' + function('static __attribute__((noinline)) uint64_t mmu_refine_candidates(') + '\n#endif',
                  function('static Sh4MmuResult mmu_lookup('), function('Sh4MmuResult sh4_mmu_translate('),
                  function('static uint32_t mmu_event(Sh4MmuAccess access, Sh4MmuResult result) {'),
                  'int (*sh4_mmu_exception_hook)(SH4CPU *, uint32_t, Sh4MmuAccess, Sh4MmuResult);',

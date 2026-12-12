@@ -52,6 +52,11 @@ class MmuPrefilterTests(unittest.TestCase):
         # Test-only selection compiles the installed non-SSE2 fallback too.
         cls.candidate = cls.candidate.replace('#if defined(__SSE2__)',
             '#if defined(__SSE2__) && !defined(PROBE_SCALAR)', 1)
+        refine = extract_function(core,
+            'static __attribute__((noinline)) uint64_t mmu_refine_candidates(')
+        # Include the actual helper in the candidate and mutation corpus. The
+        # scalar probe still selects the lookup's installed fallback above.
+        cls.candidate = '#if defined(__SSE2__)\n' + refine + '\n#endif\n' + cls.candidate
         cls.prefix = '''#include "recompiler/sh4_cpu.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -95,6 +100,9 @@ class MmuPrefilterTests(unittest.TestCase):
     def test_corpus_rejects_strict_filter_early_exit_and_lost_urc(self):
         mutants = {
             'coarse-too-strict': self.candidate.replace('0xFFF00100u', '0xFFFFF100u', 1),
+            'refine-large-pages': self.candidate.replace(
+                '__m128i small = _mm_cmpeq_epi32(_mm_and_si128(data, big_bit), zero);',
+                '__m128i small = _mm_cmpeq_epi32(zero, zero);', 1),
             'stop-first-hit': self.candidate.replace('        page_mask = mask;\n',
                                                     '        page_mask = mask;\n        break;\n', 1),
             'omit-urc': self.candidate.replace(

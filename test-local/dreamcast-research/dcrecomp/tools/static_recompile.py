@@ -223,6 +223,9 @@ class SH4Recompiler:
         self._identity_capture = None
         self.guarded_native_calls = GUARDED_NATIVE_CALLS
         self.relocatable_code = RELOCATABLE
+        # Loaded WinCE DLLs can move to another virtual base. Their literal
+        # pools then contain fixups and import slots from that live instance.
+        self.runtime_pc_literals = RUNTIME_PC_LITERALS
 
     def runtime_literals(self):
         """Literal-pool words the program may rewrite while it runs.
@@ -384,6 +387,8 @@ class SH4Recompiler:
             self.entry_hints |= self._setjmp_continuations() | callback_context_continuations(self)
             self.entry_hints |= self._call_return_continuations()
         self._resolve_mid_entries()
+        if self.guarded_native_calls:
+            self._promote_direct_continuation_entries()
 
     def _call_return_continuations(self):
         """Return sites callable after guest context changes discard host frames.
@@ -532,20 +537,129 @@ class SH4Recompiler:
         Treating these as mid-function entries makes the branch land where it
         was supposed to.
         """
-        targets = set()
+        return {target for targets in self._external_branch_targets_by_owner().values()
+                for target in targets}
+
+    def _external_branch_targets_by_owner(self, include_slots=False):
+        targets = {}
         for addr, info in self.functions.items():
             offset = self.addr_to_offset(addr)
             end = self.addr_to_offset(info['end'])
             if offset < 0 or end > self.size:
                 continue
+            local_labels = set()
+            if include_slots:
+                # The emitter's first pass already labels these local jumps;
+                # they become gotos, never direct func_ continuations. Only
+                # branches exposed later by a separately entered slot need
+                # the broader candidate index below.
+                cursor = offset
+                while cursor < end - 1:
+                    pc = self.offset_to_addr(cursor)
+                    _, branch, target, delay = self.recompile_instruction(self.read_u16(cursor), pc)
+                    if branch and isinstance(target, int) and addr <= target < info['end']:
+                        local_labels.add(target)
+                    cursor += 4 if self._takes_delay_slot(cursor, delay) else 2
             while offset < end - 1:
                 pc = self.offset_to_addr(offset)
                 opcode = self.read_u16(offset)
                 _, is_branch, target, has_delay = self.recompile_instruction(opcode, pc)
                 if is_branch and isinstance(target, int):
-                    if not (addr <= target < info['end']):
-                        targets.add(target)
-                offset += 4 if self._takes_delay_slot(offset, has_delay) else 2
+                    if not (addr <= target < info['end']) or (include_slots and target not in local_labels):
+                        targets.setdefault(addr, set()).add(target)
+                offset += 4 if not include_slots and self._takes_delay_slot(offset, has_delay) else 2
+        return targets
+
+    def _promote_direct_continuation_entries(self):
+        """Expose actual direct tails after all table/slot hints are known.
+
+        A newly exposed table entry can stop being another branch's delay
+        slot. Its direct tail was then absent from the earlier discovery walk,
+        although the final C calls it. Add a shared entry in the existing
+        containing function, never a new function boundary or guessed opcode.
+        Only a continuation in the reachable emitted proof can add an entry.
+        The hints grow monotonically within the finite set of even image PCs.
+        """
+        import bisect
+
+        ordered = sorted(self.functions)
+        following = dict(zip(ordered, ordered[1:] + [None]))
+        saved_identities = self.emission_identities
+        self.emission_identities = {}
+        promoted_count = 0
+        try:
+            while True:
+                public = set(self.functions) | self.mid_entry_addrs
+                constant_braf = self._constant_braf_targets_by_owner()
+                candidates = {
+                    owner: {target for target in targets - public
+                            if self.base <= target < self.base + self.size and not target & 1}
+                    # The final emitter can expose a slot via a local label,
+                    # even before it has a public entry. This broad index also
+                    # sees those words; the actual reachable Capture below is
+                    # the sole authority for promoting their destinations.
+                    for owner, targets in self._external_branch_targets_by_owner(include_slots=True).items()
+                }
+                for owner, sites in constant_braf.items():
+                    candidates.setdefault(owner, set()).update(set(sites.values()) - public)
+                proposed = set()
+                for owner, targets in candidates.items():
+                    if not targets:
+                        continue
+                    self.recompile_function(owner, self.functions[owner], following[owner])
+                    emitted = self.emission_identities[owner]
+                    proposed |= targets & set(emitted['continuations'])
+                    # These BRAF destinations previously had local goto arms.
+                    # Checked dynamic tails now need a public shared entry.
+                    # The site must be in the actual reachable emission, not
+                    # merely decode like BRAF in an unused data word.
+                    reached = {row[0] for row in emitted['instructions']}
+                    proposed |= {target for pc, target in constant_braf.get(owner, {}).items()
+                                 if pc in reached and target in targets}
+                additions = set()
+                emittable = {}
+                previous_hints = self.entry_hints
+                # A proved direct destination can itself be a consumed slot.
+                # Test the emission walk with those destinations named, as the
+                # real emitter does when preserving separately entered slots.
+                self.entry_hints = previous_hints | proposed
+                try:
+                    for target in proposed:
+                        index = bisect.bisect_right(ordered, target) - 1
+                        if index < 0:
+                            continue
+                        owner = ordered[index]
+                        if owner not in emittable:
+                            emittable[owner] = self._emittable_addrs(owner, self.functions[owner]['end'])
+                        if target in emittable[owner]:
+                            additions.add(target)
+                finally:
+                    self.entry_hints = previous_hints
+                additions -= self.entry_hints
+                if not additions:
+                    break
+                promoted_count += len(additions)
+                self.entry_hints |= additions
+                self._register_boundary_continuations()
+                if SETJMP_SITES:
+                    self.entry_hints |= self._setjmp_continuations() | callback_context_continuations(self)
+                    self.entry_hints |= self._call_return_continuations()
+                self._resolve_mid_entries()
+                self.emission_identities.clear()
+        finally:
+            # Dry emission discovers entries; only the real output pass owns
+            # the metadata exported with generated sources.
+            self.emission_identities = saved_identities
+        if promoted_count:
+            print(f"Promoted {promoted_count} emitted direct continuation entries")
+
+    def _constant_braf_targets_by_owner(self):
+        targets = {}
+        for owner, info in self.functions.items():
+            for pc in range(owner, info['end'] - 1, 2):
+                target = self._braf_constant_target(self.addr_to_offset(pc))
+                if target is not None:
+                    targets.setdefault(owner, {})[pc] = target
         return targets
 
     def _takes_delay_slot(self, offset, has_delay):
@@ -789,6 +903,8 @@ class SH4Recompiler:
     def _jsr_literal_target(self, offset, rn):
         """The address a JSR @rn calls when rn was loaded from a literal just
         before and left alone since."""
+        if self.runtime_pc_literals:
+            return None
         for j in range(offset - 2, max(-2, offset - 22), -2):
             if j < 0:
                 break
@@ -821,10 +937,21 @@ class SH4Recompiler:
             return call
         return f"if (!phantom_ctx_save(phantom_setjmp_slot(cpu))) {call} /* setjmp 0x{target:08X} */"
 
-    def recompile_instruction(self, opcode, pc):
+    def recompile_instruction(self, opcode, pc, *, delay_slot=False):
         if getattr(self, '_identity_capture', None) is not None:
             self._identity_capture.read(pc, 2)
-        result = self._recompile_instruction(opcode, pc)
+        result = self._recompile_instruction(opcode, pc, delay_slot=delay_slot)
+        # FD traps before all floating instructions, including accesses to the
+        # FPU system registers. The OS, rather than a host reset of FPSCR, owns
+        # the lazy restore. A separately entered slot is an ordinary instruction.
+        fpu = ((opcode & 0xF000) == 0xF000 and opcode != 0xFFFD) or (
+            (opcode & 0xF0FF) in (0x005A, 0x006A, 0x405A, 0x406A,
+                                    0x4052, 0x4062, 0x4056, 0x4066))
+        if fpu:
+            code, *rest = result
+            check = (f"if (cpu->sr & SR_FD) sh4_fpu_disabled(cpu, "
+                     f"0x{pc:08X}u{_code_reloc()}, {int(delay_slot)}); ")
+            result = (check + code, *rest)
         # With --sp-loads, an instruction that loads the stack pointer - rather
         # than moving it by a frame - is counted. That is what tells a context
         # switch (a kernel or longjmp loading another stack) from a function
@@ -836,7 +963,7 @@ class SH4Recompiler:
                 result = (code + " sh4_sp_loads++;", *rest)
         return result
 
-    def _recompile_instruction(self, opcode, pc):
+    def _recompile_instruction(self, opcode, pc, *, delay_slot=False):
         """
         Translate a single SH-4 instruction to C code.
         Returns (c_code, is_branch, branch_target, is_delay_slot_insn).
@@ -847,6 +974,7 @@ class SH4Recompiler:
         i = opcode & 0xFF
         d8 = opcode & 0xFF
         d12 = opcode & 0xFFF
+        fpu_site = f"0x{pc:08X}u{_code_reloc()}, {int(delay_slot)}"
 
         # ---- LDTLB ----
         if opcode == 0x0038:
@@ -902,7 +1030,7 @@ class SH4Recompiler:
             addr = (pc & 0xFFFFFFFC) + 4 + disp
             # Read the literal from the binary
             off = self.addr_to_offset(addr)
-            if 0 <= off < self.size - 3 and addr not in self.runtime_literals():
+            if not self.runtime_pc_literals and 0 <= off < self.size - 3 and addr not in self.runtime_literals():
                 val = self.read_u32(off)
                 # A compiler loads 0 with MOV #0, never from a literal pool, so
                 # a zero slot is one the program fills while it runs. Crazy
@@ -920,7 +1048,7 @@ class SH4Recompiler:
             disp = d8 * 2
             addr = pc + 4 + disp
             off = self.addr_to_offset(addr)
-            if 0 <= off < self.size - 1 and (addr & ~3) not in self.runtime_literals():
+            if not self.runtime_pc_literals and 0 <= off < self.size - 1 and (addr & ~3) not in self.runtime_literals():
                 val = struct.unpack_from('<H', self.data, off)[0]
                 sval = val if val < 0x8000 else val - 0x10000
                 if getattr(self, '_identity_capture', None) is not None:
@@ -1221,7 +1349,7 @@ class SH4Recompiler:
         if (opcode & 0xF0FF) == 0x405A:  # LDS Rm, FPUL
             return f"cpu->fpul = cpu->r[{n}];", False, None, False
         if (opcode & 0xF0FF) == 0x406A:  # LDS Rm, FPSCR
-            return f"cpu->fpscr = cpu->r[{n}];", False, None, False
+            return f"sh4_set_fpscr(cpu, cpu->r[{n}]);", False, None, False
 
         # ---- STS.L/LDS.L (push/pop system registers) ----
         if (opcode & 0xF0FF) == 0x4022:  # STS.L PR, @-Rn
@@ -1237,13 +1365,13 @@ class SH4Recompiler:
         if (opcode & 0xF0FF) == 0x4006:  # LDS.L @Rm+, MACH
             return f"cpu->mach = sh4_read32(cpu, cpu->r[{n}]); cpu->r[{n}] += 4;", False, None, False
         if (opcode & 0xF0FF) == 0x4052:  # STS.L FPUL, @-Rn
-            return f"{{ uint32_t address = cpu->r[{n}] - 4u; sh4_write32(cpu, address, cpu->fpul); cpu->r[{n}] = address; }}", False, None, False
+            return f"sh4_fpu_store_sys_at(cpu, {n}, 0, {fpu_site});", False, None, False
         if (opcode & 0xF0FF) == 0x4056:  # LDS.L @Rm+, FPUL
-            return f"cpu->fpul = sh4_read32(cpu, cpu->r[{n}]); cpu->r[{n}] += 4;", False, None, False
+            return f"sh4_fpu_load_sys_at(cpu, {n}, 0, {fpu_site});", False, None, False
         if (opcode & 0xF0FF) == 0x4062:  # STS.L FPSCR, @-Rn
-            return f"{{ uint32_t address = cpu->r[{n}] - 4u; sh4_write32(cpu, address, cpu->fpscr); cpu->r[{n}] = address; }}", False, None, False
+            return f"sh4_fpu_store_sys_at(cpu, {n}, 1, {fpu_site});", False, None, False
         if (opcode & 0xF0FF) == 0x4066:  # LDS.L @Rm+, FPSCR
-            return f"cpu->fpscr = sh4_read32(cpu, cpu->r[{n}]); cpu->r[{n}] += 4;", False, None, False
+            return f"sh4_fpu_load_sys_at(cpu, {n}, 1, {fpu_site});", False, None, False
 
         # ---- STC/LDC (control registers) ----
         if (opcode & 0xF0FF) == 0x0002:  # STC SR, Rn
@@ -1375,17 +1503,17 @@ class SH4Recompiler:
         if (opcode & 0xF00F) == 0xF00C:  # FMOV
             return f"sh4_fmov_reg(cpu, {n}, {m});", False, None, False
         if (opcode & 0xF00F) == 0xF008:  # FMOV.S @Rm, FRn
-            return f"sh4_fmov_load(cpu, {n}, cpu->r[{m}]);", False, None, False
+            return f"sh4_fmov_load_at(cpu, {n}, cpu->r[{m}], {fpu_site});", False, None, False
         if (opcode & 0xF00F) == 0xF00A:  # FMOV.S FRm, @Rn
-            return f"sh4_fmov_store(cpu, {m}, cpu->r[{n}]);", False, None, False
+            return f"sh4_fmov_store_at(cpu, {m}, cpu->r[{n}], {fpu_site});", False, None, False
         if (opcode & 0xF00F) == 0xF009:  # FMOV.S @Rm+, FRn
-            return f"sh4_fmov_load_inc(cpu, {n}, {m});", False, None, False
+            return f"sh4_fmov_load_inc_at(cpu, {n}, {m}, {fpu_site});", False, None, False
         if (opcode & 0xF00F) == 0xF00B:  # FMOV.S FRm, @-Rn
-            return f"sh4_fmov_store_dec(cpu, {m}, {n});", False, None, False
+            return f"sh4_fmov_store_dec_at(cpu, {m}, {n}, {fpu_site});", False, None, False
         if (opcode & 0xF00F) == 0xF006:  # FMOV.S @(R0,Rm), FRn
-            return f"sh4_fmov_load(cpu, {n}, cpu->r[0] + cpu->r[{m}]);", False, None, False
+            return f"sh4_fmov_load_at(cpu, {n}, cpu->r[0] + cpu->r[{m}], {fpu_site});", False, None, False
         if (opcode & 0xF00F) == 0xF007:  # FMOV.S FRm, @(R0,Rn)
-            return f"sh4_fmov_store(cpu, {m}, cpu->r[0] + cpu->r[{n}]);", False, None, False
+            return f"sh4_fmov_store_at(cpu, {m}, cpu->r[0] + cpu->r[{n}], {fpu_site});", False, None, False
 
         # Même codage en simple et en double : FPSCR.PR, lu à l'exécution,
         # choisit (voir sh4_dr dans recompiler/sh4_cpu.h). En double, les
@@ -1806,13 +1934,15 @@ class SH4Recompiler:
                 capture.flow(*([target] if is_local else []))
                 delay_pc = self.offset_to_addr(offset + 2)
                 delay_code, _, _, _ = self.recompile_instruction(
-                    self.read_u16(offset + 2), delay_pc)
+                    self.read_u16(offset + 2), delay_pc, delay_slot=True)
                 continuation = pc + 4
                 continue_call = (f"func_{continuation:08X}(cpu); "
                                  if continuation < self.base + self.size else "")
                 if target == 'rts':
+                    lines.append("    { uint32_t phantom_rts_target = cpu->pr;")
                     lines.append(f"    {delay_code} /* delay slot, across boundary */")
-                    lines.append("    sh4_rts_completed(cpu); return; /* rts */")
+                    lines.append("    cpu->pc = phantom_rts_target;")
+                    lines.append("    sh4_rts_completed(cpu); return; } /* rts */")
                 elif target == 'rte':
                     lines.append(f"    {code}")
                     lines.append(f"    {delay_code} /* delay slot, across boundary */")
@@ -1824,7 +1954,11 @@ class SH4Recompiler:
                         lines.append("    " + self.call_statement(offset, opcode, None, "sh4_call_indirect(cpu);"))
                         lines.append(f"    {continue_call}return;")
                     else:
-                        lines.append("    sh4_jump_indirect(cpu); return;")
+                        if self.guarded_native_calls:
+                            capture.flow()
+                            lines.append("    { void (*phantom_tail)(SH4CPU*) = phantom_checked_native_tail(cpu); __attribute__((musttail)) return phantom_tail(cpu); }")
+                        else:
+                            lines.append("    sh4_jump_indirect(cpu); return;")
                 elif isinstance(target, int) and 'bsr' in code:
                     lines.append(f"    {code}")
                     lines.append(f"    {delay_code} /* delay slot, across boundary */")
@@ -1872,7 +2006,7 @@ class SH4Recompiler:
                     capture.flow(pc + 4)
                 delay_opcode = self.read_u16(offset + 2)
                 delay_pc = self.offset_to_addr(offset + 2)
-                delay_code, _, _, _ = self.recompile_instruction(delay_opcode, delay_pc)
+                delay_code, _, _, _ = self.recompile_instruction(delay_opcode, delay_pc, delay_slot=True)
 
                 # The slot can also be somewhere the program jumps to directly.
                 # It is still this branch's delay slot - it just cannot be
@@ -1894,8 +2028,10 @@ class SH4Recompiler:
                     emitted_labels.add(delay_pc)
 
                 if target == "rts":
+                    lines.append("    { uint32_t phantom_rts_target = cpu->pr;")
                     lines.append(f"    {delay_code} /* delay slot */")
-                    lines.append("    sh4_rts_completed(cpu); return; /* rts */")
+                    lines.append("    cpu->pc = phantom_rts_target;")
+                    lines.append("    sh4_rts_completed(cpu); return; } /* rts */")
                 elif target == "rte":
                     # RTE ends the routine like RTS. Without the return the
                     # literal pool after it ran as code: Grandia II's thread
@@ -1968,19 +2104,27 @@ class SH4Recompiler:
                         # constante), y reste : par le répartiteur, il devenait
                         # un appel imbriqué dont le retour passait pour un
                         # changement de tâche (voir _braf_constant_target).
-                        inside = sorted((set(mids) | braf_targets) & local_labels)
-                        capture.flow(*inside)
-                        if inside:
-                            # Labels describe the translated physical block;
-                            # PC remains the live (possibly virtual) address.
-                            local_pc = "cpu->pc - sh4_reloc" if RELOCATABLE else "cpu->pc"
-                            lines.append(f"    switch ({local_pc}) {{")
-                            for a in inside:
-                                lines.append(f"    case 0x{a:08X}u: goto L_{a:08X};")
-                            lines.append("    default: break;")
-                            lines.append("    }")
-                        lines.append(f"    sh4_jump_indirect(cpu);")
-                        lines.append(f"    return;")
+                        if self.guarded_native_calls:
+                            # The computed PC selects one destination, whose
+                            # complete guard is checked before it executes.
+                            # Unused mid entries and relocated data pools are
+                            # not proof dependencies of this jump's caller.
+                            capture.flow()
+                            lines.append("    { void (*phantom_tail)(SH4CPU*) = phantom_checked_native_tail(cpu); __attribute__((musttail)) return phantom_tail(cpu); }")
+                        else:
+                            inside = sorted((set(mids) | braf_targets) & local_labels)
+                            capture.flow(*inside)
+                            if inside:
+                                # Labels describe the translated physical block;
+                                # PC remains the live (possibly virtual) address.
+                                local_pc = "cpu->pc - sh4_reloc" if RELOCATABLE else "cpu->pc"
+                                lines.append(f"    switch ({local_pc}) {{")
+                                for a in inside:
+                                    lines.append(f"    case 0x{a:08X}u: goto L_{a:08X};")
+                                lines.append("    default: break;")
+                                lines.append("    }")
+                            lines.append(f"    sh4_jump_indirect(cpu);")
+                            lines.append(f"    return;")
                     else:
                         lines.append(f"    {code}")
                         lines.append(f"    {delay_code} /* delay slot */")
@@ -2056,6 +2200,15 @@ class SH4Recompiler:
         return '\n'.join(result_lines)
 
     def write_emission_identity(self, output_dir):
+        if self.guarded_native_calls:
+            owners = list(self.emission_identities.values())
+            instructions = {row[0] for owner in owners for row in owner['instructions']}
+            public = {entry for owner in owners for entry in owner['entries']}
+            missing = {target for owner in owners for target in owner['continuations']
+                       if target in instructions and target not in public}
+            if missing:
+                addresses = ', '.join(f'0x{target:08X}' for target in sorted(missing))
+                raise ValueError('Emitted direct continuations have no public entry: ' + addresses)
         return export_metadata(self, output_dir)
 
     def output_code(self, code, heavy=False):
@@ -2430,6 +2583,9 @@ class SH4Recompiler:
 
 IRQ_ON_SR = False
 RUNTIME_LITERALS = False
+# Stronger, explicit mode for loaded modules with virtual-address fixups.
+# Keep the historical selective --runtime-literals policy unchanged.
+RUNTIME_PC_LITERALS = False
 GUARDED_NATIVE_CALLS = False
 SP_LOADS = False
 SETJMP_SITES = False
@@ -2484,6 +2640,9 @@ def main():
         elif arg == '--runtime-literals':
             global RUNTIME_LITERALS
             RUNTIME_LITERALS = True
+        elif arg == '--runtime-pc-literals':
+            global RUNTIME_PC_LITERALS
+            RUNTIME_PC_LITERALS = True
         elif arg == '--sp-loads':
             global SP_LOADS
             SP_LOADS = True

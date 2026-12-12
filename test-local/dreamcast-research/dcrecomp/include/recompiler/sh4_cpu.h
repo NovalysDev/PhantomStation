@@ -200,6 +200,30 @@ void sh4_fmov_store(SH4CPU *cpu, int m, uint32_t addr);
 void sh4_fmov_load_inc(SH4CPU *cpu, int n, int m);
 void sh4_fmov_store_dec(SH4CPU *cpu, int m, int n);
 
+/* Precise memory-FPU entry points used by new translations. Hardware IRQs
+ * due during a read run after FR and the address register have committed.
+ * Synchronous MMU faults remain enabled; any lazy-FPU restore is rechecked
+ * after those handlers return. All pending state is local to the host frame. */
+void sh4_fmov_load_at(SH4CPU *cpu, int n, uint32_t addr, uint32_t pc, int slot);
+void sh4_fmov_load_inc_at(SH4CPU *cpu, int n, int m, uint32_t pc, int slot);
+void sh4_fmov_store_at(SH4CPU *cpu, int m, uint32_t addr, uint32_t pc, int slot);
+void sh4_fmov_store_dec_at(SH4CPU *cpu, int m, int n, uint32_t pc, int slot);
+void sh4_fpu_load_sys_at(SH4CPU *cpu, int n, int fpscr, uint32_t pc, int slot);
+void sh4_fpu_store_sys_at(SH4CPU *cpu, int n, int fpscr, uint32_t pc, int slot);
+
+/* FR is a bank selector for every FPSCR write, including LDS(.L), rather
+ * than only FRCHG. Keep fr[] as the currently named bank, with bit-exact swaps. */
+static inline void sh4_set_fpscr(SH4CPU *cpu, uint32_t value) {
+    value &= 0x003FFFFFu;
+    if ((cpu->fpscr ^ value) & FPSCR_FR) {
+        uint32_t bank[16];
+        __builtin_memcpy(bank, cpu->fr, sizeof bank);
+        __builtin_memcpy(cpu->fr, cpu->xf, sizeof bank);
+        __builtin_memcpy(cpu->xf, bank, sizeof bank);
+    }
+    cpu->fpscr = value;
+}
+
 /* Swap the two float banks. FRCHG changes which one the FR names mean; doing
  * it as a real swap keeps "current bank" always fr[] and leaves xf[] as
  * XMTRX, which is what FTRV wants. */
@@ -226,6 +250,10 @@ uint32_t sh4_get_dmac_reg(int idx);
 uint8_t  sh4_read8(SH4CPU *cpu, uint32_t addr);
 uint16_t sh4_read16(SH4CPU *cpu, uint32_t addr);
 uint32_t sh4_read32(SH4CPU *cpu, uint32_t addr);
+/* Like read32, with synchronous exceptions intact. If a hardware poll falls
+ * due, set *poll_due instead of taking it in the middle of an FPU transfer.
+ * The caller initializes this stack-local flag and polls after committing. */
+uint32_t sh4_read32_noirq(SH4CPU *cpu, uint32_t addr, bool *poll_due);
 float    sh4_read_float(SH4CPU *cpu, uint32_t addr);
 void     sh4_write8(SH4CPU *cpu, uint32_t addr, uint8_t val);
 void     sh4_write16(SH4CPU *cpu, uint32_t addr, uint16_t val);
@@ -299,6 +327,9 @@ int sh4_mmu_user_refused(const SH4CPU *cpu, uint32_t address);
 uint32_t sh4_sq_destination(SH4CPU *cpu, uint32_t address);
 void sh4_set_instruction_exceptions(int enabled);
 int sh4_handle_instruction_exception(SH4CPU *cpu);
+/* SR.FD: run the guest's lazy-FPU handler before an FPU instruction has any
+ * effects. instruction_pc is the live, relocated address of that instruction. */
+void sh4_fpu_disabled(SH4CPU *cpu, uint32_t instruction_pc, int delay_slot);
 void sh4_rts_completed(SH4CPU *cpu);
 void sh4_rte_completed(SH4CPU *cpu);
 

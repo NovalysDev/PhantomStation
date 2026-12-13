@@ -18,7 +18,8 @@ PROBE=r'''
 #include <stdio.h>
 #include <string.h>
 #include "mmu-block.c"
-uint32_t sh4_reloc,sh4_sp_loads,sh4_unresolved_count;
+uint32_t sh4_reloc,sh4_sp_loads,sh4_unresolved_count,sh4_rte_count,sh4_rte_pc,sh4_rte_sp;
+void sh4_rts_completed(SH4CPU*c){(void)c;}
 static unsigned calls,replaced,unresolved;
 static uint32_t observed_reloc;
 bool sh4_bios_syscall(SH4CPU*c){(void)c;return false;}

@@ -8,6 +8,8 @@
 
 #include "recompiler/sh4_cpu.h"
 #include "recompiler/sh4_dma.h"
+#define SH4_GUARD_MEMO_IMPLEMENTATION
+#include "recompiler/sh4_guard_memo.h"
 #include "hal/dc_hardware.h"
 #include "hal/pvr2.h"
 #include "platform/platform.h"
@@ -129,7 +131,7 @@ static int g_watch_init = 0;
 static void watch_check(uint32_t addr, uint32_t val) {
     /* Atelier : PHANTOM_DC_WATCH_ZONE=debut:longueur:valeur note, avec la
      * pile des fonctions traduites, chaque écriture de cette valeur (16 bits
-     * bas) dans la zone. Au plus 12. */
+     * bas ou hauts ; les 32 si elle en a plus de 16) dans la zone. Au plus 12. */
     { static int zl = -2; static uint32_t zlo, zlen, zval; static int zn;
       if (zl == -2) { const char *e = getenv("PHANTOM_DC_WATCH_ZONE"); zl = 0;
           if (e) { char *f; zlo = (uint32_t)strtoul(e, &f, 0) & 0x1FFFFFFF;
@@ -137,7 +139,7 @@ static void watch_check(uint32_t addr, uint32_t val) {
                    if (*f == ':') zval = (uint32_t)strtoul(f + 1, &f, 0);
                    zl = 1; } }
       if (zl == 1 && zn < 12) { uint32_t a = addr & 0x1FFFFFFF;
-          if (a >= zlo && a < zlo + zlen && ((val & 0xFFFF) == (zval & 0xFFFF) || (val >> 16) == (zval & 0xFFFF))) {
+          if (a >= zlo && a < zlo + zlen && (zval > 0xFFFF ? val == zval : (val & 0xFFFF) == (zval & 0xFFFF) || (val >> 16) == (zval & 0xFFFF))) {
               zn++;
               { const SH4CPU *c = g_cpu_ref;
                 printf("[ZONE] 0x%08X = 0x%08X pc=%08X pr=%08X sr=%08X macl=%08X mach=%08X", addr, val,
@@ -230,6 +232,9 @@ void sh4_rte_completed(SH4CPU *cpu) {
     (void)cpu;
     if (g_instruction_exceptions) g_guest_return_kind = GUEST_RETURN_RTE;
 }
+int sh4_ended_by_rte(const SH4CPU *cpu, uint32_t avant) {
+    return g_instruction_exceptions && g_guest_return_kind == GUEST_RETURN_RTE && sh4_rte_count != avant && cpu->pc == sh4_rte_pc;
+}
 /* Consumed at the very next dispatcher entry, before any guest code runs. */
 static int g_exception_continuation_step;
 /* Appels système en cours (sh4_handle_instruction_exception) : où l'appelant
@@ -249,6 +254,14 @@ static struct {
     _Alignas(16) unsigned char ctx[256];     /* pour y remonter d'un coup */
 } g_api[API_FRAMES];
 static unsigned g_api_order, g_api_pending;
+/* Places occupées de g_api, et leur adresse de retour côte à côte : le
+ * répartiteur les relit à chaque appel, et parcourait les 64 places (300
+ * octets chacune) même vides. */
+static uint64_t g_api_live;
+static uint32_t g_api_pc[API_FRAMES];
+#define API_LIVE(i) for (uint64_t rest_##i = g_api_live; rest_##i; rest_##i &= rest_##i - 1u) \
+    for (int i = __builtin_ctzll(rest_##i), once_##i = 1; once_##i; once_##i = 0)
+static inline void api_free(int i) { g_api[i].order = 0; g_api_live &= ~(1ull << i); }
 static int g_mmu_fault_depth;   /* défauts MMU en cours (mmu_exception) */
 /* threads.c : les points de reprise sauvés plus bas que ce cadre natif ne
  * sont plus valables (remontée d'un coup vers un appel système). */
@@ -763,6 +776,10 @@ static unsigned g_owed_vblanks = 0;
 static uint32_t g_owed_ms = 0;
 
 void sh4_credit_elapsed_ms(uint32_t ms) {
+    /* Atelier : PHANTOM_DC_TOPS_DUS=0 ne rattrape jamais le temps des lectures. */
+    static int rattrape = -1;
+    if (rattrape < 0) { const char *e = getenv("PHANTOM_DC_TOPS_DUS"); rattrape = !e || atoi(e) != 0; }
+    if (!rattrape) return;
     g_owed_ms += ms;
     g_owed_vblanks += g_owed_ms / 16;
     g_owed_ms %= 16;
@@ -894,9 +911,20 @@ void sh4_poll_irq(SH4CPU *cpu) {
                * pendant une interruption : envoyés en rafale (5 en 3 ms), l'un
                * tombait dans le traitement du précédent et la logique de dessin
                * de House of the Dead 2 se figeait, une partie sur quatre. */
-              g_owed_vblanks--;
-              g_last_vblank_ms = now;
-              dc_pvr_wait_vblank(g_hardware);
+              if (dc_jeu_dessine()) {
+                  /* Un jeu qui dessine n'attend pas le disque : il le lit au
+                   * fil de l'eau (film, musique, décor), aucun temps n'est dû.
+                   * Rattraper ces lectures le faisait tourner jusqu'à quatre
+                   * fois trop vite par à-coups ; à l'ouverture d'un film de
+                   * Chicken Run, la bibliothèque graphique prenait deux images
+                   * de retard et le jeu se figeait quand on passait le film
+                   * (12/12/2026). */
+                  g_owed_vblanks = 0;
+              } else {
+                  g_owed_vblanks--;
+                  g_last_vblank_ms = now;
+                  dc_pvr_wait_vblank(g_hardware);
+              }
           }
           /* VBlank-out et H-Blank-in tombent à leur ligne dans l'image
            * (dc_hardware.c, interruptions de balayage). */
@@ -1308,6 +1336,10 @@ void sh4_dmac_complete_ch2(uint32_t bytes) {
     g_cpu_ref->dmac_regs[11] |= 2u;
 }
 
+static uint8_t *memo_allocate_ram(SH4CPU *cpu, uint32_t size);
+static void memo_free_ram(SH4CPU *cpu);
+void sh4_mmu_cache_bind(SH4CPU *cpu);
+
 void sh4_init_ex(SH4CPU *cpu, uint32_t ram_size) {
     sh4_install_crash_handler();
     memset(cpu, 0, sizeof(SH4CPU));
@@ -1318,7 +1350,9 @@ void sh4_init_ex(SH4CPU *cpu, uint32_t ram_size) {
     cpu->ram_mask = ram_size - 1;
 
     /* Allocate memory regions */
-    cpu->ram = (uint8_t *)calloc(1, ram_size);
+    cpu->ram = memo_allocate_ram(cpu, ram_size);
+    /* PHANTOM_DC_TLB_DISABLE=1 : traduction complète à chaque accès. */
+    sh4_mmu_cache_bind(getenv("PHANTOM_DC_TLB_DISABLE") || getenv("DCRECOMP_TEST_WATCH_READ") ? NULL : cpu);
     cpu->vram = (uint8_t *)calloc(1, sh4_get_vram_capacity());
     cpu->aica_ram = (uint8_t *)calloc(1, DC_AICA_SIZE);
 
@@ -1379,7 +1413,8 @@ void sh4_reset(SH4CPU *cpu) {
 }
 
 void sh4_destroy(SH4CPU *cpu) {
-    free(cpu->ram);
+    sh4_mmu_cache_bind(NULL);
+    memo_free_ram(cpu);
     free(cpu->vram);
     free(cpu->aica_ram);
     cpu->ram = NULL;
@@ -1425,6 +1460,7 @@ static int mmu_register(SH4CPU *cpu, uint32_t address, int write, uint32_t *valu
     return 1;
 }
 
+static void mmu_cache_changed(SH4CPU *cpu, unsigned index);
 void sh4_ldtlb(SH4CPU *cpu) {
     if (!(cpu->sr & SR_MD)) {
         cpu->expevt = 0x180u;
@@ -1438,6 +1474,7 @@ void sh4_ldtlb(SH4CPU *cpu) {
     cpu->utlb_addr[index] = (cpu->pteh & 0xFFFFFCFFu) | (cpu->ptel & 0x100u) | ((cpu->ptel & 4u) << 7);
     cpu->utlb_data1[index] = cpu->ptel & 0x1FFFFDFFu;
     cpu->utlb_data2[index] = cpu->ptea & 0xFu;
+    mmu_cache_changed(cpu, index);
 }
 
 static int mmu_matches(SH4CPU *cpu, unsigned i, uint32_t addr, uint32_t *page_mask) {
@@ -1453,6 +1490,81 @@ static int mmu_matches(SH4CPU *cpu, unsigned i, uint32_t addr, uint32_t *page_ma
     return 1;
 }
 
+/* Traductions réussies de l'UTLB, par page de 4 Ko. Sous Windows CE, chaque
+ * accès du jeu passait par une recherche dans les 64 entrées (un cinquième du
+ * temps de Sega Rally 2, 12/12/2026). Ce n'est qu'un raccourci vers le même
+ * résultat : la case n'est remplie qu'après une recherche complète réussie,
+ * par la seule entrée qui puisse répondre dans cette page et ce contexte
+ * (ASID, mode, SV). Elle ne sert que si cette entrée est restée la même, et
+ * toute nouvelle entrée efface les cases des pages qu'elle couvre : une
+ * correspondance double est donc toujours vue. URC avance comme avant.
+ * Seul le processeur du jeu s'en sert, jamais ses copies. */
+typedef struct { uint32_t tag, address, data, physical; uint8_t *host; uint32_t index, writable; } MmuCacheSlot;
+#define MMU_CACHE_SLOTS 256u
+static MmuCacheSlot g_mmu_cache[MMU_CACHE_SLOTS];
+static SH4CPU *g_mmu_cache_cpu;
+
+/* À appeler après un changement de l'UTLB fait sans passer par les fonctions
+ * de ce bloc (reprise d'un état). */
+void sh4_mmu_cache_flush(void) { for (unsigned i = 0; i < MMU_CACHE_SLOTS; i++) g_mmu_cache[i].tag = 0; }
+/* cpu nul : pas de raccourci. */
+void sh4_mmu_cache_bind(SH4CPU *cpu) { g_mmu_cache_cpu = cpu; sh4_mmu_cache_flush(); }
+
+static inline void mmu_advance_urc(SH4CPU *cpu) {
+    unsigned urc = (((cpu->mmucr >> 10) & 63u) + 1u) & 63u;
+    if (urc == ((cpu->mmucr >> 18) & 63u)) urc = 0;
+    cpu->mmucr = (cpu->mmucr & ~0xFC00u) | (urc << 10);
+}
+
+static inline uint32_t mmu_cache_tag(const SH4CPU *cpu, uint32_t addr) {
+    return (addr >> 12) | ((cpu->pteh & 255u) << 20) | (((cpu->sr >> 30) & 1u) << 28)
+         | (((cpu->mmucr >> 8) & 1u) << 29) | 0x80000000u;
+}
+
+static inline MmuCacheSlot *mmu_cache_find(SH4CPU *cpu, uint32_t addr) {
+    MmuCacheSlot *slot = &g_mmu_cache[(addr >> 12) & (MMU_CACHE_SLOTS - 1u)];
+    if (cpu != g_mmu_cache_cpu || slot->tag != mmu_cache_tag(cpu, addr) ||
+        cpu->utlb_addr[slot->index] != slot->address || cpu->utlb_data1[slot->index] != slot->data) return NULL;
+    return slot;
+}
+
+/* Après une recherche complète réussie de addr. Rien n'est gardé si l'entrée
+ * est une page de 1 Ko, ou si une autre peut répondre dans ces 4 Ko. */
+static void mmu_cache_fill(SH4CPU *cpu, uint32_t addr) {
+    static const uint32_t masks[4] = {0xFFFFF000u, 0xFFFFF000u, 0xFFFF0000u, 0xFFF00000u};
+    if (cpu != g_mmu_cache_cpu) return;
+    int index = -1;
+    for (unsigned i = 0; i < 64; i++) {
+        uint32_t address = cpu->utlb_addr[i], data = cpu->utlb_data1[i];
+        unsigned sz = ((data >> 6) & 2u) | ((data >> 4) & 1u);
+        if (!(address & 0x100u) || ((address ^ addr) & masks[sz])) continue;
+        if (!(data & 2u) && (!(cpu->sr & SR_MD) || !(cpu->mmucr & 0x100u)) && ((address ^ cpu->pteh) & 255u)) continue;
+        if (index >= 0 || !sz) return;
+        index = (int)i;
+    }
+    if (index < 0) return;
+    uint32_t data = cpu->utlb_data1[index];
+    unsigned sz = ((data >> 6) & 2u) | ((data >> 4) & 1u);
+    uint32_t physical = ((data & 0x1FFFFC00u & masks[sz]) | (addr & ~masks[sz])) & ~4095u;
+    MmuCacheSlot *slot = &g_mmu_cache[(addr >> 12) & (MMU_CACHE_SLOTS - 1u)];
+    slot->tag = mmu_cache_tag(cpu, addr);
+    slot->address = cpu->utlb_addr[index]; slot->data = data;
+    slot->physical = physical; slot->index = (uint32_t)index;
+    slot->writable = (data & 0x20u) && (data & 4u);
+    /* Même image de la RAM que sh4_ram_pointer, pour toute la page. */
+    uint32_t offset = physical & cpu->ram_mask;
+    slot->host = cpu->ram && physical - DC_RAM_BASE < 0x04000000u && cpu->ram_size >= 4096u &&
+                 offset <= cpu->ram_size - 4096u ? cpu->ram + offset : NULL;
+}
+
+/* L'entrée `index` vient de changer. */
+static void mmu_cache_changed(SH4CPU *cpu, unsigned index) {
+    uint32_t address = cpu->utlb_addr[index];
+    if (cpu != g_mmu_cache_cpu || !(address & 0x100u)) return;
+    if (cpu->utlb_data1[index] & 0x80u) sh4_mmu_cache_flush(); /* 64 Ko, 1 Mo */
+    else g_mmu_cache[(address >> 12) & (MMU_CACHE_SLOTS - 1u)].tag = 0;
+}
+
 static void mmu_utlb_addr_write(SH4CPU *cpu, uint32_t address, uint32_t value) {
     unsigned index = (address >> 8) & 63u;
     if (address & 0x80u) {
@@ -1466,11 +1578,13 @@ static void mmu_utlb_addr_write(SH4CPU *cpu, uint32_t address, uint32_t value) {
         cpu->utlb_addr[index] = (cpu->utlb_addr[index] & ~0x300u) | (value & 0x300u);
     } else cpu->utlb_addr[index] = value;
     cpu->utlb_data1[index] = (cpu->utlb_data1[index] & ~0x104u) | (value & 0x100u) | ((value >> 7) & 4u);
+    mmu_cache_changed(cpu, index);
 }
 
 static void mmu_utlb_data_write(SH4CPU *cpu, unsigned index, uint32_t value) {
     cpu->utlb_data1[index] = value & 0x1FFFFDFFu;
     cpu->utlb_addr[index] = (cpu->utlb_addr[index] & ~0x300u) | (value & 0x100u) | ((value & 4u) << 7);
+    mmu_cache_changed(cpu, index);
 }
 
 static __attribute__((noinline)) Sh4MmuResult mmu_lookup_scalar(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access, uint32_t *physical) {
@@ -1612,10 +1726,21 @@ int (*sh4_mmu_walk_hook)(SH4CPU *cpu, uint32_t addr, uint32_t *physical);
 
 /* Traduction avec les défauts pris par le jeu ; quatre essais, puis arrêt. */
 static uint32_t mmu_resolve(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access) {
+    int cached = (cpu->mmucr & 1u) && addr < 0x80000000u;
+    if (cached) {
+        MmuCacheSlot *slot = mmu_cache_find(cpu, addr);
+        if (slot && (access != SH4_MMU_WRITE || slot->writable)) {
+            mmu_advance_urc(cpu);
+            return slot->physical | (addr & 4095u);
+        }
+    }
     for (int tries = 0;; tries++) {
         uint32_t physical;
         Sh4MmuResult result = sh4_mmu_translate(cpu, addr, access, &physical);
-        if (result == SH4_MMU_OK) return physical;
+        if (result == SH4_MMU_OK) {
+            if (cached) mmu_cache_fill(cpu, addr);
+            return physical;
+        }
         if (tries >= 4 || !sh4_mmu_exception_hook || !sh4_mmu_exception_hook(cpu, addr, access, result))
             sh4_mmu_abort(cpu, addr, access, result);
     }
@@ -1660,11 +1785,18 @@ static inline uint32_t zone7_p4(const SH4CPU *cpu, uint32_t addr, uint32_t phys)
 uint32_t sh4_sq_destination(SH4CPU *cpu, uint32_t addr) {
     if (!(cpu->mmucr & 1u))
         return (((cpu->qacr[(addr >> 5) & 1u] >> 2) & 7u) << 26) | (addr & 0x03FFFFE0u);
+    if (!sh4_mmu_user_refused(cpu, addr)) {
+        MmuCacheSlot *slot = mmu_cache_find(cpu, addr);
+        if (slot && slot->writable) {
+            mmu_advance_urc(cpu);
+            return (slot->physical | (addr & 4095u)) & 0x1FFFFFE0u;
+        }
+    }
     for (int tries = 0;; tries++) {
         uint32_t physical = 0;
         Sh4MmuResult result = sh4_mmu_user_refused(cpu, addr) ? SH4_MMU_BAD_ADDRESS
                               : mmu_lookup(cpu, addr, SH4_MMU_WRITE, &physical);
-        if (result == SH4_MMU_OK) return physical & 0x1FFFFFE0u;
+        if (result == SH4_MMU_OK) { mmu_cache_fill(cpu, addr); return physical & 0x1FFFFFE0u; }
         if (tries >= 4 || !sh4_mmu_exception_hook || !sh4_mmu_exception_hook(cpu, addr, SH4_MMU_WRITE, result))
             sh4_mmu_abort(cpu, addr, SH4_MMU_WRITE, result);
     }
@@ -1687,7 +1819,236 @@ void sh4_mmu_abort(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access, Sh4MmuResult
     if (sh4_mmu_fatal_hook) sh4_mmu_fatal_hook(cpu);
     exit(1);
 }
+/* Accès ordinaire à la RAM sous MMU par le raccourci de traduction, ou nul :
+ * le chemin complet reprend alors tout depuis le début. Sous 0x80000000, ni
+ * registre du P4, ni file d'écriture, ni refus du mode utilisateur. Un accès
+ * aligné reste dans sa page. */
+static inline __attribute__((always_inline)) uint8_t *mmu_cache_ram(SH4CPU *cpu, uint32_t addr, unsigned size, int write) {
+    if (!(cpu->mmucr & 1u) || addr >= 0x80000000u || (addr & (size - 1u))) return NULL;
+    MmuCacheSlot *slot = mmu_cache_find(cpu, addr);
+    if (!slot || !slot->host || (write && !slot->writable)) return NULL;
+    mmu_advance_urc(cpu);
+    return slot->host + (addr & 4095u);
+}
+/* La lecture qui tombe sur une échéance prend le chemin complet, qui sonde. */
+#define MMU_CACHE_READ(type)                                                   \
+    if ((g_read_seq + 1u) & 0xFFu) {                                           \
+        uint8_t *direct = mmu_cache_ram(cpu, addr, sizeof(type), 0);           \
+        if (direct) { g_read_seq++; type v; memcpy(&v, direct, sizeof v); return v; } \
+    }
+#define MMU_CACHE_WRITE(type)                                                  \
+    if (sh4_fast_writes > 0) {                                                 \
+        uint8_t *direct = mmu_cache_ram(cpu, addr, sizeof(type), 1);           \
+        if (direct) { type v = (type)val; memcpy(direct, &v, sizeof v); return; } \
+    }
+
 /* End MMU primitives. */
+
+/* ========== Gardes prouvées, gardées en mémoire ========== */
+
+/* Voir recompiler/sh4_guard_memo.h. Windows seulement : il faut savoir qu'une
+ * page a été écrite, d'où que vienne l'écriture. */
+#define PROOF_PAGES 12u
+#define MEMO_SLOTS 16384u
+#define RAM_PAGES (DC_RAM_SIZE_16MB >> 12)   /* les gardes ne lisent que 16 Mo */
+typedef struct { uint32_t virt, version; uint16_t page; uint8_t parts, direct; } ProofPage;
+typedef struct {
+    void (*fn)(SH4CPU *cpu);
+    uint32_t pc, lookup, context, relocation, count;
+    ProofPage page[PROOF_PAGES];
+} MemoSlot;
+static struct { int active, usable; uint32_t count; ProofPage page[PROOF_PAGES]; } g_proof;
+static MemoSlot *g_memo;
+static SH4CPU *g_memo_cpu;
+static uint8_t *g_memo_ram;
+static uint32_t g_memo_ram_size;
+static volatile uint32_t g_page_version[RAM_PAGES];
+static volatile uint8_t g_page_locked[RAM_PAGES];
+static uint64_t g_page_window[RAM_PAGES], g_page_hot_until[RAM_PAGES];
+static uint8_t g_page_faults[RAM_PAGES];
+static int g_memo_check;
+static struct { uint64_t hit, absent, written, moved, store, full, hot, fault, differ; } g_memo_stats;
+
+#ifdef _WIN32
+/* Première écriture dans une page prouvée : sa version change AVANT que la
+ * page soit rendue, puis l'écriture est refaite. Une page écrite sans arrêt
+ * (code et données mêlés) n'est plus protégée pendant quelques secondes : ses
+ * fonctions gardent la preuve complète à chaque appel. */
+static LONG CALLBACK memo_write_fault(EXCEPTION_POINTERS *info) {
+    EXCEPTION_RECORD *record = info->ExceptionRecord;
+    if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2 ||
+        record->ExceptionInformation[0] != 1 || !g_memo_ram) return EXCEPTION_CONTINUE_SEARCH;
+    uintptr_t offset = (uintptr_t)record->ExceptionInformation[1] - (uintptr_t)g_memo_ram;
+    if (offset >= g_memo_ram_size || (offset >> 12) >= RAM_PAGES) return EXCEPTION_CONTINUE_SEARCH;
+    uint32_t page = (uint32_t)(offset >> 12);
+    g_memo_stats.fault++;
+    uint64_t now = GetTickCount64();
+    if (now - g_page_window[page] >= 1000u) { g_page_window[page] = now; g_page_faults[page] = 0; }
+    if (++g_page_faults[page] >= 8u) { g_page_hot_until[page] = now + 4000u; g_page_faults[page] = 0; }
+    g_page_version[page]++;
+    g_page_locked[page] = 0;
+    DWORD old;
+    return VirtualProtect(g_memo_ram + ((size_t)page << 12), 4096, PAGE_READWRITE, &old)
+        ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void memo_report(void) {
+    fprintf(stderr, "[MEMO] reprises=%llu absentes=%llu ecrites=%llu deplacees=%llu gardees=%llu "
+            "trop-de-pages=%llu pages-vivantes=%llu ecritures-vues=%llu ecarts=%llu\n",
+            (unsigned long long)g_memo_stats.hit, (unsigned long long)g_memo_stats.absent,
+            (unsigned long long)g_memo_stats.written, (unsigned long long)g_memo_stats.moved,
+            (unsigned long long)g_memo_stats.store, (unsigned long long)g_memo_stats.full,
+            (unsigned long long)g_memo_stats.hot, (unsigned long long)g_memo_stats.fault,
+            (unsigned long long)g_memo_stats.differ);
+}
+#endif
+
+/* La RAM du jeu, par pages entières pour pouvoir les protéger une à une. */
+static uint8_t *memo_allocate_ram(SH4CPU *cpu, uint32_t size) {
+#ifdef _WIN32
+    uint8_t *ram = (uint8_t *)VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    g_memo_cpu = NULL; g_memo_ram = NULL; g_proof.active = 0;
+    if (!ram || getenv("PHANTOM_GUARD_MEMO_DISABLE")) return ram;
+    static int installed;
+    if (!installed && !AddVectoredExceptionHandler(1, memo_write_fault)) return ram;
+    if (!installed && getenv("PHANTOM_GUARD_MEMO_STATS")) atexit(memo_report);
+    installed = 1;
+    if (!g_memo) g_memo = (MemoSlot *)malloc(MEMO_SLOTS * sizeof *g_memo);
+    if (!g_memo) return ram;
+    memset(g_memo, 0, MEMO_SLOTS * sizeof *g_memo);
+    memset((void *)g_page_locked, 0, sizeof g_page_locked);
+    g_memo_check = getenv("PHANTOM_GUARD_MEMO_CHECK") != NULL;
+    g_memo_ram_size = size; g_memo_ram = ram; g_memo_cpu = cpu;
+    return ram;
+#else
+    (void)cpu;
+    return (uint8_t *)calloc(1, size);
+#endif
+}
+
+static void memo_free_ram(SH4CPU *cpu) {
+#ifdef _WIN32
+    if (cpu->ram && cpu->ram == g_memo_ram) { g_memo_ram = NULL; g_memo_cpu = NULL; }
+    if (cpu->ram) VirtualFree(cpu->ram, 0, MEM_RELEASE);
+#else
+    free(cpu->ram);
+#endif
+}
+
+void sh4_proof_start(void) { g_proof.count = 0; g_proof.usable = 1; }
+
+/* Un morceau va être lu par la preuve en cours : ses pages sont protégées et
+ * leur version notée avant. */
+void sh4_proof_bytes(int virtual_map, uint32_t virt, uint32_t offset, uint32_t length) {
+#ifdef _WIN32
+    if (!g_proof.active || !g_proof.usable || !length) return;
+    /* Une page de 1 Ko décalée dans ses 4 Ko : pas gardée. */
+    if (virtual_map && ((virt ^ offset) & 4095u)) { g_proof.usable = 0; return; }
+    for (uint32_t end = offset + length; offset < end;) {
+        uint32_t page = offset >> 12, next = (offset | 1023u) + 1u, i;
+        uint32_t virt_page = virtual_map ? virt & ~4095u : 0;
+        uint8_t part = (uint8_t)(1u << ((offset >> 10) & 3u));
+        for (i = 0; i < g_proof.count; i++)
+            if (g_proof.page[i].page == page && g_proof.page[i].virt == virt_page) { g_proof.page[i].parts |= part; break; }
+        if (i == g_proof.count) {
+            if (i == PROOF_PAGES) { g_proof.usable = 0; g_memo_stats.full++; return; }
+            if (!g_page_locked[page]) {
+                if (g_page_hot_until[page] && GetTickCount64() < g_page_hot_until[page]) {
+                    g_proof.usable = 0; g_memo_stats.hot++; return;
+                }
+                DWORD old;
+                g_page_locked[page] = 1;
+                if (!VirtualProtect(g_memo_ram + ((size_t)page << 12), 4096, PAGE_READONLY, &old)) {
+                    g_page_locked[page] = 0; g_proof.usable = 0; return;
+                }
+            }
+            g_proof.page[i].virt = virt_page; g_proof.page[i].page = (uint16_t)page;
+            g_proof.page[i].version = g_page_version[page]; g_proof.page[i].parts = part;
+            g_proof.page[i].direct = !virtual_map || (virt >= 0x80000000u && virt < 0xC0000000u);
+            g_proof.count++;
+        }
+        virt += next - offset; offset = next;
+    }
+#else
+    (void)virtual_map; (void)virt; (void)offset; (void)length;
+#endif
+}
+
+/* La page virtuelle se traduit-elle encore vers la même page de la RAM ?
+ * Mêmes réponses que guard_current (emission_identity.py) : l'UTLB, puis la
+ * table des pages du système du jeu. Sans effet : URC est remis. */
+static int memo_page_in_place(SH4CPU *cpu, const ProofPage *page) {
+    uint32_t wanted = DC_RAM_BASE + ((uint32_t)page->page << 12);
+    if (page->virt < 0x80000000u) {
+        MmuCacheSlot *slot = mmu_cache_find(cpu, page->virt);
+        if (slot) return slot->physical == wanted;
+    }
+    for (uint32_t part = 0; part < 4u; part++) {
+        if (!(page->parts & (1u << part))) continue;
+        uint32_t virt = page->virt + (part << 10), physical = 0, mmucr = cpu->mmucr;
+        Sh4MmuResult result = sh4_mmu_translate(cpu, virt, SH4_MMU_INSTRUCTION, &physical);
+        cpu->mmucr = mmucr;
+        if (result == SH4_MMU_OK) { if (virt < 0x80000000u) mmu_cache_fill(cpu, virt); }
+        else if (!sh4_mmu_walk_hook || !sh4_mmu_walk_hook(cpu, virt, &physical)) return 0;
+        if (physical != wanted + (part << 10)) return 0;
+    }
+    return 1;
+}
+
+static inline uint32_t memo_context(const SH4CPU *cpu) { return (cpu->mmucr & 1u) | (cpu->sr & SR_MD); }
+static inline MemoSlot *memo_slot(uint32_t pc, uint32_t lookup) {
+    uint32_t h = (pc >> 1) ^ (lookup >> 12) * 0x9E3779B1u;
+    return &g_memo[(h ^ (h >> 15)) & (MEMO_SLOTS - 1u)];
+}
+
+static void (*memo_current(SH4CPU *cpu, uint32_t lookup, uint32_t *relocation))(SH4CPU *cpu) {
+    MemoSlot *slot = memo_slot(cpu->pc, lookup);
+    if (!slot->fn || slot->pc != cpu->pc || slot->lookup != lookup || slot->context != memo_context(cpu)) {
+        g_memo_stats.absent++; return NULL;
+    }
+    for (uint32_t i = 0; i < slot->count; i++) {
+        const ProofPage *page = &slot->page[i];
+        if (g_page_version[page->page] != page->version) { slot->fn = NULL; g_memo_stats.written++; return NULL; }
+        if (!page->direct && !memo_page_in_place(cpu, page)) { g_memo_stats.moved++; return NULL; }
+    }
+    *relocation = slot->relocation;
+    g_memo_stats.hit++;
+    return slot->fn;
+}
+
+static void (*g_memo_expected)(SH4CPU *cpu);
+static uint32_t g_memo_expected_relocation;
+void (*sh4_memo_find(SH4CPU *cpu, uint32_t lookup, uint32_t *relocation))(SH4CPU *cpu) {
+    if (cpu != g_memo_cpu || !cpu) return NULL;
+    void (*fn)(SH4CPU *cpu) = memo_current(cpu, lookup, relocation);
+    if (!g_memo_check) return fn;
+    g_memo_expected = fn; g_memo_expected_relocation = *relocation;
+    return NULL;
+}
+
+void sh4_memo_begin(SH4CPU *cpu) {
+    g_proof.active = cpu && cpu == g_memo_cpu;
+    g_proof.count = 0; g_proof.usable = 1;
+}
+
+void sh4_memo_store(SH4CPU *cpu, uint32_t lookup, uint32_t relocation, void (*fn)(SH4CPU *cpu)) {
+    if (!g_proof.active) return;
+    g_proof.active = 0;
+    if (g_memo_check && g_memo_expected) {
+        if (g_memo_expected != fn || g_memo_expected_relocation != relocation) {
+            if (g_memo_stats.differ++ < 50)
+                fprintf(stderr, "[MEMO] ECART pc=%08X cle=%08X garde=%p/%08X preuve=%p/%08X\n", cpu->pc, lookup,
+                        (void *)(uintptr_t)g_memo_expected, g_memo_expected_relocation, (void *)(uintptr_t)fn, relocation);
+        }
+        g_memo_expected = NULL;
+    }
+    if (!fn || !g_proof.usable) return;
+    MemoSlot *slot = memo_slot(cpu->pc, lookup);
+    slot->fn = fn; slot->pc = cpu->pc; slot->lookup = lookup; slot->context = memo_context(cpu);
+    slot->relocation = relocation; slot->count = g_proof.count;
+    memcpy(slot->page, g_proof.page, g_proof.count * sizeof *slot->page);
+    g_memo_stats.store++;
+}
 
 /* Instruction-address errors occur after a branch has selected its target.
  * CE deliberately uses odd targets for kernel calls. Unlike a fault in the
@@ -1695,6 +2056,7 @@ void sh4_mmu_abort(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access, Sh4MmuResult
  * native expression to restart. The guest exception handler owns the result.
  * SH7750 hardware manual, section 5.6.2(7): EXPEVT E0, VBR+100.
  */
+static int instruction_exception(SH4CPU *cpu, uint32_t event, int step_only);
 int sh4_handle_instruction_exception(SH4CPU *cpu) {
     int step_only = g_exception_continuation_step;
     g_exception_continuation_step = 0;
@@ -1706,15 +2068,15 @@ int sh4_handle_instruction_exception(SH4CPU *cpu) {
                   fprintf(stderr, "[API] saut vers le retour %08X de l'appel %u : pile %08X (appel %08X) en attente=%u\n",
                           cpu->pc, g_api[i].order, cpu->r[15], g_api[i].sp, g_api_pending); }
         if (!g_api_pending)
-            for (int i = 0; i < API_FRAMES; i++)
-                if (g_api[i].order && g_api[i].pc == cpu->pc && g_api[i].sp == cpu->r[15]) {
+            API_LIVE(i)
+                if (g_api_pc[i] == cpu->pc && g_api[i].order && g_api[i].sp == cpu->r[15]) {
 #ifdef API_NATIVE_JUMP
                     /* L'appel attend sur une autre fibre : sa suite tourne ici. */
                     if (!api_frame_here(g_api[i].native)) return 0;
                     int plus_bas = 0;
                     for (int j = 0; j < API_FRAMES; j++)
                         if (j != i && g_api[j].order && g_api[j].native < g_api[i].native
-                                && api_frame_here(g_api[j].native)) { g_api[j].order = 0; plus_bas = 1; }
+                                && api_frame_here(g_api[j].native)) { api_free(j); plus_bas = 1; }
                     if (plus_bas) {
                         if (sh4_native_unwind_hook) sh4_native_unwind_hook(g_api[i].native);
                         api_ctx_jump(g_api[i].ctx);
@@ -1725,6 +2087,22 @@ int sh4_handle_instruction_exception(SH4CPU *cpu) {
                 }
         return 0;
     }
+    return instruction_exception(cpu, 0xe0u, step_only);
+}
+
+/* Le jeu appelle un endroit qui ne contient aucune instruction : des zéros,
+ * ou l'un des codes que le SH-4 ne connaît pas (SH7750 5.6.2(9) : EXPEVT 180,
+ * VBR+100, TEA et PTEH inchangés). Windows CE ferme alors le programme fautif
+ * et le jeu continue. L'appel restait sans effet : le « Windows CE Shell »
+ * resté dans Nightmare Creatures II appelait sans fin un programme de la
+ * console de mise au point (0xAC008000), interruptions coupées, et le jeu ne
+ * démarrait jamais (13/12/2026). */
+int sh4_illegal_instruction(SH4CPU *cpu) {
+    if (!g_instruction_exceptions || !cpu->vbr || (cpu->vbr & 3u) || (cpu->sr & SR_BL) || g_irq_depth) return 0;
+    return instruction_exception(cpu, 0x180u, 0);
+}
+
+static int instruction_exception(SH4CPU *cpu, uint32_t event, int step_only) {
     uint32_t fault_pc=cpu->pc, return_pc=cpu->pr, return_sp=cpu->r[15];
     /* Une exception imbriquée dans un gestionnaire qui n'a pas encore fait
      * son RTE : refusée tant que SR.BL est levé (une remise à zéro sur le
@@ -1744,15 +2122,17 @@ int sh4_handle_instruction_exception(SH4CPU *cpu) {
         fprintf(stderr,"[FATAL] invalid instruction exception vector base %08X\n",cpu->vbr);
         exit(1);
     }
-    cpu->tea=fault_pc;
-    cpu->pteh=(cpu->pteh&255u)|(fault_pc&0xfffffc00u);
-    cpu->expevt=0xe0u;
+    if (event==0xe0u) {
+        cpu->tea=fault_pc;
+        cpu->pteh=(cpu->pteh&255u)|(fault_pc&0xfffffc00u);
+    }
+    cpu->expevt=event;
     int slot=-1;
     for (int i=0;i<API_FRAMES;i++) if (!g_api[i].order) { slot=i; break; }
     if (slot<0) { fprintf(stderr,"[FATAL] more than %d nested system calls at %08X\n",API_FRAMES,fault_pc); exit(1); }
     unsigned order=++g_api_order;
-    g_api[slot].pc=return_pc; g_api[slot].sp=return_sp; g_api[slot].order=order;
-    #define API_DONE(value) do { g_api[slot].order=0; return (value); } while (0)
+    g_api[slot].pc=return_pc; g_api[slot].sp=return_sp; g_api[slot].order=order; g_api_live|=1ull<<slot; g_api_pc[slot]=return_pc;
+    #define API_DONE(value) do { api_free(slot); return (value); } while (0)
     uint32_t previous_rte=sh4_rte_count;
     int previous_redirect=g_exception_redirected;
     g_api[slot].vectors=g_irq_by_vector; g_api[slot].irq_depth=g_irq_depth; g_api[slot].mmu_depth=g_mmu_fault_depth;
@@ -1767,7 +2147,7 @@ int sh4_handle_instruction_exception(SH4CPU *cpu) {
         sh4_reloc=g_api[s].reloc; g_exception_redirected=g_api[s].redirect;
         g_exception_continuation_step=0; g_api_pending=0;
         cpu->pc=g_api[s].pc; g_guest_return_kind=GUEST_RETURN_RTE;
-        g_api[s].order=0;
+        api_free(s);
         return 1;
     }
 #endif
@@ -1993,6 +2373,7 @@ static void p4_write32(SH4CPU *cpu, uint32_t addr, uint32_t val) {
 }
 
 uint8_t sh4_read8(SH4CPU *cpu, uint32_t addr) {
+    MMU_CACHE_READ(uint8_t)
     if (sh4_mmu_user_refused(cpu, addr)) sh4_mmu_abort(cpu, addr, SH4_MMU_READ, SH4_MMU_BAD_ADDRESS);
     if ((++g_read_seq & 0xFF) == 0) sh4_poll_irq(cpu);
     if (g_accurate_p4 && addr >= 0xFF000000) { uint32_t v; if (p4_access(addr, 0, &v)) return (uint8_t)v; }
@@ -2037,6 +2418,7 @@ uint8_t sh4_read8(SH4CPU *cpu, uint32_t addr) {
 }
 
 uint16_t sh4_read16(SH4CPU *cpu, uint32_t addr) {
+    MMU_CACHE_READ(uint16_t)
     if (sh4_mmu_user_refused(cpu, addr)) sh4_mmu_abort(cpu, addr, SH4_MMU_READ, SH4_MMU_BAD_ADDRESS);
     if ((++g_read_seq & 0xFF) == 0) sh4_poll_irq(cpu);
     if (g_accurate_p4 && addr >= 0xFF000000) { uint32_t v; if (p4_access(addr, 0, &v)) return (uint16_t)v; }
@@ -2082,6 +2464,7 @@ uint16_t sh4_read16(SH4CPU *cpu, uint32_t addr) {
 
 
 static uint32_t sh4_read32_impl(SH4CPU *cpu, uint32_t addr, bool *poll_due) {
+    MMU_CACHE_READ(uint32_t)
     if (sh4_mmu_user_refused(cpu, addr)) sh4_mmu_abort(cpu, addr, SH4_MMU_READ, SH4_MMU_BAD_ADDRESS);
     uint32_t mmu_value;
     if (mmu_register(cpu, addr, 0, &mmu_value)) return mmu_value;
@@ -2247,6 +2630,7 @@ static int sq_write(SH4CPU *cpu, uint32_t addr, const void *val, unsigned size) 
 }
 
 void sh4_write8(SH4CPU *cpu, uint32_t addr, uint8_t val) {
+    MMU_CACHE_WRITE(uint8_t)
     if (sh4_mmu_user_refused(cpu, addr)) sh4_mmu_abort(cpu, addr, SH4_MMU_WRITE, SH4_MMU_BAD_ADDRESS);
     if (g_accurate_p4 && addr >= 0xFF000000) { uint32_t v = val; if (p4_access(addr, 1, &v)) return; }
     if (sq_write(cpu, addr, &val, 1)) return;
@@ -2301,6 +2685,7 @@ void sh4_write8(SH4CPU *cpu, uint32_t addr, uint8_t val) {
 }
 
 void sh4_write16(SH4CPU *cpu, uint32_t addr, uint16_t val) {
+    MMU_CACHE_WRITE(uint16_t)
     if (sh4_mmu_user_refused(cpu, addr)) sh4_mmu_abort(cpu, addr, SH4_MMU_WRITE, SH4_MMU_BAD_ADDRESS);
     if (g_accurate_p4 && addr >= 0xFF000000) { uint32_t v = val; if (p4_access(addr, 1, &v)) return; }
     if (sq_write(cpu, addr, &val, 2)) return;
@@ -2359,6 +2744,7 @@ uint32_t g_write_seq = 0;
 void sh4_write32(SH4CPU *cpu, uint32_t addr, uint32_t val) {
     if (sh4_mmu_user_refused(cpu, addr)) sh4_mmu_abort(cpu, addr, SH4_MMU_WRITE, SH4_MMU_BAD_ADDRESS);
     g_write_seq++;
+    MMU_CACHE_WRITE(uint32_t)
     uint32_t mmu_value = val;
     if (mmu_register(cpu, addr, 1, &mmu_value)) return;
     if (g_accurate_p4 && addr >= 0xFF000000) { uint32_t v = val; if (p4_access(addr, 1, &v)) return; }

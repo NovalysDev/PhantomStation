@@ -184,7 +184,11 @@ int main(int argc, char **argv) {
         sh4_write32(&c, PARAMS, 45166); sh4_write32(&c, PARAMS + 4, 1);
         requete = appel(&c, 38, PARAMS, 0);
         uint32_t newer = 0;
-        for (unsigned i = 0; i < 64; ++i) newer = appel(&c, 24, 0, 0);
+        /* Une place à la fois : chaque résultat est relevé avant la commande suivante. */
+        for (unsigned i = 0; i < 64; ++i) {
+            if (newer && ((int)appel(&c, newer, STAT, 1) != 1 || (int)appel(&c, newer, STAT, 1) != 2)) return 99;
+            newer = appel(&c, 24, 0, 0);
+        }
         if (newer != requete + 64) return 100;
         sh4_write32(&c, MORCEAU, 0x0c040000u); sh4_write32(&c, MORCEAU + 4, 2048);
         if (mode == 10) fail_sector = 1;
@@ -217,7 +221,11 @@ int main(int argc, char **argv) {
         sh4_write32(&c, MORCEAU, 0x0c040000u); sh4_write32(&c, MORCEAU + 4, 2048);
         if (appel(&c, requete, MORCEAU, 6) != 0 || (int)appel(&c, requete, STAT, 1) != 2) return 120;
         uint32_t newer = 0;
-        for (unsigned i = 0; i < 64; ++i) newer = appel(&c, 24, 0, 0);
+        /* Une place à la fois : chaque résultat est relevé avant la commande suivante. */
+        for (unsigned i = 0; i < 64; ++i) {
+            if (newer && ((int)appel(&c, newer, STAT, 1) != 1 || (int)appel(&c, newer, STAT, 1) != 2)) return 99;
+            newer = appel(&c, 24, 0, 0);
+        }
         if (newer != requete + 64) return 121;
         if (appel(&c, requete, STAT, 1) != 0) return 122;
         if ((int)appel(&c, newer, STAT, 1) != 1 || (int)appel(&c, newer, STAT, 1) != 2

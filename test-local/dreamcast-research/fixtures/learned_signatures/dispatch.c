@@ -7,6 +7,8 @@
 
 uint32_t sh4_reloc;
 uint32_t sh4_unresolved_count;
+uint32_t sh4_rte_count,sh4_rte_pc,sh4_rte_sp;
+void sh4_rts_completed(SH4CPU *cpu) { (void)cpu; }
 uint32_t sh4_sp_loads;
 static unsigned checks,selected,unresolved,mapped_aliases;
 #define CHECK(expr) do { ++checks; if(!(expr)) {fprintf(stderr,"check %u failed at line %u: %s\n",checks,__LINE__,#expr);return 1;} } while(0)

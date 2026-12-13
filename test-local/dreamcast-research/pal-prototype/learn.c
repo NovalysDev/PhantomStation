@@ -16,7 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define LEARN_MAX_TARGETS 512
+#define LEARN_MAX_TARGETS 2048
 #define LEARN_MAX_DUMPS   48
 #define LEARN_SIGNATURE_BYTES 32u
 #define GD_RING           256
@@ -47,6 +47,10 @@ typedef struct {
 } LearnedSeen;
 static LearnedSeen g_seen[LEARN_MAX_TARGETS];
 static unsigned g_seen_n, g_dumps;
+/* Les copies déjà prises dans cette partie (dump_with). */
+typedef struct { uint32_t start, size, delta; const char *origin; int virtual_code; } LearnedDump;
+static LearnedDump g_dump[LEARN_MAX_DUMPS];
+#define LEARN_SAME_CODE   2048u
 
 void phantom_learn_set_boot(uint32_t size) { g_boot_end = g_boot_start + size; }
 
@@ -205,6 +209,36 @@ static void diagnostic_callback_table(const SH4CPU *cpu) {
     }
 }
 
+/* Une copie déjà prise contient-elle cette fonction, telle qu'elle est en
+ * mémoire ? Un niveau exécuté par l'interpréteur (interprete.c) rencontre des
+ * centaines de fonctions inconnues du même programme : une copie par fonction
+ * épuisait les 48 de la partie, et les suivantes n'étaient pas apprises.
+ * Au bord d'une fenêtre la fonction peut être coupée : nouvelle copie.
+ * first et last : les pages que le programme voit aujourd'hui à la suite
+ * autour d'elle ; une copie qui en montre d'autres n'est plus la sienne. */
+static int dump_with(SH4CPU *cpu, const char *dir, uint32_t phys, uint32_t delta, int virtual_code, const char *origin,
+                     uint32_t first, uint32_t last) {
+    for (unsigned i = g_dumps; i--; ) {
+        const LearnedDump *d = &g_dump[i];
+        if (strcmp(d->origin, origin) || d->virtual_code != virtual_code || (virtual_code && d->delta != delta)
+            || phys < d->start || phys - d->start >= d->size
+            || d->start < first || d->start + d->size > last) continue;
+        uint32_t place = phys - d->start, length = d->size - place;
+        if (length < LEARN_SAME_CODE && !strcmp(origin, "fenetre")) continue;
+        if (length > LEARN_SAME_CODE) length = LEARN_SAME_CODE;
+        char path[1024];
+        static unsigned char old[LEARN_SAME_CODE];
+        snprintf(path, sizeof path, "%s/bloc-%03u.bin", dir, i);
+        FILE *dump = fopen(path, "rb");
+        if (!dump) continue;
+        int same = !fseek(dump, (long)place, SEEK_SET) && fread(old, 1, length, dump) == length
+                   && !memcmp(old, cpu->ram + (phys - 0x0c000000u), length);
+        fclose(dump);
+        if (same) return (int)i;
+    }
+    return -1;
+}
+
 static void phantom_unresolved_kind(SH4CPU *cpu, int replaced_boot) {
     if (getenv("PHANTOM_DC_NULL_DIAG") &&
         (!cpu->pc || (cpu->pc & 1u) || !diagnostic_ram_span(cpu, cpu->pc, 2, NULL))) {
@@ -252,7 +286,29 @@ static void phantom_unresolved_kind(SH4CPU *cpu, int replaced_boot) {
              g_seen[i].length == length && !memcmp(g_seen[i].bytes, cpu->ram + offset, length))) return;
     if (g_seen_n >= LEARN_MAX_TARGETS) return;
     int principal = !replaced_boot && phys >= g_boot_start && phys < g_boot_end;
-    if (!principal && g_dumps >= LEARN_MAX_DUMPS) return;
+    uint32_t start = 0, size = 0, delta = target - phys;
+    const char *origin = NULL;
+    int known = -1;
+    if (!principal) {
+        int from_disc = block_for(phys, &start, &size);
+        uint32_t v = cpu->vbr & 0x1fffffffu;
+        int vector = v && (phys == v + 0x100u || phys == v + 0x400u || phys == v + 0x600u);
+        uint32_t ram_end = 0x0c000000u + cpu->ram_size;
+        if (start < LEARN_RAM_MIN) { size -= LEARN_RAM_MIN - start; start = LEARN_RAM_MIN; }
+        if (start + size > ram_end) size = ram_end - start;
+        /* Sous la MMU : les seules pages contiguës vues par l'adresse
+         * virtuelle, et cette adresse notée après l'origine (8e champ). */
+        uint32_t first = 0, last = UINT32_MAX;
+        if (virtual_code) {
+            uint32_t before = start, after = start + size;
+            virtual_run(cpu, delta, phys, &start, &size);
+            if (start != before) first = start;
+            if (start + size != after) last = start + size;
+        }
+        origin = replaced_boot ? "programme" : from_disc ? "disque" : vector ? "vecteur" : "fenetre";
+        known = dump_with(cpu, dir, phys, delta, virtual_code, origin, first, last);
+        if (known < 0 && g_dumps >= LEARN_MAX_DUMPS) return;
+    }
 
     char path[1024];
     /* Created on first use, so a session that met no unknown code leaves
@@ -267,40 +323,36 @@ static void phantom_unresolved_kind(SH4CPU *cpu, int replaced_boot) {
     int saved = 0, dumped = 0;
     if (principal) {
         saved = fprintf(list, "principal 0x%08X 0x%08X\n", phys | 0x80000000u, cpu->pr) > 0;
-    } else if (g_dumps < LEARN_MAX_DUMPS) {
-        uint32_t start, size;
-        int from_disc = block_for(phys, &start, &size);
-        uint32_t v = cpu->vbr & 0x1fffffffu;
-        int vector = v && (phys == v + 0x100u || phys == v + 0x400u || phys == v + 0x600u);
-        uint32_t ram_end = 0x0c000000u + cpu->ram_size;
-        if (start < LEARN_RAM_MIN) { size -= LEARN_RAM_MIN - start; start = LEARN_RAM_MIN; }
-        if (start + size > ram_end) size = ram_end - start;
-        /* Sous la MMU : les seules pages contiguës vues par l'adresse
-         * virtuelle, et cette adresse notée après l'origine (8e champ). */
-        uint32_t delta = target - phys;
-        if (virtual_code) virtual_run(cpu, delta, phys, &start, &size);
-        snprintf(path, sizeof path, "%s/bloc-%03u.bin", dir, g_dumps);
-        FILE *dump = fopen(path, "wb");
-        if (dump) {
-            size_t written = fwrite(cpu->ram + (start - 0x0c000000u), 1, size, dump);
-            int closed = fclose(dump);
-            if (written == size && !closed) {
-                const char *origin = replaced_boot ? "programme" : from_disc ? "disque" : vector ? "vecteur" : "fenetre";
-                saved = (virtual_code
-                         ? fprintf(list, "bloc 0x%08X 0x%08X 0x%08X 0x%08X bloc-%03u.bin %s 0x%08X\n",
-                                   phys | 0x80000000u, cpu->pr, start | 0x80000000u, size, g_dumps, origin,
-                                   start + delta)
-                         : fprintf(list, "bloc 0x%08X 0x%08X 0x%08X 0x%08X bloc-%03u.bin %s\n",
-                                   phys | 0x80000000u, cpu->pr, start | 0x80000000u, size, g_dumps, origin)) > 0;
-                dumped = 1;
-            } else remove(path); /* no incomplete snapshot may be imported */
+    } else {
+        unsigned number = known >= 0 ? (unsigned)known : g_dumps;
+        int ready = known >= 0;
+        if (ready) { start = g_dump[known].start; size = g_dump[known].size; }
+        else {
+            snprintf(path, sizeof path, "%s/bloc-%03u.bin", dir, number);
+            FILE *dump = fopen(path, "wb");
+            if (dump) {
+                size_t written = fwrite(cpu->ram + (start - 0x0c000000u), 1, size, dump);
+                int closed = fclose(dump);
+                if (written == size && !closed) ready = dumped = 1;
+                else remove(path); /* no incomplete snapshot may be imported */
+            }
         }
+        if (ready)
+            saved = (virtual_code
+                     ? fprintf(list, "bloc 0x%08X 0x%08X 0x%08X 0x%08X bloc-%03u.bin %s 0x%08X\n",
+                               phys | 0x80000000u, cpu->pr, start | 0x80000000u, size, number, origin,
+                               start + delta)
+                     : fprintf(list, "bloc 0x%08X 0x%08X 0x%08X 0x%08X bloc-%03u.bin %s\n",
+                               phys | 0x80000000u, cpu->pr, start | 0x80000000u, size, number, origin)) > 0;
     }
     if (fclose(list)) saved = 0;
     /* A failed open, short write or flush is retryable. Only successful
      * captures consume the dump budget and suppress future observations. */
     if (saved) {
-        if (dumped) g_dumps++;
+        if (dumped) {
+            g_dump[g_dumps] = (LearnedDump){ start, size, delta, origin, virtual_code };
+            g_dumps++;
+        }
         g_seen[g_seen_n].identity = identity;
         g_seen[g_seen_n].identity_kinds = (uint8_t)kinds;
         g_seen[g_seen_n].address = phys;

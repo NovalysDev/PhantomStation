@@ -2284,6 +2284,895 @@
       "verifie": true,
       "fluidite_complete_verifiee": false,
       "validation": "9 groupes natifs en modes ON/OFF du meme EXE, mutations et regressions de gardes passent. SR2:2runs240s propres. Course HUD~26-40s, meme EXE:14.998FPS ON /10.218FPS OFF, +46.8%; fenetre decalee de0.25s jeu. Voir work/reprise-20261205/performance-20261212/comparaison-native-rts-irq-cache.json. FPS encore bas."
+    },
+    {
+      "id": "dc-gardes-prouvees-memorisees",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Course a 12-15 images/s : adresses et code reverifies en entier a chaque acces",
+      "symptome": "Sega Rally 2 a 12-15 images/s en course, Crazy Taxi 2 a 31 en ville. Le code du jeu ne prenait que 4,6 % du processeur.",
+      "cause": "Chaque acces sous MMU parcourait les 64 entrees de l UTLB, et chaque appel indirect recomparait tous les octets du code appele.",
+      "correctif": "Raccourci de traduction par page de 4 Ko, rempli apres une recherche complete et relu contre l entree UTLB. Preuve de code gardee tant que ses pages, mises en lecture seule, n ont pas ete ecrites et que leurs traductions n ont pas change. Aucune garde retiree.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/recompiler/sh4_cpu.c",
+        "motifs": [
+          "static inline MmuCacheSlot *mmu_cache_find(",
+          "PHANTOM_GUARD_MEMO_DISABLE"
+        ]
+      },
+      "date": "2026-12-12",
+      "verifie": true,
+      "validation": "test_gardes_memorisees : 4 tests, 18 defauts volontaires tous vus. Course SR2 en mode controle : 121 millions de reprises comparees a la preuve complete, 0 ecart. Suite : 670 tests, 7 erreurs deja presentes avec l ancien moteur. SR2 course Desert : 12-15 -> 62-63 images/s, avec des passages a 31-41 ; Crazy Taxi 2 meme lieu : 31 -> 60-62. Autres circuits et autres jeux non essayes."
+    },
+    {
+      "id": "dc-retour-par-saut",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Retour d appel par JMP, ou RTS parti ailleurs que chez l appelant",
+      "symptome": "Aucune image. La pile remonte a chaque tour de boucle jusqu a ecraser le gestionnaire d interruption du jeu (Toy Commander, 0x8C00F400, a 1 s).",
+      "cause": "Une routine sauve PR dans un registre et revient par jmp @r2. Le repartiteur executait la suite de l appelant, puis l appelant natif la refaisait. A l inverse, un RTS avec un PR change revenait quand meme chez l appelant.",
+      "correctif": "Chaque appel du repartiteur garde son adresse de retour et sa pile (sh4_call_frame.h). Un saut calcule vers les deux est un retour ; un RTS vers une autre adresse y continue avant de rendre la main. Les appels en cours suivent les fibres et les points de reprise.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "def _call_frames(text: str)",
+          "loop('saved[7]', 'from')"
+        ]
+      },
+      "date": "2026-12-12",
+      "verifie": true,
+      "validation": "test_retours_par_saut : 9 tests, dans la variante des jeux livres (DCRECOMP_ABI_CHECK) et sans elle ; 11 defauts volontaires tous vus. Toy Commander : 0 -> 4260 images en 90 s, menus puis mission dans la cuisine."
+    },
+    {
+      "id": "dc-fonction-adresse-impaire",
+      "console": "DC",
+      "jeux": [
+        "Jet Set Radio",
+        "*"
+      ],
+      "titre": "Une constante impaire lue devant un appel devenait une fonction",
+      "symptome": "La construction s arrete : KeyError dans emission_identity.finish (Jet Set Radio, 0x8C298C28).",
+      "cause": "find_functions prenait pour cible d appel toute constante du bloc, meme impaire. La fonction voisine etait coupee a un octet et n emettait aucune instruction.",
+      "correctif": "Seules les adresses paires, avec une instruction entiere dans le bloc, deviennent des fonctions.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "self.base + self.size - 1 and not target & 1:"
+        ]
+      },
+      "date": "2026-12-12",
+      "verifie": true,
+      "validation": "test_retours_par_saut.FonctionsImpaires. Jet Set Radio se construit."
+    },
+    {
+      "id": "dc-fonction-feuille-apres-saut",
+      "console": "DC",
+      "jeux": [
+        "Jet Set Radio",
+        "Quake III - Arena",
+        "*"
+      ],
+      "titre": "Fonctions sans sauvegarde de registres jamais apprises",
+      "symptome": "Le meme appel non traduit revient a chaque essai et l apprentissage s arrete sans rien de nouveau (0x8C28EFD8, 0x8C1169CC).",
+      "cause": "plausible_entry demande un debut de fonction habituel. La bibliotheque Katana a des fonctions feuilles apres un jmp @Rn final ou une reserve de constantes, et des sauts au milieu d une copie deroulee.",
+      "correctif": "Une cible qu un essai a vraiment vu appeler est acceptee si le code se lit d un bout a l autre : fin de fonction avant elle, uniquement des instructions jusqu a un saut sans retour. Les recherches de constantes gardent l ancienne regle. Les flottants lus par mova comptent comme constantes (Jet Set Radio, 0x8C08A928 et 0x8C0FF920).",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "def _dans_du_code(data: bytes, off: int",
+          "def cible_appelee(data: bytes"
+        ]
+      },
+      "date": "2026-12-12",
+      "verifie": true,
+      "validation": "test_fonctions_vues_en_memoire : 12 tests, defauts volontaires vus. 291 cibles des essais passes : 16 vraies fonctions recuperees, 6 blocs de donnees toujours refuses."
+    },
+    {
+      "id": "dc-table-adresses-jmp",
+      "console": "DC",
+      "jeux": [
+        "Quake III - Arena",
+        "*"
+      ],
+      "titre": "Tables d adresses lues devant un JMP @Rn",
+      "symptome": "Les 17 entrees de la copie memoire deroulee etaient decouvertes une par une, un essai chacune (Quake III, table en 0x8C0C45A0).",
+      "cause": "Le traducteur lisait les tables de BRAF, pas les tables d adresses completes chargees par MOV.L @(R0,Rm),Rn puis JMP @Rn.",
+      "correctif": "La table designee par le code est lue en entier : adresses paires, proches du saut.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "def _address_jump_table_targets(self):",
+          "| self._address_jump_table_targets()"
+        ]
+      },
+      "date": "2026-12-12",
+      "verifie": true,
+      "validation": "test_fonctions_vues_en_memoire.TableDAdresses. Les 17 entrees de Quake III sont trouvees a la traduction."
+    },
+    {
+      "id": "dc-appels-entre-blocs",
+      "console": "DC",
+      "jeux": [
+        "Jet Set Radio",
+        "Quake III - Arena",
+        "*"
+      ],
+      "titre": "Fonctions appelees d un programme a l autre, decouvertes une etape par essai",
+      "symptome": "L apprentissage avance encore quand sa limite de 20 minutes l arrete ; le jeu livre garde des appels non traduits.",
+      "cause": "Les adresses chargees par MOV.L @(disp,PC) puis appelees par JSR @Rn n etaient suivies qu a l interieur d un meme bloc.",
+      "correctif": "Avant chaque traduction, les appels par constante de tous les blocs connus et du programme principal sont suivis vers les autres blocs. La cible doit etre un vrai debut de fonction dans le bloc ou elle tombe.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "def appels_par_constante(data: bytes, base: int)",
+          "def add_known_calls(self, boot: bytes"
+        ]
+      },
+      "date": "2026-12-12",
+      "verifie": true,
+      "validation": "test_fonctions_vues_en_memoire.AppelsDUnBlocALAutre, defauts volontaires vus. Jet Set Radio : 10 des 13 fonctions manquantes au dernier essai trouvees d avance, en 1 s."
+    },
+    {
+      "id": "dc-setjmp-autre-programme",
+      "console": "DC",
+      "jeux": [
+        "Jet Set Radio",
+        "*"
+      ],
+      "titre": "setjmp range dans un autre programme que celui qui l appelle",
+      "symptome": "Le jeu part dans des donnees apres une serie de changements de tache (Jet Set Radio, 0x8C3027C8, texte E1237). 64 taches creees en 0,1 s.",
+      "cause": "Le traducteur reconnait setjmp en lisant la routine appelee. Placee dans un autre bloc, elle n etait pas lisible : aucun point de reprise, donc une nouvelle tache a chaque passage, jusqu a la limite de 64.",
+      "correctif": "Les routines setjmp appelees d un bloc a l autre sont reconnues avant la traduction et donnees au traducteur (--setjmp-externes). Une table de taches pleine est maintenant signalee dans le journal.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "def setjmp_entre_blocs(blocks: list[dict]",
+          "setjmp: dict | None = None, taches: int = 1"
+        ]
+      },
+      "date": "2026-12-12",
+      "verifie": true,
+      "validation": "test_setjmp_autre_bloc : 6 tests, defauts volontaires vus. La routine 0x8C013A68 est retrouvee dans les 6 blocs de Jet Set Radio qui l appellent ; aucune dans Quake III et Toy Commander."
+    },
+    {
+      "id": "dc-tables-bloc-decale",
+      "console": "DC",
+      "jeux": [
+        "Quake III - Arena",
+        "*"
+      ],
+      "titre": "Tables d adresses jamais lues dans un bloc decale de deux octets",
+      "symptome": "Chaque essai de 90 s ne decouvre que quatre ou cinq fonctions, toujours de nouvelles, et l apprentissage ne finit pas (Quake III, 0x8C1149D8, 0x8C114BDC).",
+      "cause": "Les recherches d adresses lisaient un mot tous les quatre octets depuis le debut du bloc. Une capture de memoire peut commencer au milieu d un mot long (0x8C03340E) : toutes les tables etaient lues de travers.",
+      "correctif": "Les mots sont alignes sur leur adresse dans la memoire du jeu, pas sur le debut du bloc, dans les six recherches du traducteur et de l apprentissage.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "range(-self.base & 3, self.size - 3, 4)"
+        ]
+      },
+      "date": "2026-12-12",
+      "verifie": true,
+      "validation": "test_blocs_decales : 4 tests, six defauts volontaires vus. Bloc de Quake III : 27172 points d entree avant, 33041 apres, dont les six fonctions de la table 0x8C148994."
+    },
+    {
+      "id": "dc-tops-dus-pendant-un-rendu",
+      "console": "DC",
+      "jeux": [
+        "Chicken Run",
+        "*"
+      ],
+      "titre": "Tops d image rendus en rafale alors que le jeu dessine",
+      "symptome": "Film saute, puis jeu fige juste apres (Chicken Run).",
+      "cause": "Les tops VBlank manques etaient tous redonnes d un coup, meme quand le jeu travaillait normalement.",
+      "correctif": "Un top manque n est rendu que si le jeu n a lance aucun dessin depuis 100 ms.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/dc_hardware.c",
+        "motifs": [
+          "dc_jeu_dessine"
+        ]
+      },
+      "date": "2026-12-12",
+      "verifie": true,
+      "validation": "test_tops_dus : 2 tests. Chicken Run : 1260 images avant, 2880 apres, jusque dans la partie."
+    },
+    {
+      "id": "dc-fichier-trop-long-a-compiler",
+      "console": "DC",
+      "jeux": [
+        "Vigilante 8 - 2nd Offense",
+        "*"
+      ],
+      "titre": "Un seul fichier occupe le compilateur pendant vingt minutes",
+      "symptome": "La construction semble arretee sur un fichier de 0,7 Mo.",
+      "cause": "Des donnees prises pour du code donnent une fonction de milliers d acces memoire sans etiquette ; le temps de clang croit bien plus vite que la taille.",
+      "correctif": "Plus de 512 acces memoire de suite : le fichier est compile sans optimisation.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "GIANT_FUNCTION_STRAIGHT_ACCESSES = 512",
+          "longest_straight_accesses"
+        ]
+      },
+      "date": "2026-12-12",
+      "verifie": true,
+      "validation": "test_compilation_lourde. Construction de Vigilante 8 : 1890 s avant, 541 s apres."
+    },
+    {
+      "id": "dc-constantes-prises-pour-appels",
+      "console": "DC",
+      "jeux": [
+        "F355 Challenge - Passione Rossa",
+        "*"
+      ],
+      "titre": "Constantes lues comme des appels BSR",
+      "symptome": "Aucune image ; FATAL guest thread 8C0F44B0 (F355).",
+      "cause": "Plus de 2000 mots de constantes ressemblent a un BSR et coupaient les vraies fonctions en deux.",
+      "correctif": "Un mot charge par mov.l ou mov.w @(disp,PC) n ouvre plus de fonction ; il reste une entree interne possible.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "_literal_words"
+        ]
+      },
+      "date": "2026-12-12",
+      "verifie": true,
+      "validation": "test_constantes_pas_appels : 5 tests, 7 defauts volontaires vus."
+    },
+    {
+      "id": "dc-switch-dans-une-fonction-a-setjmp",
+      "console": "DC",
+      "jeux": [
+        "F355 Challenge - Passione Rossa",
+        "*"
+      ],
+      "titre": "Point de reprise perdu a chaque tour d un switch",
+      "symptome": "Une tache reprend au mauvais endroit ; aucune image (F355).",
+      "cause": "Le saut du switch quittait la fonction traduite : le point sauve par son setjmp n avait plus de cadre natif.",
+      "correctif": "Dans une fonction qui appelle un setjmp, les branches connues du switch restent des sauts locaux.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "_saves_context",
+          "_switch_arms"
+        ]
+      },
+      "date": "2026-12-12",
+      "verifie": true,
+      "validation": "test_switch_et_contexte : 6 tests, 8 defauts volontaires vus. F355 : 0 image avant, 3420 apres."
+    },
+    {
+      "id": "dc-places-des-taches-mortes",
+      "console": "DC",
+      "jeux": [
+        "F355 Challenge - Passione Rossa",
+        "*"
+      ],
+      "titre": "Table des taches pleine",
+      "symptome": "[THREAD] table pleine, puis appels vers des donnees, au debut de la course (F355).",
+      "cause": "Une tache finie ou annulee par le jeu laissait sa fibre garee pour toujours, et le jeu garde une cinquantaine de vraies taches en attente.",
+      "correctif": "Table de 256 places. Pleine, elle reprend celles des taches dont le contexte, sur leur pile, a ete ecrase ou remplace.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/threads.c",
+        "motifs": [
+          "place_morte",
+          "oublier_perimees",
+          "#define MAX_THREADS 256"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_places_des_taches : 8 tests, 17 defauts volontaires vus. F355 : arret au bout de 60 s avant, 5280 images en 90 s apres, jusque dans la course, a 59 images/s."
+    },
+    {
+      "id": "dc-fsrra-de-zero",
+      "console": "DC",
+      "jeux": [
+        "Vigilante 8 - 2nd Offense",
+        "*"
+      ],
+      "titre": "Racine de zero infinie",
+      "symptome": "Ecran noir des le debut de la partie, plus aucune image (Vigilante 8).",
+      "cause": "FSRRA rendait 0 pour 0 ; le SH-4 rend l infini. Le jeu calcule la racine par 1 / FSRRA(x) : un vehicule arrete avait une vitesse infinie, puis la camera devenait invalide.",
+      "correctif": "sh4_fsrra suit le SH-4 : infini pour 0, nombres denormalises comptes comme 0 si FPSCR.DN.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/include/recompiler/sh4_cpu.h",
+        "motifs": [
+          "static inline float sh4_fsrra"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_racine_inverse : 5 tests, 5 defauts volontaires vus. Vigilante 8 : 1560 images avant, 3540 apres, en pleine partie."
+    },
+    {
+      "id": "dc-table-de-switch-par-constante",
+      "console": "DC",
+      "jeux": [
+        "Vigilante 8 - 2nd Offense",
+        "Star Wars - Episode I - Jedi Power Battles",
+        "Grand Theft Auto 2",
+        "Mortal Kombat Gold",
+        "Re-Volt",
+        "Sega Rally 2",
+        "Nightmare Creatures II",
+        "Tomb Raider",
+        "Shenmue",
+        "Shenmue II",
+        "Sonic Adventure",
+        "South Park Rally",
+        "Unreal Tournament",
+        "*"
+      ],
+      "titre": "Branches d un switch jamais trouvees a l avance",
+      "symptome": "[DISPATCH] unresolved call to 0x8C06A9E0 (Vigilante 8), 0x8C0BD4E0 (Jedi Power Battles), puis arret.",
+      "cause": "Seules les tables donnees par une mova juste avant le braf etaient lues. La table peut venir d une constante, d une mova jusqu a 40 instructions plus haut, ou etre placee avant le saut et bornee par un and #masque (Windows CE, Shenmue).",
+      "correctif": "Les trois formes sont lues, en suivant les registres ; au moindre doute rien n est retenu.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "_literal_jump_table_targets",
+          "def _far_table",
+          "def _masked_table_arms"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_tables_par_constante : 15 tests, 31 defauts volontaires vus. 40 jeux : aucune branche perdue, de 3 a 191 branches en plus dans 15 jeux. Jedi Power Battles : construction 1672 s puis 544 s, 1560 puis 5520 images, en combat."
+    },
+    {
+      "id": "dc-decoupe-par-carreaux",
+      "console": "DC",
+      "jeux": [
+        "F355 Challenge - Passione Rossa",
+        "Alone in the Dark",
+        "Sonic Adventure 2",
+        "South Park Rally",
+        "Tony Hawk s Pro Skater 2",
+        "*"
+      ],
+      "titre": "Decoupe par carreaux ignoree : retroviseur en plein ecran",
+      "symptome": "La route de F355 apparait a l envers, vue vers l arriere ; panneaux en miroir.",
+      "cause": "Le paquet User Tile Clip du TA etait ignore. Le jeu dessine son retroviseur comme l ecran entier et ne garde que les carreaux du petit cadre.",
+      "correctif": "Chaque polygone porte sa zone (dedans ou dehors) ; le rendu ne dessine que les points permis, transparents compris.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/pvr2_render.c",
+        "motifs": [
+          "static void poser_zone(uint32_t zone)",
+          "uniform int uZoneMode"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_decoupe_par_carreaux : 27 points d image a deux echelles, 11 defauts volontaires vus. F355 : route, ligne rouge et retroviseur a leur place."
+    },
+    {
+      "id": "dc-passes-du-rendu",
+      "console": "DC",
+      "jeux": [
+        "V-Rally 2 - Expert Edition",
+        "*"
+      ],
+      "titre": "Plusieurs passes par image reunies en une seule",
+      "symptome": "Tableau de bord derriere le decor, menu pause et compteur invisibles (V-Rally 2).",
+      "cause": "Le tableau des regions peut demander plusieurs passes par carreau, chacune avec ses listes (TA_LIST_CONT), son tri et sa profondeur. Le moteur melangeait toutes les listes et lisait le mode de tri dans ISP_FEED_CFG, alors que les jeux Kamui le mettent dans chaque entree du tableau.",
+      "correctif": "Chaque passe est dessinee a part, avec le tri et la profondeur demandes ; en mode pre-trie, chaque polygone garde sa comparaison et son ecriture de profondeur.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/pvr2_render.c",
+        "motifs": [
+          "static unsigned lire_regions",
+          "REGION_PRE_TRIE"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_passes_du_rendu : 24 cas sur l image, 21 defauts volontaires vus. V-Rally 2 : chrono, compteur, fleches et menu pause visibles en course."
+    },
+    {
+      "id": "dc-tache-relancee-sur-sa-pile",
+      "console": "DC",
+      "jeux": [
+        "Soul Fighter",
+        "Tony Hawk s Pro Skater 2",
+        "*"
+      ],
+      "titre": "Ancienne tache reprise a la place de la nouvelle",
+      "symptome": "Ecran vide apres le choix 50/60 Hz (Soul Fighter) ; pile decalee, registres abimes et appel a l adresse 0 (Tony Hawk 2).",
+      "cause": "Le noyau du jeu arrete une tache et la relance depuis son entree, sur la meme pile. Le moteur gardait l ancienne en attente quelques octets plus bas et la reprenait a la place de la nouvelle.",
+      "correctif": "Un depart par RTE a la meme entree et sur la meme pile remplace l ancienne tache qui attendait sur cette pile, meme au sommet. Une tache interrompue a son entree, ou portee par une autre pile (F355), est gardee.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/threads.c",
+        "motifs": [
+          "static void remplacer_relancee",
+          "static int relancee_ici"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_tache_relancee : 11 cas avec de vraies fibres, 18 defauts volontaires vus. Soul Fighter : en combat ; Tony Hawk 2 : en partie, 4800 images, plus aucune alerte de pile au journal."
+    },
+    {
+      "id": "dc-recherche-de-fonctions-lente",
+      "console": "DC",
+      "jeux": [
+        "Toy Story 2 - Buzz l Eclair a la Rescousse-",
+        "*"
+      ],
+      "titre": "Recherche des fonctions tres longue sur un gros programme",
+      "symptome": "Chaque tour d apprentissage reste plusieurs minutes sur Traduction du programme SH-4 (Toy Story 2, programme de 8 Mo), avec 9,5 Go de memoire.",
+      "cause": "Chaque parcours du programme refabriquait le texte C de toutes les instructions pour ne lire que leurs sauts, et chaque instruction gardait quatre ensembles et un dictionnaire.",
+      "correctif": "Les sauts sont decodes une fois par instruction ; les empreintes tiennent dans un objet leger. Le code produit est identique octet par octet.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "def _flow(self, opcode, pc)",
+          "_FLOW = {}"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_parcours_rapide : 8 cas, les 65536 instructions comparees, 16 defauts volontaires vus. Toy Story 2 : recherche 331 s vers 37 s, memoire 9,5 Go vers 6,1 Go."
+    },
+    {
+      "id": "dc-saut-vers-une-autre-tache",
+      "console": "DC",
+      "jeux": [
+        "Sonic Adventure",
+        "*"
+      ],
+      "titre": "Changement de tache qui finit par un saut",
+      "symptome": "Arret vers 37 s, a l entree de Station Square : no free guest resume point (128 live contexts).",
+      "cause": "La bibliotheque de taches du jeu (0x8C099990) range son adresse de reprise sur sa pile, charge la pile de la tache suivante et finit par mov.l @r15+,r0 ; jmp @r0. Le repartiteur y voyait un saut ordinaire et executait la tache suivante sur la fibre de la precedente : le lanceur changeait de fibre a chaque tour et laissait un point de reprise derriere lui.",
+      "correctif": "Le traducteur reconnait ce saut : son adresse vient d etre depilee d une pile tout juste chargee de la memoire. Vers une autre pile, il rend la main au lieu de sauter, et threads.c reprend ou demarre la tache a PC. Table des points pleine : un point cache par un plus recent, de meme pile et de meme retour, cede sa place.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/threads.c",
+        "motifs": [
+          "sh4_jump_switched",
+          "g_resume[k].saved > g_resume[i].saved"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_saut_vers_une_tache : 15 cas (traducteur, repartiteur genere, vraies fibres), 39 defauts volontaires vus. Sonic Adventure : 1800 vers 3420 images, introduction jusqu au face-a-face avec Chaos, 15 taches au lieu de 128."
+    },
+    {
+      "id": "dc-fonctions-sans-appel",
+      "console": "DC",
+      "jeux": [
+        "Sonic Adventure",
+        "Sonic Adventure 2",
+        "Tony Hawk s Pro Skater 2",
+        "Vigilante 8 - 2nd Offense",
+        "Star Wars - Episode I - Jedi Power Battles",
+        "*"
+      ],
+      "titre": "Fonctions que rien ne designe dans leur programme",
+      "symptome": "Appels non resolus vers le programme principal depuis le module d un niveau ; apprentissage qui decouvre encore du code au dernier essai.",
+      "cause": "Une fonction appelee seulement par un autre programme ou par une table remplie en jouant n a ni appel ni constante dans le sien. Elle n etait traduite que si un essai l atteignait : un niveau non joue pendant la compilation s arretait chez le joueur.",
+      "correctif": "Le compilateur lit leur place : apres un saut sans retour et son delai, des constantes et du bourrage, puis uniquement des instructions jusqu a un autre saut sans retour. Programme principal et blocs lus sur le disque.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "def fonctions_apres_fin(data: bytes, base: int = 0x8C010000)",
+          "targets |= fonctions_apres_fin("
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_fonctions_apres_fin : 16 cas, 46 defauts volontaires vus. 482 des 512 fonctions apprises en jouant par Sonic Adventure trouvees d avance, 300 sur 306 chez Tony Hawk 2, 260 sur 266 chez Vigilante 8 ; 2 s et 0,5 % de code en plus."
+    },
+    {
+      "id": "dc-ecriture-du-code-sur-un-coeur",
+      "console": "DC",
+      "jeux": [
+        "Vigilante 8 - 2nd Offense",
+        "Toy Story 2 - Buzz l Eclair a la Rescousse-",
+        "*"
+      ],
+      "titre": "Ecriture du code C sur un seul coeur",
+      "symptome": "Traduction du programme SH-4 longue alors que le processeur est presque au repos.",
+      "cause": "Les fichiers du programme principal etaient ecrits l un apres l autre par un seul processus.",
+      "correctif": "Les fichiers sont partages entre plusieurs processus, les plus gros d abord ; le code produit est identique octet par octet, dans le meme ordre.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "def _ecrire_en_ouvrier",
+          "def _write_stable_files"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_ecriture_parallele : 8 cas, 15 defauts volontaires vus. Vigilante 8 : 86,8 s vers 53,4 s, machine occupee."
+    },
+    {
+      "id": "dc-console-d-une-autre-region",
+      "console": "DC",
+      "jeux": [
+        "Unreal Tournament (2)",
+        "*"
+      ],
+      "titre": "Console europeenne annoncee a un disque americain",
+      "symptome": "Unreal Tournament americain se bloque au debut du match, dans l allocation de memoire (0x8C0164DE).",
+      "cause": "La console annoncait toujours Europe et francais. Ce disque ne contient pas ENTRY_FRT.DAT : l ouverture echoue, le jeu lit un fichier sans identifiant et prend un reste de sa pile pour une taille.",
+      "correctif": "La region annoncee est celle de l en-tete du disque. Un disque vendu seulement en Amerique recoit une console americaine en anglais, un disque seulement japonais une console japonaise. PHANTOM_DC_LANGUE garde la priorite.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "static char disc_region(void)",
+          "dc_bios_factory_settings"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_region_console : 8 cas, 9 defauts volontaires vus. Seul disque non europeen des 40. Unreal Tournament (2) : 1620 images avant, 5100 apres, dans le match."
+    },
+    {
+      "id": "dc-informations-de-debogage",
+      "console": "DC",
+      "jeux": [
+        "Sonic Adventure",
+        "*"
+      ],
+      "titre": "Informations de debogage dans le code traduit",
+      "symptome": "Construction longue et executable de 700 Mo (Sonic Adventure).",
+      "cause": "Le code traduit etait compile avec les informations de debogage.",
+      "correctif": "Le code traduit est compile avec -g0.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/CMakeLists.txt",
+        "motifs": [
+          "-g0"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "Trois fichiers mesures : environ 25 % de temps en moins, objets environ 4 fois plus petits."
+    },
+    {
+      "id": "dc-copies-de-memoire-epuisees",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Releves de code inconnu limites a 48 par essai",
+      "symptome": "Plusieurs essais de suite trouvent chacun quelques points nouveaux.",
+      "cause": "Chaque point inconnu prenait sa propre copie de la memoire, et un essai n en garde que 48.",
+      "correctif": "Un point dont le code est identique dans une copie deja prise la reutilise.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/learn.c",
+        "motifs": [
+          "LEARN_MAX_TARGETS"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_copies_partagees : 8 cas avec le vrai enregistreur."
+    },
+    {
+      "id": "dc-operations-gbr",
+      "console": "DC",
+      "jeux": [
+        "*"
+      ],
+      "titre": "Quatre instructions GBR absentes du traducteur",
+      "symptome": "Instruction inconnue pour TST.B, AND.B, XOR.B et OR.B #imm,@(R0,GBR).",
+      "cause": "Le traducteur ne connaissait pas ces quatre instructions (0xCC a 0xCF).",
+      "correctif": "Elles sont traduites et desassemblees.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "== 0xCC00"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_interprete compare chaque instruction entre l interpreteur et le code traduit."
+    },
+    {
+      "id": "dc-code-inconnu-interprete",
+      "console": "DC",
+      "jeux": [
+        "Unreal Tournament (2)",
+        "*"
+      ],
+      "titre": "Code inconnu : arret du jeu ou un essai par decouverte",
+      "symptome": "[DISPATCH] unresolved call, puis arret ; six essais d apprentissage de suite pour Unreal Tournament (2).",
+      "cause": "Le code que rien n annonce n etait pas traduit : l appel etait saute et le jeu deraillait, donc un essai ne montrait que les premiers points manquants.",
+      "correctif": "Un interpreteur SH-4 execute le code inconnu avec les memes fonctions que le code traduit et le note pour l apprentissage.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/interprete.c",
+        "motifs": [
+          "sh4_interprete_choix",
+          "[INTERPRETE]"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_interprete : 25 cas, 36 defauts volontaires vus. Unreal Tournament (2) : 150 fonctions inconnues executees dans le premier essai, a 56 images/s ; construction 1295 s vers 644 s."
+    },
+    {
+      "id": "dc-retour-cache-par-une-tache",
+      "console": "DC",
+      "jeux": [
+        "Shenmue II",
+        "*"
+      ],
+      "titre": "Retour ailleurs oublie quand une tache change pendant l appel",
+      "symptome": "Registres abimes au hasard, puis appel d une adresse absurde (0x42C80000) ou tache qui plante.",
+      "cause": "Une fonction qui charge PR avec sa propre fin de code revient a cette adresse. Le repartiteur l ignorait si un changement de tache avait eu lieu pendant l appel, car il lisait le compteur avant l appel.",
+      "correctif": "Le compteur est lu juste apres la fonction : seul l appel qui finit lui-meme par un changement de tache est ecarte.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/apprentissage.py",
+        "motifs": [
+          "unsigned switches = sh4_stack_switches;   /*"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_retours_par_saut : 11 cas, 2 echecs avec l ancien code, 2 defauts volontaires vus."
+    },
+    {
+      "id": "dc-gdrom-une-commande-a-la-fois",
+      "console": "DC",
+      "jeux": [
+        "Shenmue II",
+        "*"
+      ],
+      "titre": "Deux commandes de disque en meme temps",
+      "symptome": "Ecran noir apres Hong Kong (Shenmue II) : le jeu attend pour toujours une lecture du disque.",
+      "cause": "Le vrai BIOS n a qu une place de commande et refuse la suivante (reponse 0) tant que le resultat n est pas releve. Le moteur en acceptait plusieurs ; le jeu oubliait alors la premiere.",
+      "correctif": "ReqCmd rend 0 tant que la commande precedente n est pas relevee. La place est rendue par le resultat, l abandon, la remise a zero, ou 3 s sans question.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/dc_bios.c",
+        "motifs": [
+          "gdc_occupe"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "59 tests du disque ; 9 defauts volontaires vus. Shenmue II : le bateau, le port puis les rues de Hong Kong, 5580 images a 29,7 images/s."
+    },
+    {
+      "id": "dc-fin-de-liste-vide",
+      "console": "DC",
+      "jeux": [
+        "Sega GT",
+        "*"
+      ],
+      "titre": "Type de la fin d une liste graphique vide",
+      "symptome": "3 images par seconde, sans aucune erreur (Sega GT).",
+      "cause": "Une liste reduite a ses marqueurs de fin annoncait la fin de la liste precedente. Le jeu attendait la sienne pendant 10 balayages, une image sur deux.",
+      "correctif": "Sans en-tete, le type est lu dans le marqueur de fin.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/pvr2_ta.c",
+        "motifs": [
+          "if (!list_latched) open_list ="
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_fin_de_liste : 4 cas, 2 defauts volontaires vus. Sega GT : 3 vers 33 images/s, demonstrations en 3D vues."
+    },
+    {
+      "id": "dc-plan-de-fond",
+      "console": "DC",
+      "jeux": [
+        "Dino Crisis",
+        "*"
+      ],
+      "titre": "Fond de l image bleu nuit",
+      "symptome": "Bleu nuit uni dans les trous du decor et sur les ecrans vides (Dino Crisis, Shenmue II, Sega GT).",
+      "cause": "Le moteur remplissait l ecran d une couleur fixe et ignorait le plan de fond du jeu (ISP_BACKGND_T et _D).",
+      "correctif": "Le fond du jeu est lu et dessine en premier : couleur, degrade, texture, profondeur. Noir s il est illisible.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/pvr2_render.c",
+        "motifs": [
+          "static int lire_fond"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_plan_de_fond : 45 points, 20 defauts volontaires vus."
+    },
+    {
+      "id": "dc-image-de-320-points",
+      "console": "DC",
+      "jeux": [
+        "Dino Crisis",
+        "*"
+      ],
+      "titre": "Image dans la moitie gauche de l ecran",
+      "symptome": "Les films de Dino Crisis tenaient dans un carre a gauche.",
+      "cause": "Le jeu passe la sortie video en 320 points doubles (VO_CONTROL bit 8) ; le moteur dessinait toujours sur 640.",
+      "correctif": "La largeur suit VO_CONTROL bit 8 et SCALER_CTL bit 16, decoupe par carreaux comprise.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/pvr2_render.c",
+        "motifs": [
+          "g_largeur *= 0.5f"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_plan_de_fond : 320, 640 et 1280 points. Film de Dino Crisis vu sur toute la largeur."
+    },
+    {
+      "id": "dc-instruction-impossible-windows-ce",
+      "console": "DC",
+      "jeux": [
+        "Nightmare Creatures II",
+        "*"
+      ],
+      "titre": "Appel d un endroit sans aucune instruction sous Windows CE",
+      "symptome": "[DISPATCH] unresolved call to 0xAC008000 sans fin, aucune image (Nightmare Creatures II).",
+      "cause": "Un outil de mise au point reste dans le jeu appelle un programme qui n existe que sur la console de developpement. La vraie console leve une exception et Windows CE ferme l outil ; le moteur sautait l appel, et l outil recommencait sans fin, interruptions coupees.",
+      "correctif": "L exception (EXPEVT 180, VBR+100) est donnee au noyau du jeu.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/recompiler/sh4_cpu.c",
+        "motifs": [
+          "int sh4_illegal_instruction(SH4CPU *cpu)",
+          "instruction_exception(cpu, 0x180u, 0)"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_instruction_exceptions et test_interprete : 9 defauts volontaires vus. Nightmare Creatures II : 0 vers 9480 images en 150 s, 64 images/s."
+    },
+    {
+      "id": "dc-console-du-commerce-windows-ce",
+      "console": "DC",
+      "jeux": [
+        "Nightmare Creatures II",
+        "*"
+      ],
+      "titre": "Console prise pour une console de mise au point",
+      "symptome": "Le noyau de Windows CE repond 4 (mise au point) au lieu de 5 (commerce).",
+      "cause": "Le registre SB_RBSPLT (0x005F68A0) rendait tout ce que le jeu y ecrit. Seul le bit 31 existe sur la console du commerce.",
+      "correctif": "Seul le bit 31 est rendu.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/dc_hardware.c",
+        "motifs": [
+          "case 0x005F68A0:"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_sort_dma, 1 defaut volontaire vu."
+    },
+    {
+      "id": "dc-sort-dma",
+      "console": "DC",
+      "jeux": [
+        "Nightmare Creatures II",
+        "Tomb Raider - La Revelation Finale",
+        "*"
+      ],
+      "titre": "Envoi trie des dessins (Sort-DMA) absent",
+      "symptome": "Personnages, objets, textes et menus invisibles, decor present ; [SORT-DMA] Sent 0 packets dans le journal.",
+      "cause": "Le jeu range ses dessins en chaines, une par tranche de profondeur, et demande leur envoi d un coup. Le moteur prenait le registre de largeur pour une longueur et n envoyait rien.",
+      "correctif": "Les chaines sont suivies et envoyees a la puce graphique dans l ordre de la table.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/dc_hardware.c",
+        "motifs": [
+          "static void sort_dma(DCHardware *hw)"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_sort_dma : 13 cas, 10 defauts volontaires vus. Heros, lit et menu de Nightmare Creatures II vus."
+    },
+    {
+      "id": "dc-reprise-par-rte-windows-ce",
+      "console": "DC",
+      "jeux": [
+        "Nightmare Creatures II",
+        "*"
+      ],
+      "titre": "Tache qui reprend au mauvais endroit apres un appel systeme",
+      "symptome": "[MMU] bad-address sur une adresse du noyau (8C012286) en mode utilisateur, puis arret.",
+      "cause": "Un appel systeme de Windows CE rend la main au programme par un RTE. Sur une tache relancee, le moteur reprenait au registre PR, reste dans le noyau.",
+      "correctif": "Apres un RTE, la tache reprend a l adresse du RTE.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/threads.c",
+        "motifs": [
+          "if (sh4_ended_by_rte(cpu, rte)) ret = cpu->pc;"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_thread_main_return : 7 cas, 5 defauts volontaires vus."
+    },
+    {
+      "id": "dc-profondeur-exacte",
+      "console": "DC",
+      "jeux": [
+        "Tomb Raider - La Revelation Finale",
+        "Tomb Raider Chronicles",
+        "Tomb Raider - Sur les Traces de Lara Croft",
+        "*"
+      ],
+      "titre": "Film noir, son present : deux profondeurs voisines confondues",
+      "symptome": "Les images du film arrivent en memoire video (PHANTOM_DC_YUV_TRACE=1) mais l ecran reste noir ; DCRECOMP_TRACE_GEOM_FRAME montre un fond noir a 9,9999985e-7 et le film a 1e-6, plus grand exige.",
+      "cause": "Les profondeurs passaient par un minimum de 1e-6 puis un logarithme range sur 24 bits : deux valeurs voisines devenaient egales et le film restait derriere son fond.",
+      "correctif": "La profondeur garde tous ses bits : divisee par 2^40, rangee dans un tampon de flottants.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/pvr2_render.c",
+        "motifs": [
+          "GL_DEPTH_COMPONENT32F",
+          "9.094947017729282e-13"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_profondeur : 62 cas, 6 defauts volontaires vus. Films d introduction des trois Tomb Raider vus."
+    },
+    {
+      "id": "dc-voie-g2-occupee",
+      "console": "DC",
+      "jeux": [
+        "102 Dalmatians - Puppies to the Rescue",
+        "*"
+      ],
+      "titre": "Transfert vers la puce son relance pendant qu il travaille",
+      "symptome": "Film du debut fige (102 Dalmatiens) ; le programme attend sans fin un etat 0x321 et sa file de transferts a des demandes sautees.",
+      "cause": "Le registre de depart d une voie G2 se lisait toujours 0. Un jeu qui le lit avant de lancer la demande suivante relancait le meme transfert ; une fin de trop arrivait et une demande etait perdue. Meme a 1 pendant le transfert, il retombait a 0 avant l interruption de fin : l interruption de l ecran, passee entre les deux, relancait encore.",
+      "correctif": "Le registre de depart vaut 1 jusqu a ce que l interruption de fin, si le jeu la demande, soit acquittee (64 lectures au plus), et un second depart pendant le transfert est ignore.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/dc_hardware.c",
+        "motifs": [
+          "static void g2_depart(",
+          "static uint32_t g2_lire_depart("
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_voie_g2_occupee : 46 cas, 18 defauts volontaires vus. 102 Dalmatiens : fige vers 1140 images avant, dans le niveau apres."
+    },
+    {
+      "id": "dc-retour-lointain",
+      "console": "DC",
+      "jeux": [
+        "Shenmue",
+        "*"
+      ],
+      "titre": "Retour plusieurs appels plus haut d un seul coup",
+      "symptome": "Arret du jeu (0xC0000005) juste apres les logos, avant l introduction (Shenmue) ; appel a l adresse 0 depuis 0x8C3C83E2.",
+      "cause": "Les scenes du jeu sont des scripts compiles avec leur propre pile (r13). Leur pause (0x8C3C696C) range l adresse de reprise, depile les registres de l appelant du script et part chez lui. Le repartiteur y voyait un retour ordinaire : le script continuait aussitot avec les registres d un autre.",
+      "correctif": "Un RTS dont l adresse et la pile sont celles d un appel en cours plus lointain y remonte. La pile native est relue avec les tables de deroulement de Windows (far_return, threads.c) : rien de plus a chaque appel. Pas a travers une exception.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/pal-prototype/threads.c",
+        "motifs": [
+          "static __attribute__((noinline)) void far_return(",
+          "sh4_far_return = far_return"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_retour_lointain : 7 tests, 17 defauts volontaires vus. Shenmue : arret vers 50 s trois fois sur trois avant ; apres, introduction en 3D et 12720 images en 7 minutes, sans arret."
+    },
+    {
+      "id": "dc-points-opaques-tri-automatique",
+      "console": "DC",
+      "jeux": [
+        "Shenmue",
+        "*"
+      ],
+      "titre": "Objet cache dessine par-dessus un objet opaque de la liste transparente",
+      "symptome": "Les yeux et la bouche de Ryo sont dessines devant son visage (Shenmue).",
+      "cause": "Le jeu envoie ses personnages dans la liste transparente, en tri automatique. La console trie point par point ; notre rendu classe des objets entiers, et un petit objet pose derriere un grand etait dessine apres lui. Seules les textures sans opacite etaient traitees.",
+      "correctif": "Avant les couleurs, les objets au melange ordinaire inscrivent la profondeur de leurs points tout a fait opaques (uOpaque). Ce qui est derriere est alors cache, quel que soit l ordre et le format de la texture.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/hal/pvr2_render.c",
+        "motifs": [
+          "static int objet_a_points_opaques(",
+          "uniform bool uOpaque;"
+        ]
+      },
+      "date": "2026-12-13",
+      "verifie": true,
+      "validation": "test_points_opaques : 22 cas lus au pixel, 16 defauts volontaires vus. Shenmue : visages justes dans toute la scene du debut."
     }
   ]
 }

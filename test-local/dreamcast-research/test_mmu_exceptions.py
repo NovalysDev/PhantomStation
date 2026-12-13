@@ -147,6 +147,8 @@ class MmuExceptionTests(unittest.TestCase):
         state = CORE[CORE.index('static int g_accurate_p4 = 0;'):CORE.index('static uint16_t g_ipr')]
         parts = [PRE, state, function('void sh4_set_accurate_p4('), function('static void swap_banks('),
                  function('void sh4_take_exception('), function('void sh4_sr_restored('),
+                 # Le raccourci de traduction : sh4_ldtlb et mmu_resolve s'en servent.
+                 CORE[CORE.index('typedef struct { uint32_t tag, address'):CORE.index('static void mmu_utlb_addr_write(')],
                  function('void sh4_ldtlb('), function('static int mmu_matches('),
                  function('static __attribute__((noinline)) Sh4MmuResult mmu_lookup_scalar('),
                  '#if defined(__SSE2__)\n' + function('static __attribute__((noinline)) uint64_t mmu_refine_candidates(') + '\n#endif',

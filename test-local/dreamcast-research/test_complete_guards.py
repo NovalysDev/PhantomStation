@@ -135,7 +135,7 @@ class CompleteNativeGuards(unittest.TestCase):
         return r'''
 static unsigned replaced_calls,unresolved_calls;
 static uintptr_t observed_stack_min,observed_stack_max;
-uint32_t sh4_unresolved_count;
+uint32_t sh4_unresolved_count,sh4_rte_count,sh4_rte_pc,sh4_rte_sp;
 bool sh4_bios_syscall(SH4CPU*c){(void)c;return false;}
 bool sh4_stubbed_function(uint32_t a,uint32_t*v){(void)a;(void)v;return false;}
 int sh4_handle_instruction_exception(SH4CPU*c){

@@ -34,7 +34,7 @@ class InstructionExceptionTests(unittest.TestCase):
         self.assertFalse(report['game_started'])
         self.done[name]=report;return report
     def test_cpu_packet_banks_nested_services_and_explicit_refusals(self):
-        self.assertEqual(len(self.ensure('exceptions')['rows']),27)
+        self.assertEqual(len(self.ensure('exceptions')['rows']),48)
     def test_generated_dispatch_preserves_service_result_and_caller(self):
         self.assertEqual(len(self.ensure('dispatch')['rows']),21)
     def test_generated_returns_mark_after_delay_slot_event(self):

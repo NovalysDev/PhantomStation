@@ -12,16 +12,19 @@ we translate them ahead-of-time to native C code that can be compiled
 with an optimizing C compiler (gcc/clang/MSVC).
 """
 
+import gc
 import struct
 import sys
 import json
 import os
+import pickle
 import re
 # Importlib callers do not automatically add this module's sibling directory.
 _identity_tools = os.path.dirname(os.path.abspath(__file__))
 if _identity_tools not in sys.path:
     sys.path.insert(0, _identity_tools)
-from emission_identity import Capture, EmissionLines, export_metadata, dispatcher_gates
+from emission_identity import Capture, EmissionLines, export_metadata, owner_text, dispatcher_gates
+from array import array
 from bisect import bisect_right
 from collections import defaultdict, deque
 
@@ -205,6 +208,26 @@ def with_resume_scopes(code):
     return code
 
 
+# Tout ce que main règle et que l'écriture d'une fonction lit.
+OPTIONS = ('IRQ_ON_SR', 'RUNTIME_LITERALS', 'RUNTIME_PC_LITERALS', 'SP_LOADS', 'SETJMP_SITES',
+           'SETJMP_EXTERNES', 'GUARDED_NATIVE_CALLS', 'RELOCATABLE', 'STABLE_FILES', 'CONTINUE_PAST_END')
+_ouvrier = None
+
+
+def _preparer_ouvrier(etat):
+    """Un ouvrier de recompile_stable : même programme, mêmes réglages."""
+    global _ouvrier
+    gc.disable()
+    options, attributs = pickle.loads(etat)
+    globals().update(options)
+    _ouvrier = SH4Recompiler.__new__(SH4Recompiler)
+    _ouvrier.__dict__.update(attributs)
+
+
+def _ecrire_en_ouvrier(output_dir, name, members):
+    return _ouvrier.write_stable_file(output_dir, name, members)
+
+
 class SH4Recompiler:
     """Translates SH-4 binary functions to C code."""
 
@@ -242,7 +265,7 @@ class SH4Recompiler:
         found = set()
         if RUNTIME_LITERALS:
             lo, hi = self.base & 0x1FFFFFFF, (self.base & 0x1FFFFFFF) + self.size
-            for off in range(0, self.size - 3, 4):
+            for off in range(-self.base & 3, self.size - 3, 4):
                 v = struct.unpack_from('<I', self.data, off)[0]
                 p = v & 0x1FFFFFFF
                 if lo <= p < hi and not (p & 3) and v >> 29 in (4, 5):
@@ -264,10 +287,42 @@ class SH4Recompiler:
     def offset_to_addr(self, offset):
         return self.base + offset
 
+    def _literal_words(self):
+        """Offsets des mots lus comme constantes par un chargement relatif au PC.
+
+        Ce sont des données rangées entre les fonctions, jamais des
+        instructions. Un chargement qui est lui-même dans une constante ne
+        prouve rien et n'est pas retenu."""
+        def loaded(skip):
+            words = set()
+            for offset in range(0, self.size - 1, 2):
+                if offset in skip:
+                    continue
+                opcode = self.read_u16(offset)
+                pc = self.offset_to_addr(offset)
+                if (opcode & 0xF000) == 0xD000:      # mov.l @(disp,PC),Rn
+                    at = self.addr_to_offset((pc & ~3) + 4 + (opcode & 0xFF) * 4)
+                    words.update((at, at + 2))
+                elif (opcode & 0xF000) == 0x9000:    # mov.w @(disp,PC),Rn
+                    words.add(self.addr_to_offset(pc + 4 + (opcode & 0xFF) * 2))
+            return words
+        return loaded(loaded(set()))
+
     def find_functions(self):
         """Identify function boundaries using heuristic analysis."""
         call_targets = set()
         prologue_addrs = set()
+        # Une constante dont le premier demi-mot vaut 0xBxxx se lit comme un BSR.
+        # F355 en a 2000 sur 7300 « appels » : chacun coupait en deux une
+        # fonction voisine. Son ordonnanceur (0x8C0F4480), coupé entre son
+        # setjmp et sa boucle, perdait son point de reprise au premier
+        # changement de tâche : l'interruption finissait dans une tâche neuve,
+        # reprise une instruction trop tôt, et le jeu partait à une adresse
+        # folle avant sa première image (12/12/2026). Ces cibles restent
+        # appelables, en entrées internes : si l'une était vraie, rien n'est
+        # perdu.
+        literal_words = self._literal_words()
+        literal_call_targets = set()
 
         # Pass 1: Find BSR targets and function prologues
         for offset in range(0, self.size - 1, 2):
@@ -279,7 +334,7 @@ class SH4Recompiler:
                 d12 = opcode & 0xFFF
                 disp = sext12(d12) * 2
                 target = pc + 4 + disp
-                call_targets.add(target)
+                (literal_call_targets if offset in literal_words else call_targets).add(target)
 
             # STS.L PR, @-R15 (function prologue)
             if opcode == 0x4F22:
@@ -318,7 +373,11 @@ class SH4Recompiler:
                             # Convert physical to cached address
                             if 0x0C000000 <= target < 0x0D000000:
                                 target = target | 0x80000000
-                            if self.base <= target < self.base + self.size:
+                            # Une instruction SH-4 est toujours à une adresse paire. Une
+                            # constante impaire lue devant un appel n'est pas du code : elle
+                            # coupait la fonction voisine à un octet, et le bloc entier de
+                            # Jet Set Radio (0x8C298C29) n'était plus traduisible.
+                            if self.base <= target < self.base + self.size - 1 and not target & 1:
                                 forced_entries.add(target)
                         break
         for addr in forced_entries:
@@ -356,7 +415,7 @@ class SH4Recompiler:
         all_entries = sorted(set([self.base]) | call_targets | prologue_addrs | forced_entries)
 
         # Filter to valid range
-        all_entries = [a for a in all_entries if self.base <= a < self.base + self.size]
+        all_entries = [a for a in all_entries if self.base <= a < self.base + self.size - 1 and not (a - self.base) & 1]
 
         # Build function map
         for i, entry in enumerate(all_entries):
@@ -377,8 +436,11 @@ class SH4Recompiler:
                             | self._external_branch_targets()
                             | self._jump_table_targets()
                             | self._byte_jump_table_targets()
+                            | self._literal_jump_table_targets()
                             | self._inline_branch_table_targets()
-                            | getattr(self, 'learned_mid_entries', set()))
+                            | self._address_jump_table_targets()
+                            | getattr(self, 'learned_mid_entries', set())
+                            | (literal_call_targets - set(self.functions)))
 
         self._register_boundary_continuations()
         if SETJMP_SITES:
@@ -491,7 +553,10 @@ class SH4Recompiler:
         import bisect
 
         candidates = set()
-        for off in range(0, self.size - 3, 4):
+        # Aligned by address: a captured RAM window can start two bytes into a
+        # word (Quake III, 0x8C03340E). Read from offset 0, its 0x8C148994
+        # driver table never showed a single pointer.
+        for off in range(-self.base & 3, self.size - 3, 4):
             v = (self.data[off] | (self.data[off + 1] << 8) |
                  (self.data[off + 2] << 16) | (self.data[off + 3] << 24))
             if 0x0C000000 <= v < 0x0D000000:
@@ -556,14 +621,14 @@ class SH4Recompiler:
                 cursor = offset
                 while cursor < end - 1:
                     pc = self.offset_to_addr(cursor)
-                    _, branch, target, delay = self.recompile_instruction(self.read_u16(cursor), pc)
+                    branch, target, delay = self._flow(self.read_u16(cursor), pc)
                     if branch and isinstance(target, int) and addr <= target < info['end']:
                         local_labels.add(target)
                     cursor += 4 if self._takes_delay_slot(cursor, delay) else 2
             while offset < end - 1:
                 pc = self.offset_to_addr(offset)
                 opcode = self.read_u16(offset)
-                _, is_branch, target, has_delay = self.recompile_instruction(opcode, pc)
+                is_branch, target, has_delay = self._flow(opcode, pc)
                 if is_branch and isinstance(target, int):
                     if not (addr <= target < info['end']) or (include_slots and target not in local_labels):
                         targets.setdefault(addr, set()).add(target)
@@ -755,49 +820,291 @@ class SH4Recompiler:
         after the mova - and the table ends where the first arm after it
         begins, so the code that follows is never read as displacements.
         """
-        WINDOW = 0x4000
         targets = set()
         for offset in range(0, self.size - 1, 2):
-            opcode = self.read_u16(offset)
-            if (opcode & 0xF0FF) != 0x0023:                 # braf seulement
+            if (self.read_u16(offset) & 0xF0FF) == 0x0023:  # braf seulement
+                targets |= self._switch_arms(offset, words=False)
+        return targets
+
+    def _literal_jump_table_targets(self):
+        """Branches des `switch` dont la table est chargée loin du braf.
+
+            mov.l  @(disp,PC), r0      ; r0 = table (ou mova, loin avant)
+            mov.w  @(r0,Rm), Rn
+            ...                        ; jusqu'à une trentaine d'instructions
+            braf   Rn
+
+        GCC écrit une constante quand la table est trop loin pour une mova.
+        Vigilante 8 (0x8C06A872) découvrait ses sept branches une par une ; la
+        dernière arrêtait la partie au bout d'une minute. Jedi Power Battles
+        (0x8C0BD364) charge les registres communs aux bras entre la mova et le
+        braf, 28 instructions plus loin : cent bras jamais traduits."""
+        targets = set()
+        for offset in range(0, self.size - 1, 2):
+            if (self.read_u16(offset) & 0xF0FF) == 0x0023:
+                targets |= self._far_switch_arms(offset)
+        return targets
+
+    def _far_switch_arms(self, offset):
+        """Les bras du braf à cet offset, table lue loin avant ou bornée par un masque."""
+        if (far := self._far_table(offset)) is not None:
+            return self._read_switch_table(offset, *far)
+        return self._masked_table_arms(offset)
+
+    @staticmethod
+    def _writes_register(op, reg):
+        """Vrai si cette instruction change Rreg ; dans le doute, vrai."""
+        n, m, low, high = (op >> 8) & 0xF, (op >> 4) & 0xF, op & 0xF, op >> 12
+        if high == 0x1:                                        # mov.l Rm,@(d,Rn)
+            return False
+        if high == 0x2:                                        # mov.x Rm,@-Rn ; logique
+            return n == reg and low not in (0, 1, 2, 7, 8, 12, 14, 15)
+        if high == 0x3:                                        # cmp/*, dmulu, dmuls
+            return n == reg and low not in (0, 2, 3, 5, 6, 7, 13)
+        if high == 0x4:                                        # mac.w ; cmp/pz, cmp/pl, lds, ldc : lus
+            if low == 15:
+                return reg in (n, m)
+            return n == reg and low not in (10, 14) and op & 0xFF not in (0x11, 0x15, 0x0B, 0x1B, 0x2B)
+        if high == 0x6:                                        # mov.x @Rm+,Rn
+            return n == reg or (m == reg and low in (4, 5, 6))
+        if high == 0x8:                                        # mov.x @(d,Rm),r0
+            return reg == 0 and n in (4, 5)
+        if high == 0xC:                                        # mov.x @(d,GBR),r0 ; mova ; imm,r0
+            return reg == 0 and n in (4, 5, 6, 7, 9, 10, 11)
+        if high == 0x0 and low in (4, 5, 6, 7, 8, 9, 15) and op & 0xFF != 0x29:
+            return low == 15 and reg in (n, m)                 # mov.x Rm,@(r0,Rn) ; mac.l
+        if high == 0xF:                                        # flottants : seuls les accès @Rn bougent Rn
+            return (low == 9 and m == reg) or (low == 11 and n == reg)
+        return n == reg
+
+    def _leaves_straight_line(self, op, fallthrough=False):
+        """Vrai si la ligne droite s'arrête ici (saut, appel, retour)."""
+        if op >> 8 in (0x89, 0x8B):                            # bt, bf
+            return not fallthrough
+        return (op >> 8 in (0x8D, 0x8F) or op >> 12 in (0xA, 0xB) or op & 0xF0DF == 0x0003
+                or op & 0xF0DF == 0x400B or op in (0x000B, 0x002B) or op >> 8 == 0xC3)
+
+    def _pc_literal(self, offset):
+        """La constante lue par le mov.l @(disp,PC) à cet offset, ou None."""
+        address = ((self.offset_to_addr(offset) + 4) & 0xFFFFFFFC) + (self.read_u16(offset) & 0xFF) * 4
+        place = self.addr_to_offset(address)
+        return int.from_bytes(self.data[place:place + 4], 'little') if 0 <= place <= self.size - 4 else None
+
+    def _far_table(self, offset):
+        """(table, taille, sans signe) du braf à cet offset, r0 venu d'une constante ou d'une mova."""
+        LOIN, INSTRUCTIONS = 0x400, 40
+        reg, size, unsigned = (self.read_u16(offset) >> 8) & 0xF, 0, False
+        for back in range(2, 2 * INSTRUCTIONS + 2, 2):
+            if offset < back:
+                return None
+            op = self.read_u16(offset - back)
+            if self._leaves_straight_line(op):
+                return None
+            if not size:
+                if op & 0xF00E == 0x000C and (op >> 8) & 0xF == reg:    # mov.b / mov.w @(r0,Rm),Rn
+                    size = 1 + (op & 1)
+                    if unsigned and size == 2:
+                        return None
+                elif op == 0x600C | reg << 8 | reg << 4 and not unsigned:
+                    unsigned = True                             # extu.b Rn,Rn
+                elif self._writes_register(op, reg):
+                    return None
                 continue
-            reg = (opcode >> 8) & 0xF
-            # Entre la mova et le braf : le chargement d'octet, puis au plus un
-            # extu.b. Un add ou un shll (déplacement doublé) laisse la table à
-            # _jump_table_targets, qui la lit déjà juste.
-            back, unsigned = 2, False
-            prev = self.read_u16(offset - back) if offset >= back else 0
-            if (prev & 0xF00F) == 0x600C and ((prev >> 8) & 0xF) == reg:
-                unsigned = True
-                back += 2
-                prev = self.read_u16(offset - back) if offset >= back else 0
-            if not ((prev & 0xF00F) == 0x000C and ((prev >> 8) & 0xF) == reg):
+            if op >> 8 == 0xC7:
+                table = ((self.offset_to_addr(offset - back) + 4) & 0xFFFFFFFC) + (op & 0xFF) * 4
+            elif op >> 8 == 0xD0:
+                table = self._pc_literal(offset - back)
+            elif self._writes_register(op, 0):
+                return None
+            else:
                 continue
+            if table is None or table & (size - 1) or not 0 < table - self.offset_to_addr(offset) < LOIN:
+                return None
+            return table, size, unsigned
+        return None
+
+    def _masked_table_arms(self, offset):
+        """Bras d'un braf dont l'indice est borné par un masque.
+
+            and    #3, r0              ; quatre cas
+            mov.l  @(disp,PC), Rm      ; Rm = table, avant ou après
+            mov.b  @(r0,Rm), Rn        ; (ou shll r0 puis mov.w)
+            braf   Rn
+
+        Les copies et comparaisons de mémoire de Windows CE (Nightmare
+        Creatures II, Tomb Raider, Sega Rally 2) et de Shenmue sautent ainsi
+        selon l'alignement. Le masque donne la taille exacte de la table ; un
+        seul écart impossible et rien n'est retenu."""
+        reg, load, table, count, doubled = (self.read_u16(offset) >> 8) & 0xF, None, None, 0, False
+        for back in range(2, 34, 2):
+            if offset < back:
+                return set()
+            op = self.read_u16(offset - back)
+            if self._leaves_straight_line(op, fallthrough=True):
+                return set()
+            if load is None:
+                if op & 0xF00E == 0x000C and (op >> 8) & 0xF == reg:
+                    load, size = (op >> 4) & 0xF, 1 + (op & 1)
+                    if load == 0:
+                        return set()
+                elif self._writes_register(op, reg):
+                    return set()
+                continue
+            if table is None and op >> 8 == 0xD0 | load:
+                table = self._pc_literal(offset - back)
+                if table is None:
+                    return set()
+            elif op == 0x4000 and size == 2 and not doubled and not count:  # shll r0
+                doubled = True
+            elif op >> 8 == 0xC9 and not count:                 # and #masque,r0
+                count = (op & 0xFF) + 1
+                if count & (count - 1) or doubled != (size == 2):
+                    return set()
+            elif (not count and self._writes_register(op, 0)) or (table is None and self._writes_register(op, load)):
+                return set()
+            if count and table is not None:
+                return self._counted_arms(offset, table, size, count)
+        return set()
+
+    def _counted_arms(self, offset, table, size, count):
+        """Les `count` bras écrits dans cette table, ou rien si l'un d'eux est impossible."""
+        place = self.addr_to_offset(table)
+        if not 0 <= place < self.size:                          # la même mémoire vue par un autre segment
+            place = self.addr_to_offset((table & 0x1FFFFFFF) | (self.base & 0xE0000000))
+        if place < 0 or place + count * size > self.size:
+            return set()
+        targets = set()
+        for i in range(count):
+            raw = self.data[place + i * size:place + (i + 1) * size]
+            target = self.offset_to_addr(offset) + 4 + int.from_bytes(raw, 'little', signed=True)
+            if target & 1 or not self.base <= target < self.base + self.size:
+                return set()
+            targets.add(target)
+        return targets
+
+    def _switch_arms(self, offset, words=True):
+        """Les bras du `switch` dont le braf est à cet offset, ou rien.
+
+        La table d'octets de _byte_jump_table_targets et, avec `words`, la même
+        en mots (mov.w @(r0,Rm),Rn). Elle s'arrête où commence le premier bras
+        qui la suit : aucun mot de code n'y est lu."""
+        targets = set()
+        opcode = self.read_u16(offset)
+        if (opcode & 0xF0FF) != 0x0023:
+            return targets
+        reg = (opcode >> 8) & 0xF
+        # Entre la mova et le braf : le chargement, puis au plus un extu.b. Un
+        # add ou un shll (déplacement doublé) laisse la table à
+        # _jump_table_targets, qui la lit déjà juste.
+        back, unsigned, size = 2, False, 1
+        prev = self.read_u16(offset - back) if offset >= back else 0
+        if (prev & 0xF00F) == 0x600C and ((prev >> 8) & 0xF) == reg:
+            unsigned = True
             back += 2
-            mova = self.read_u16(offset - back) if offset >= back else 0
-            if (mova & 0xFF00) != 0xC700:
+            prev = self.read_u16(offset - back) if offset >= back else 0
+        if words and not unsigned and (prev & 0xF00F) == 0x000D and ((prev >> 8) & 0xF) == reg:
+            size = 2
+        elif not ((prev & 0xF00F) == 0x000C and ((prev >> 8) & 0xF) == reg):
+            return self._far_switch_arms(offset) if words else targets
+        back += 2
+        mova = self.read_u16(offset - back) if offset >= back else 0
+        if (mova & 0xFF00) != 0xC700:
+            return self._far_switch_arms(offset) if words else targets
+        pc = self.offset_to_addr(offset - back)
+        return self._read_switch_table(offset, ((pc + 4) & 0xFFFFFFFC) + (mova & 0xFF) * 4, size, unsigned)
+
+    def _read_switch_table(self, offset, table, size, unsigned):
+        """Les bras écrits dans cette table pour le braf à cet offset."""
+        WINDOW = 0x4000
+        targets = set()
+        if table is None:
+            return targets
+        base = self.offset_to_addr(offset) + 4
+        table_off = self.addr_to_offset(table)
+        table_end = None
+        for i in range(0, 256 * size, size):
+            if table_off + i + size > self.size:
+                break
+            if table_end is not None and table + i >= table_end:
+                break
+            disp = self.data[table_off + i] if size == 1 else self.read_u16(table_off + i)
+            sign = 0x80 if size == 1 else 0x8000
+            if not unsigned and disp & sign:
+                disp -= 2 * sign
+            target = base + disp
+            if (target & 1) or not (base - WINDOW <= target < base + WINDOW):
+                break
+            if not (self.base <= target < self.base + self.size):
+                break
+            targets.add(target)
+            if target > table and (table_end is None or target < table_end):
+                table_end = target
+        return targets
+
+    def _saves_context(self, start, end):
+        """Vrai si la fonction appelle un setjmp : son cadre natif doit rester
+        en place tant que le contexte sauvegardé peut être repris."""
+        if not SETJMP_SITES:
+            return False
+        for offset in range(start, min(end, self.size - 1), 2):
+            opcode = self.read_u16(offset)
+            if (opcode & 0xF000) == 0xB000:
+                target = self.offset_to_addr(offset) + 4 + sext12(opcode & 0xFFF) * 2
+            elif (opcode & 0xF0FF) == 0x400B:
+                target = self._jsr_literal_target(offset, (opcode >> 8) & 0xF)
+            else:
                 continue
-            pc = self.offset_to_addr(offset - back)
-            table = ((pc + 4) & 0xFFFFFFFC) + (mova & 0xFF) * 4
-            base = self.offset_to_addr(offset) + 4
-            table_off = self.addr_to_offset(table)
-            table_end = None
-            for i in range(256):
-                if table_off + i >= self.size:
+            if target is not None and self._setjmp_like(target):
+                return True
+        return False
+
+    def _address_jump_table_targets(self):
+        """Cibles d'un JMP @Rn chargé depuis une table d'adresses.
+
+            mov.l  @(disp,PC), Rm      ; Rm = table (ou mova ..., r0)
+            mov.l  @(R0,Rm), Rn        ; Rn = table[indice]
+            jmp    @Rn
+
+        La copie mémoire de la bibliothèque Hitachi saute ainsi au milieu de 16
+        lectures et écritures déroulées. Quake III (0x8C0C4540, table en
+        0x8C0C45A0) découvrait ces 17 entrées une par une, à chaque essai. La
+        table n'a pas de longueur : on lit tant que les adresses restent
+        paires et proches du saut."""
+        WINDOW, MAX_ENTRIES = 0x4000, 256
+        targets = set()
+        for offset in range(0, self.size - 1, 2):
+            if (self.read_u16(offset) & 0xF0FF) != 0x402B:
+                continue
+            wanted, load = (self.read_u16(offset) >> 8) & 0xF, None
+            table = None
+            for back in range(2, 26, 2):
+                if offset - back < 0:
                     break
-                if table_end is not None and table + i >= table_end:
+                prev = self.read_u16(offset - back)
+                pc = self.offset_to_addr(offset - back)
+                literal = ((pc + 4) & 0xFFFFFFFC) + (prev & 0xFF) * 4
+                if load is None:
+                    if (prev & 0xF00F) == 0x000E and ((prev >> 8) & 0xF) == wanted:
+                        load = (prev >> 4) & 0xF            # mov.l @(R0,Rm),Rn
+                elif (prev & 0xFF00) == 0xC700:             # mova : R0 = table, Rm = indice
+                    table = literal
                     break
-                disp = self.data[table_off + i]
-                if not unsigned and disp & 0x80:
-                    disp -= 0x100
-                target = base + disp
-                if (target & 1) or not (base - WINDOW <= target < base + WINDOW):
+                elif (prev & 0xFF00) == 0xD000 | load << 8:
+                    off = self.addr_to_offset(literal)
+                    if 0 <= off <= self.size - 4:
+                        table = (self.read_u32(off) & 0x1FFFFFFF) | (self.base & 0xE0000000)
                     break
-                if not (self.base <= target < self.base + self.size):
+            if table is None or table & 3:
+                continue
+            jump = self.offset_to_addr(offset)
+            for i in range(MAX_ENTRIES):
+                off = self.addr_to_offset(table) + i * 4
+                if off < 0 or off + 4 > self.size:
+                    break
+                target = (self.read_u32(off) & 0x1FFFFFFF) | (self.base & 0xE0000000)
+                if target & 1 or abs(target - jump) >= WINDOW or not self.base <= target < self.base + self.size - 1:
                     break
                 targets.add(target)
-                if target > table and (table_end is None or target < table_end):
-                    table_end = target
         return targets
 
     def _inline_branch_table_targets(self):
@@ -866,15 +1173,21 @@ class SH4Recompiler:
         while offset < end - 1:
             out.add(self.offset_to_addr(offset))
             opcode = self.read_u16(offset)
-            _, _, _, has_delay = self.recompile_instruction(opcode,
-                                                           self.offset_to_addr(offset))
+            _, _, has_delay = self._flow(opcode, self.offset_to_addr(offset))
             offset += 4 if self._takes_delay_slot(offset, has_delay) else 2
         return out
 
     def _setjmp_like(self, addr):
         """A routine that saves its caller's context through r4 and returns 0:
         it stores r15 and PR there, makes no call or branch and never loads r15.
-        Whatever the compiler or library, that is what setjmp has to do."""
+        Whatever the compiler or library, that is what setjmp has to do.
+
+        Le code d'un autre programme n'est pas lisible d'ici : Jet Set Radio
+        range son setjmp (0x8C013A68) dans un programme et l'appelle d'un
+        autre. Non reconnu, chaque changement de tâche en créait une nouvelle,
+        et la 65e n'avait plus de place. L'appelant donne ces adresses."""
+        if not self.base <= addr < self.base + self.size:
+            return addr in SETJMP_EXTERNES
         cache = self.__dict__.setdefault('_setjmp_cache', {})
         if addr not in cache:
             ok = sp = pr = zero = False
@@ -923,6 +1236,26 @@ class SH4Recompiler:
                 return None
         return None
 
+    # Ce qu'une fin de routine fait entre deux lectures de la pile.
+    _EPILOGUE = staticmethod(lambda o: o == 0x0009 or (o & 0xFF00) == 0x7F00 or (o & 0xF0FF) in (0x60F6, 0xF0F9)
+                             or (o & 0xFF0F) in (0x4F06, 0x4F07))
+
+    def _popped_jump(self, func, offset, opcode):
+        """Ce JMP @Rn part-il à une adresse dépilée d'une pile tout juste
+        chargée de la mémoire ? C'est le retour chez la tâche de cette pile
+        (Sonic Adventure, 0x8C0999DE ; voir sh4_call_frame.h)."""
+        if not SP_LOADS or (opcode & 0xF0FF) != 0x402B:
+            return False
+        popped, found = 0x60F6 | (opcode & 0x0F00), False
+        for j in range(offset - 2, max(self.addr_to_offset(func), offset - 80) - 2, -2):
+            prev = self.read_u16(j)
+            if ((prev & 0xFF00) == 0x5F00 or (prev & 0xFF0F) in (0x6F02, 0x6F06, 0x0F0E)) and (prev >> 4) & 0xF != 15:
+                return found
+            found = found or prev == popped
+            if not self._EPILOGUE(prev):
+                return False
+        return False
+
     def call_statement(self, offset, opcode, target, call):
         """The C statement for a call. With --setjmp-sites a call to a
         setjmp-like routine becomes a native resume point: when the game later
@@ -936,6 +1269,21 @@ class SH4Recompiler:
         if target is None or not self._setjmp_like(target):
             return call
         return f"if (!phantom_ctx_save(phantom_setjmp_slot(cpu))) {call} /* setjmp 0x{target:08X} */"
+
+    def _flow(self, opcode, pc):
+        """(saut ?, cible, case de retard ?) de cette instruction, sans son texte C.
+
+        Ces trois réponses ne dépendent que de l'instruction, la cible étant
+        comptée à partir de pc. Chaque parcours du programme refabriquait le
+        texte C de toutes ses instructions pour ne lire que cela : une dizaine
+        de parcours de 16 s pour Toy Story 2 (13/12/2026)."""
+        known = _FLOW.get(opcode)
+        if known is None:
+            _, branch, target, delay = self._recompile_instruction(opcode, pc)
+            relative = isinstance(target, int) and not isinstance(target, bool)
+            known = _FLOW[opcode] = (branch, target - pc if relative else target, delay, relative)
+        branch, target, delay, relative = known
+        return branch, pc + target if relative else target, delay
 
     def recompile_instruction(self, opcode, pc, *, delay_slot=False):
         if getattr(self, '_identity_capture', None) is not None:
@@ -1577,8 +1925,7 @@ class SH4Recompiler:
 
         # FSRRA - reciprocal square root
         if (opcode & 0xF0FF) == 0xF07D:
-            return (f"cpu->fr[{n}] = (cpu->fr[{n}] > 0.0f) "
-                    f"? 1.0f / sqrtf(cpu->fr[{n}]) : cpu->fr[{n}];"), False, None, False
+            return f"cpu->fr[{n}] = sh4_fsrra(cpu, cpu->fr[{n}]);", False, None, False
 
         # FRCHG and FSCHG share the 0xFnFD shape with FSCA and FTRV, so they
         # have to be recognised first.
@@ -1651,6 +1998,17 @@ class SH4Recompiler:
             return (f"{{ uint8_t v = sh4_read8(cpu, cpu->r[{n}]);\n"
                     f"    sh4_set_t(cpu, v == 0);\n"
                     f"    sh4_write8(cpu, cpu->r[{n}], (uint8_t)(v | 0x80)); }} /* tas.b */",
+                    False, None, False)
+
+        # ---- TST.B / AND.B / XOR.B / OR.B #imm, @(R0,GBR) ----
+        # Elles manquaient : traduites par rien du tout, sans un mot.
+        if (opcode & 0xFF00) == 0xCC00:
+            return (f"sh4_set_t(cpu, (sh4_read8(cpu, cpu->gbr + cpu->r[0]) & 0x{i:02X}u) == 0);",
+                    False, None, False)
+        if (opcode & 0xFF00) in (0xCD00, 0xCE00, 0xCF00):
+            signe = {0xCD00: '&', 0xCE00: '^', 0xCF00: '|'}[opcode & 0xFF00]
+            return (f"{{ uint32_t a = cpu->gbr + cpu->r[0]; uint8_t v = sh4_read8(cpu, a);\n"
+                    f"    sh4_write8(cpu, a, (uint8_t)(v {signe} 0x{i:02X}u)); }}",
                     False, None, False)
 
         # ---- ADDC/SUBC ----
@@ -1833,7 +2191,7 @@ class SH4Recompiler:
             pc = self.offset_to_addr(offset)
             emittable_addrs.add(pc)
             opcode = self.read_u16(offset)
-            _, is_branch, target, has_delay = self.recompile_instruction(opcode, pc)
+            is_branch, target, has_delay = self._flow(opcode, pc)
             if is_branch and isinstance(target, int):
                 if func_addr <= target < func_info['end']:
                     branch_targets.add(target)
@@ -1866,6 +2224,7 @@ class SH4Recompiler:
         mids = [a for a in getattr(self, 'mid_entries', {}).get(func_addr, ())
                 if a in emittable_addrs and a != func_addr]
         local_labels |= set(mids)
+        saves_context = self._saves_context(func_start, func_end)
 
         # Capture dependencies only during the actual emission pass.
         capture = Capture(self, func_addr, [func_addr] + mids)
@@ -1954,6 +2313,8 @@ class SH4Recompiler:
                         lines.append("    " + self.call_statement(offset, opcode, None, "sh4_call_indirect(cpu);"))
                         lines.append(f"    {continue_call}return;")
                     else:
+                        if self._popped_jump(func_addr, offset, opcode):
+                            lines.append("    if (sh4_jump_switches(cpu)) return; /* retour chez une autre tâche */")
                         if self.guarded_native_calls:
                             capture.flow()
                             lines.append("    { void (*phantom_tail)(SH4CPU*) = phantom_checked_native_tail(cpu); __attribute__((musttail)) return phantom_tail(cpu); }")
@@ -2099,6 +2460,8 @@ class SH4Recompiler:
                         # happened to land, usually address 0.
                         lines.append(f"    {code}")
                         lines.append(f"    {delay_code} /* delay slot */")
+                        if self._popped_jump(func_addr, offset, opcode):
+                            lines.append("    if (sh4_jump_switches(cpu)) return; /* retour chez une autre tâche */")
                         # Un saut qui retombe dans cette fonction, sur une cible
                         # connue (bras de switch, entrée apprise, saut lointain à
                         # constante), y reste : par le répartiteur, il devenait
@@ -2109,7 +2472,25 @@ class SH4Recompiler:
                             # complete guard is checked before it executes.
                             # Unused mid entries and relocated data pools are
                             # not proof dependencies of this jump's caller.
-                            capture.flow()
+                            #
+                            # Une fonction qui garde un contexte (setjmp) fait
+                            # exception : en sortir, même pour y revenir aussitôt
+                            # par un bras de switch, retire son point de reprise.
+                            # L'ordonnanceur de F355 (braf 0x8C0F44CE) perdait le
+                            # sien à chaque tour ; l'interruption où il tourne ne
+                            # revenait plus à la tâche interrompue (12/12/2026).
+                            # Les bras lus dans sa table restent donc des sauts
+                            # locaux, et leur code entre dans la preuve de la
+                            # fonction. Toute autre valeur passe par la garde.
+                            arms = sorted(self._switch_arms(offset) & local_labels) if saves_context else []
+                            capture.flow(*arms)
+                            if arms:
+                                local_pc = "cpu->pc - sh4_reloc" if RELOCATABLE else "cpu->pc"
+                                lines.append(f"    switch ({local_pc}) {{")
+                                for a in arms:
+                                    lines.append(f"    case 0x{a:08X}u: goto L_{a:08X};")
+                                lines.append("    default: break;")
+                                lines.append("    }")
                             lines.append("    { void (*phantom_tail)(SH4CPU*) = phantom_checked_native_tail(cpu); __attribute__((musttail)) return phantom_tail(cpu); }")
                         else:
                             inside = sorted((set(mids) | braf_targets) & local_labels)
@@ -2199,17 +2580,26 @@ class SH4Recompiler:
         self.emission_identities[func_addr] = capture.finish(result_lines, lines.origins, significant)
         return '\n'.join(result_lines)
 
-    def write_emission_identity(self, output_dir):
+    @staticmethod
+    def _proof(addr, identity):
+        """Ce qu'il faut garder d'une fonction écrite : son texte, et de quoi
+        vérifier les suites. Les preuves entières d'un programme de 8 Mo
+        prenaient 6 Go jusqu'à la fin."""
+        return (addr, owner_text(identity), identity['entries'], identity['continuations'],
+                array('L', [row[0] for row in identity['instructions']]))
+
+    def write_emission_identity(self, output_dir, proofs=None):
+        if proofs is None:
+            proofs = [self._proof(addr, identity) for addr, identity in self.emission_identities.items()]
+        proofs = sorted(proofs, key=lambda proof: proof[0])
         if self.guarded_native_calls:
-            owners = list(self.emission_identities.values())
-            instructions = {row[0] for owner in owners for row in owner['instructions']}
-            public = {entry for owner in owners for entry in owner['entries']}
-            missing = {target for owner in owners for target in owner['continuations']
-                       if target in instructions and target not in public}
+            public = {entry for proof in proofs for entry in proof[2]}
+            targets = {target for proof in proofs for target in proof[3]} - public
+            missing = {pc for proof in proofs for pc in targets.intersection(proof[4])} if targets else ()
             if missing:
                 addresses = ', '.join(f'0x{target:08X}' for target in sorted(missing))
                 raise ValueError('Emitted direct continuations have no public entry: ' + addresses)
-        return export_metadata(self, output_dir)
+        export_metadata(self, output_dir, [proof[1] for proof in proofs])
 
     def output_code(self, code, heavy=False):
         if heavy or self.guarded_native_calls:
@@ -2404,10 +2794,28 @@ class SH4Recompiler:
     # Entry switches and dense label graphs can be expensive below 1 MB.
     GIANT_FUNCTION_ENTRIES = 256
     GIANT_FUNCTION_LABELS = 512
+    # Des données prises pour du code (Vigilante 8 : une zone remplie de 0x4747)
+    # donnent des milliers d'accès mémoire à la suite, sans un seul point
+    # d'arrivée. Le temps de clang -O1 y croît plus vite que leur carré : 400
+    # accès 4 s, 3310 accès 20 minutes pour un fichier de 0,7 Mo (12/12/2026).
+    # Un programme écrit ou compilé n'a jamais de telles suites.
+    GIANT_FUNCTION_STRAIGHT_ACCESSES = 512
+    _ACCES_OU_ARRIVEE = re.compile(r'^L_[0-9A-Fa-f]{8}:|\bsh4_(?:read|write)(?:8|16|32|64)\(', re.M)
+
+    @classmethod
+    def longest_straight_accesses(cls, code):
+        """Le plus grand nombre d'accès mémoire entre deux points d'arrivée."""
+        longest = run = 0
+        for match in cls._ACCES_OU_ARRIVEE.finditer(code):
+            run = 0 if match.group().startswith('L_') else run + 1
+            longest = max(longest, run)
+        return longest
 
     @classmethod
     def is_giant_function(cls, code):
         if len(code) > cls.GIANT_FUNCTION_CHARS:
+            return True
+        if cls.longest_straight_accesses(code) > cls.GIANT_FUNCTION_STRAIGHT_ACCESSES:
             return True
         entries = len(re.findall(r'^    case 0x[0-9A-Fa-f]{8}u: goto L_', code, re.M))
         labels = len(re.findall(r'^L_[0-9A-Fa-f]{8}:', code, re.M))
@@ -2485,46 +2893,72 @@ class SH4Recompiler:
         son fichier (et celui d'avant, dont la dernière fonction continue dans
         la nouvelle)."""
         os.makedirs(output_dir, exist_ok=True)
-        sorted_funcs = sorted(self.functions.items())
-        total_funcs = len(sorted_funcs)
-        includes = ("/* Auto-generated - DO NOT EDIT */\n"
-                    "#include \"recompiler/sh4_cpu.h\"\n"
-                    "#include <math.h>\n\n")
-        light_files, chunk, files = [], [], 0
-
-        def write_chunk(name):
-            nonlocal files
-            body = []
-            for addr, code in chunk:
-                if code and self.is_giant_function(code):
-                    heavy_name = f"game_code_lourd_{addr:08X}.c"
-                    heavy = self.output_code(code, heavy=True)
-                    with open(os.path.join(output_dir, heavy_name), 'w') as heavy_file:
-                        heavy_file.write(includes + self.own_declarations(heavy) + heavy + "\n")
-                    light_files.append(heavy_name)
-                    print(f"  Giant function 0x{addr:08X} ({len(code) // 1024} KB) -> {heavy_name}, built without optimisation")
-                elif code:
-                    body.append(self.output_code(code) + "\n\n")
-            text = "".join(body)
-            with open(os.path.join(output_dir, f"game_code_{name}.c"), 'w') as f:
-                f.write(f"/* Functions 0x{chunk[0][0]:08X} - 0x{chunk[-1][0]:08X} */\n")
-                f.write(includes + self.own_declarations(text) + "\n" + text)
-            files += 1
-
-        for index, (addr, info) in enumerate(sorted_funcs):
-            next_addr = sorted_funcs[index + 1][0] if index + 1 < total_funcs else None
-            chunk.append((addr, self.recompile_function(addr, info, next_func_addr=next_addr)))
+        addresses = sorted(self.functions)
+        plan, chunk = [], []
+        for addr, next_addr in zip(addresses, addresses[1:] + [None]):
+            chunk.append((addr, next_addr))
             if self.stable_boundary(addr) or len(chunk) >= self.STABLE_MAX_FUNCTIONS:
-                write_chunk(f"{addr:08X}")
+                plan.append((f"{addr:08X}", chunk))
                 chunk = []
         if chunk:
-            write_chunk("fin")
+            plan.append(("fin", chunk))
+
+        light_files, proofs = [], []
+        for heavy, file_proofs in self._write_stable_files(output_dir, plan):
+            for name, message in heavy:
+                light_files.append(name)
+                print(message)
+            proofs += file_proofs
 
         with open(os.path.join(output_dir, self.LIGHT_LIST), 'w') as f:
             f.write("".join(name + "\n" for name in light_files))
-        self.write_emission_identity(output_dir)
-        print(f"Total: {files} source files (stable), {total_funcs} functions")
-        return files
+        self.write_emission_identity(output_dir, proofs)
+        print(f"Total: {len(plan)} source files (stable), {len(addresses)} functions")
+        return len(plan)
+
+    def _write_stable_files(self, output_dir, plan):
+        """write_stable_file pour chaque fichier, résultats dans l'ordre du plan.
+
+        Un fichier ne dépend que de ses fonctions : avec --jobs, chacun est
+        écrit par un autre processus. Toy Story 2 passait 2 min 20 par tour
+        d'apprentissage à écrire sur un seul cœur (13/12/2026)."""
+        jobs = min(JOBS, len(plan))
+        if jobs < 2:
+            return [self.write_stable_file(output_dir, name, members) for name, members in plan]
+        from concurrent.futures import ProcessPoolExecutor
+        etat = pickle.dumps(({name: globals()[name] for name in OPTIONS}, self.__dict__), pickle.HIGHEST_PROTOCOL)
+        with ProcessPoolExecutor(jobs, initializer=_preparer_ouvrier, initargs=(etat,)) as equipe:
+            # Les plus gros d'abord : le dernier à finir fixe l'attente.
+            taille = lambda i: sum(self.functions[addr]['end'] - addr for addr, _ in plan[i][1])
+            travaux = {i: equipe.submit(_ecrire_en_ouvrier, output_dir, *plan[i])
+                       for i in sorted(range(len(plan)), key=taille, reverse=True)}
+            return [travaux[i].result() for i in range(len(plan))]
+
+    def write_stable_file(self, output_dir, name, members):
+        """Un fichier de recompile_stable ; members : (fonction, suivante).
+        Rend les fonctions géantes mises à part et les preuves des fonctions."""
+        includes = ("/* Auto-generated - DO NOT EDIT */\n"
+                    "#include \"recompiler/sh4_cpu.h\"\n"
+                    "#include <math.h>\n\n")
+        body, heavy_files, proofs = [], [], []
+        for addr, next_addr in members:
+            code = self.recompile_function(addr, self.functions[addr], next_func_addr=next_addr)
+            identity = self.emission_identities.pop(addr, None)
+            if identity:
+                proofs.append(self._proof(addr, identity))
+            if code and self.is_giant_function(code):
+                heavy_name = f"game_code_lourd_{addr:08X}.c"
+                heavy = self.output_code(code, heavy=True)
+                with open(os.path.join(output_dir, heavy_name), 'w') as heavy_file:
+                    heavy_file.write(includes + self.own_declarations(heavy) + heavy + "\n")
+                heavy_files.append((heavy_name, f"  Giant function 0x{addr:08X} ({len(code) // 1024} KB) -> {heavy_name}, built without optimisation"))
+            elif code:
+                body.append(self.output_code(code) + "\n\n")
+        text = "".join(body)
+        with open(os.path.join(output_dir, f"game_code_{name}.c"), 'w') as f:
+            f.write(f"/* Functions 0x{members[0][0]:08X} - 0x{members[-1][0]:08X} */\n")
+            f.write(includes + self.own_declarations(text) + "\n" + text)
+        return heavy_files, proofs
 
     def recompile_all(self, output_dir, batch_size=500):
         """Recompile all functions, split into multiple source files."""
@@ -2589,12 +3023,18 @@ RUNTIME_PC_LITERALS = False
 GUARDED_NATIVE_CALLS = False
 SP_LOADS = False
 SETJMP_SITES = False
+# --setjmp-externes : routines setjmp d'un autre programme, que ce code appelle.
+SETJMP_EXTERNES = frozenset()
 RELOCATABLE = False
 # --stable-files : découpage pour l'apprentissage (SH4Recompiler.recompile_stable).
 STABLE_FILES = False
 # --continue-past-end : la dernière fonction continue après le binaire, par
 # son relais (SH4Recompiler.recompile_function).
 CONTINUE_PAST_END = False
+# Sauts déjà décodés, par instruction (SH4Recompiler._flow).
+_FLOW = {}
+# --jobs n : écriture des fichiers C sur n cœurs (SH4Recompiler.recompile_stable).
+JOBS = 1
 # Text added to PC-relative addresses under --relocatable.
 RELOC_TEXT = ' + sh4_reloc'
 
@@ -2624,6 +3064,9 @@ def load_entries(path):
 
 
 def main():
+    # Une traduction ne fabrique presque aucun cycle : chercher des déchets
+    # parmi des millions d'objets vivants prenait un sixième du temps.
+    gc.disable()
     # Parse arguments
     positional = []
     base_addr = LOAD_ADDR
@@ -2649,6 +3092,9 @@ def main():
         elif arg == '--setjmp-sites':
             global SETJMP_SITES
             SETJMP_SITES = True
+        elif arg == '--setjmp-externes':
+            global SETJMP_EXTERNES
+            SETJMP_EXTERNES = frozenset(int(x, 16) for x in next(args).split(','))
         elif arg == '--guarded-native-calls':
             global GUARDED_NATIVE_CALLS
             GUARDED_NATIVE_CALLS = True
@@ -2658,6 +3104,9 @@ def main():
         elif arg == '--stable-files':
             global STABLE_FILES
             STABLE_FILES = True
+        elif arg == '--jobs':
+            global JOBS
+            JOBS = int(next(args))
         elif arg == '--continue-past-end':
             global CONTINUE_PAST_END
             CONTINUE_PAST_END = True

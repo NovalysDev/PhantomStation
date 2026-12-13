@@ -1,5 +1,6 @@
 /* Synthetic BIOS polling clients; no guest game code. */
 #include <stdlib.h>
+#include <time.h>
 
 static unsigned submit(SH4CPU *c,unsigned cmd,uint32_t p){
  c->r[4]=cmd;c->r[5]=p;call(c,BIOS_VEC_GDROM,0);return c->r[0];
@@ -45,9 +46,15 @@ int main(int argc,char **argv){
    if(!sequence(&c,id,mode==4?-1:2))return 12;
    if(read_count || learned_bytes || dma_completions)return 13;
  }else if(mode==3){
-   unsigned a=submit(&c,24,0),b=submit(&c,27,p);
-   int values[]={poll(&c,a,stat),poll(&c,b,stat),poll(&c,a,stat),poll(&c,a,stat),poll(&c,b,stat),poll(&c,b,stat)};
-   const int expected[]={1,1,2,0,2,0};
+   /* Une seule commande à la fois : la place du BIOS est prise jusqu'à ce que
+    * le résultat soit relevé. Chaque client garde ensuite le sien. */
+   unsigned a=submit(&c,24,0);
+   if(!a || submit(&c,27,p))return 14;
+   if(poll(&c,a,stat)!=1 || submit(&c,27,p) || poll(&c,a,stat)!=2)return 14;
+   unsigned b=submit(&c,27,p);
+   int values[]={poll(&c,a,stat),poll(&c,b,stat),poll(&c,a,stat),poll(&c,b,stat),poll(&c,b,stat),poll(&c,a,stat)};
+   const int expected[]={0,1,0,2,0,0};
+   if(b!=a+1)return 14;
    for(unsigned i=0;i<6;i++){printf("alternating[%u]=%d\n",i,values[i]);if(values[i]!=expected[i])return 14;}
  }else if(mode==5){
    unsigned id=submit(&c,27,p),polls=0;int status=12;
@@ -117,6 +124,45 @@ int main(int argc,char **argv){
    if(attente_pilote(&c,dma,stat)!=PILOTE_EN_ATTENTE || attente_pilote(&c,dma,stat)!=0)return 46;
    unsigned pio=submit(&c,16,p);
    if(attente_pilote(&c,pio,stat)!=0)return 47;
+ }else if(mode==11){
+   /* Shenmue II (13/12/2026) : lecture DMA en cours, puis demande du
+    * sous-code (34) par un autre client. Refusée, sans effet sur le disque ni
+    * sur la lecture, dont le résultat arrive encore. */
+   unsigned lecture=submit(&c,17,p);
+   if(!lecture || poll(&c,lecture,stat)!=1)return 50;
+   unsigned fins=command_ends;
+   sh4_write32(&c,0x8c003200,1);sh4_write32(&c,0x8c003204,14);sh4_write32(&c,0x8c003208,0x8c004000);
+   sh4_write32(&c,0x8c004000,0x12345678);
+   if(submit(&c,34,0x8c003200) || command_ends!=fins || sh4_read32(&c,0x8c004000)!=0x12345678)return 51;
+   if(poll(&c,lecture,stat)!=2 || sh4_read32(&c,stat+8)!=2048)return 52;
+   unsigned code=submit(&c,34,0x8c003200);
+   if(code!=lecture+1 || sh4_read32(&c,0x8c004000)==0x12345678)return 53;
+   if(poll(&c,code,stat)!=1 || poll(&c,code,stat)!=2)return 54;
+   /* Une commande en erreur rend aussi la place, une fois relevée. */
+   fail_sector=1;unsigned bad=submit(&c,16,p);fail_sector=0;
+   if(poll(&c,bad,stat)!=1 || submit(&c,24,0) || poll(&c,bad,stat)!=-1 || !submit(&c,24,0))return 55;
+   /* Abandon (8), remise à zéro (9) et InitSystem (3) la rendent tout de suite. */
+   for(unsigned f=3;f<=9;f++){
+     if(f!=3 && f!=8 && f!=9)continue;
+     call(&c,BIOS_ENTRY_GDROM2,3);
+     unsigned id=submit(&c,24,0);if(!id || submit(&c,24,0))return 56;
+     c.r[4]=id;c.r[5]=0;call(&c,BIOS_ENTRY_GDROM2,f);
+     if(!submit(&c,24,0))return 57+f;
+   }
+   /* Abandonner une autre commande ne rend rien. */
+   call(&c,BIOS_ENTRY_GDROM2,3);
+   unsigned id=submit(&c,24,0);c.r[4]=id+5;c.r[5]=0;call(&c,BIOS_ENTRY_GDROM2,8);
+   if(submit(&c,24,0))return 70;
+ }else if(mode==12){
+   /* Résultat jamais relevé : la place est rendue après trois secondes, mais
+    * pas tant que le client interroge le lecteur. */
+   unsigned id=submit(&c,24,0);
+   clock_t debut=clock();while(clock()-debut<CLOCKS_PER_SEC*3/2);
+   if(!id || submit(&c,24,0) || poll(&c,id,stat)!=1)return 71;
+   debut=clock();while(clock()-debut<CLOCKS_PER_SEC*2);
+   if(submit(&c,24,0))return 72;
+   debut=clock();while(clock()-debut<CLOCKS_PER_SEC*3/2);
+   if(!submit(&c,24,0))return 73;
  }
  puts("PASS synthetic terminal status lifecycle");return 0;
 }

@@ -44,7 +44,8 @@ def traducteur(adresses, appels=None, geantes=()):
     # not manufacture identity metadata for code that was never SH4-emitted.
     rec.guarded_native_calls = False
     rec.relocatable_code = False
-    rec.write_emission_identity = lambda output: None
+    rec.emission_identities = {}
+    rec.write_emission_identity = lambda output, proofs=None: None
     appels = appels or {}
 
     def recompile_function(addr, info, next_func_addr=None):

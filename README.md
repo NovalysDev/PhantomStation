@@ -8,15 +8,17 @@ PhantomStation brings several existing recompilation and native-port projects in
 
 > **Test release:** all supported consoles can have bugs. Dreamcast support has been added and remains especially experimental. Press **F10** to report an issue.
 
-> **Source update — 12 December 2026:** Sega Rally 2 reaches the Desert course with restored car surfaces. Selected native course windows improve from ~10.8 to ~15.3 FPS; fluidity remains low and a ~7.9 s post-race render pause remains. [Real screenshots, measurements and tested limits](docs/updates/2026-12-12-sr2-fps.md). The v1.0.10 portable archives remain unchanged.
+> **Version 1.0.11 — 13 December 2026:** 39 Dreamcast builds started and checked with the final engine, each with its measured speed. Sega Rally 2 now runs at about 48 images per second over a two-minute session. [Full table, changes and limits](docs/updates/2026-12-13-release-1.0.11.md).
 
-> **Source update — 4 December 2026:** the controller-routing and stability fixes below concern the development source. The v1.0.10 portable download is an older test package and has not been replaced by this update. [Validation and remaining limitations](docs/VALIDATION-2026-12-04.md).
+> **Source update — 12 December 2026:** Sega Rally 2 reaches the Desert course with restored car surfaces. Selected native course windows improve from ~10.8 to ~15.3 FPS; fluidity remains low and a ~7.9 s post-race render pause remains. [Real screenshots, measurements and tested limits](docs/updates/2026-12-12-sr2-fps.md). Included in version 1.0.11.
+
+> **Source update — 4 December 2026:** the controller-routing and stability fixes below are included in version 1.0.11. [Validation and remaining limitations](docs/VALIDATION-2026-12-04.md).
 
 ## Interface preview
 
 The interface is available in **French and English**. PS2 and Dreamcast can reuse observations and newly discovered code in later builds of the same disc; this does not automatically fix every error. **F10** opens the application's confirmed problem-report flow. Reproducible bug reports and code contributions are welcome through [Issues](https://github.com/NovalysDev/PhantomStation/issues) and [pull requests](CONTRIBUTING.md).
 
-These screenshots show a local development interface. The five non-Dreamcast views use **sample library entries to illustrate the layout**; they are not newly compiled games or compatibility results. The Dreamcast view shows existing local packages. Current source changes are not all included in the downloadable test package.
+These screenshots show a local development interface. The five non-Dreamcast views use **sample library entries to illustrate the layout**; they are not newly compiled games or compatibility results. The Dreamcast view shows existing local packages.
 
 [Detailed features and controls (English)](docs/FEATURES.en.md) · [Fonctions et commandes détaillées (français)](docs/FEATURES.fr.md)
 
@@ -51,6 +53,20 @@ If sending fails, `%LOCALAPPDATA%\PhantomStation\Journaux\envoi-rapport.log` rec
 For Dreamcast games opened from the library, the compiler can prepare newly discovered code in the background after a game closes. It checks that a trial engine starts, then uses it on a later launch. After use it is retained automatically, allowing later discoveries to be prepared in turn. The trial does not update a game during a running session; neither starting nor retaining it proves that a boss appears.
 
 The Dreamcast engine now handles double-precision maths and byte-sized switch tables, which fixes the Re-Volt black screen. It also emulates the sound chip's effects processor (echo, reverb) and clips loud peaks as the console does, so Ryudo's scream early in Grandia II no longer crackles. A game created earlier benefits after it is rebuilt.
+
+**New in 1.0.11:**
+
+- **Many more Dreamcast games start and reach gameplay.** On the author’s PC, 19 games that used to stop, freeze or stay black were rebuilt and seen in play: Chicken Run, Dino Crisis, F355 Challenge, Jedi Power Battles, Jet Set Radio, Rainbow Six, Shenmue, Shenmue II, Sonic Adventure 2, Soul Fighter, Tony Hawk’s Pro Skater 2, Toy Commander, Toy Story 2, Unreal Tournament (European and US discs), V-Rally 2, Vigilante 8: 2nd Offense, and the Windows CE games Nightmare Creatures II, Tomb Raider: The Last Revelation and Tomb Raider Chronicles. Short automatic sessions only: no game was played to the end.
+- **Windows CE games:** memory management, system calls and graphics transfers that Windows CE needs are now handled.
+- **Unknown code no longer stops a game:** it runs through a built-in interpreter, and the compiler learns it for the next build.
+- **Faster builds:** generated code is written on several cores and unchanged parts are kept. Vigilante 8 went from 31 to 9 minutes, Jedi Power Battles from 28 to 9, Sonic Adventure from 40 to 17.
+- **Better picture:** exact depth (intro films that stayed black are visible), multi-pass rendering, mirrors and clipped areas, the game’s own background colour, and opaque parts of sorted transparent objects now hide what is behind them (Shenmue’s faces).
+- **Sound transfers:** a game that checks whether a transfer is still running now gets the right answer. 102 Dalmatians no longer freezes during its intro film.
+- **Scripted scenes:** a routine that returns several calls up at once is now followed. Shenmue no longer stops just before its introduction.
+- **Controller ports:** **Settings → Controllers and ports…** assigns a controller, the keyboard or nothing to each player, for every console.
+- **People online:** the top of the window shows how many people have PhantomStation open. Only a random number is sent, with no name or PC information, and **Settings** can turn it off. Nothing is shown when the counter does not answer.
+
+**Still limited:** Sonic Adventure was seen up to the Station Square introduction, Quake III Arena only in its menus, Grand Theft Auto 2 up to its parental code screen, and Sega GT in its menus and 3D demos. Games built with an earlier version keep their old engine: rebuild them. The portable ZIP contains no console startup recording and no prebuilt GoldenEye program; a personal WAV can be chosen in Settings.
 
 **New in 1.0.10:**
 

@@ -29,12 +29,12 @@ endif()
 option(PHANTOM_DC_GENERIC_TEST "Build the game-independent research bootstrap" OFF)
 if(PHANTOM_DC_GENERIC_TEST)
   if(PHANTOM_DC_RESEARCH_MAIN)
-    add_executable(pal_probe "${PHANTOM_DC_RESEARCH_MAIN}" pal_chd.c learn.c threads.c ${GAME_SOURCES})
+    add_executable(pal_probe "${PHANTOM_DC_RESEARCH_MAIN}" pal_chd.c learn.c threads.c interprete.c ${GAME_SOURCES})
   else()
-    add_executable(pal_probe generic_main.c pal_chd.c learn.c threads.c ${GAME_SOURCES})
+    add_executable(pal_probe generic_main.c pal_chd.c learn.c threads.c interprete.c ${GAME_SOURCES})
   endif()
 else()
-  add_executable(pal_probe main.c pal_chd.c vmu_fibers.c texture_fallback.c learn.c threads.c ${GAME_SOURCES})
+  add_executable(pal_probe main.c pal_chd.c vmu_fibers.c texture_fallback.c learn.c threads.c interprete.c ${GAME_SOURCES})
 endif()
 target_include_directories(pal_probe PRIVATE "${PAL_GENERATED_DIR}/include" ../dcrecomp/include ../libchdr-6cde5348eb118da3baf94f75a69577a005a484fd/include)
 if(PHANTOM_DC_GENERIC_TEST)
@@ -44,7 +44,11 @@ if(PHANTOM_DC_GENERIC_TEST)
   # -O2 was measured against -O1 on the same scenario (Grandia II, first minute):
   # 56 447 ms of game time against 56 481 ms, and 54.5 frames a second either
   # way. The translated code is not where the time goes, so -O1 stays.
-  target_compile_options(pal_probe PRIVATE -O1 -foptimize-sibling-calls -w)
+  # -g0 : la configuration Debug ajoutait les informations de débogage du code
+  # traduit. Rien ne les lit (le chien de garde prend les noms des fonctions dans
+  # la table des symboles, qui reste) et elles faisaient 70 % du programme :
+  # 701 Mo pour Sonic Adventure, et un quart du temps de compilation.
+  target_compile_options(pal_probe PRIVATE -O1 -g0 -foptimize-sibling-calls -w)
   # The Debug configuration left the core at -O0: every guest memory access,
   # interrupt poll and sound-processor step unoptimised. Grandia II spent its
   # time in its own interrupt handler and its movie ran at a frame every few
@@ -56,6 +60,7 @@ if(PHANTOM_DC_GENERIC_TEST)
   set_property(SOURCE
     "${PAL_GENERATED_DIR}/src/game/boot_signatures.c"
     "${PAL_GENERATED_DIR}/src/game/learned_table.c"
+    interprete.c
     APPEND PROPERTY COMPILE_OPTIONS -O2)
   # Main RAM accessed inline from translated code (recompiler/sh4_cpu.h).
   target_compile_definitions(pal_probe PRIVATE SH4_FAST_RAM)

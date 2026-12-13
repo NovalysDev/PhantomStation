@@ -1,6 +1,6 @@
 # PhantomStation
 
-**Mise à jour des sources du 4 décembre 2026 :** les correctifs et le choix des manettes ci-dessous concernent les sources de développement. Le ZIP portable v1.0.10 reste un ancien paquet de test. [Vérifications et limites actuelles](docs/VALIDATION-2026-12-04.md).
+**Mise à jour des sources du 4 décembre 2026 :** les correctifs et le choix des manettes ci-dessous sont inclus dans la version 1.0.11. [Vérifications et limites actuelles](docs/VALIDATION-2026-12-04.md).
 
 Dans **Paramètres → Manettes et ports…**, choisis une console puis, pour chaque joueur, **Automatique**, **Clavier**, **Aucun périphérique** ou une manette physique détectée. USB et Bluetooth apparaissent ensemble si Windows et le moteur SDL les reconnaissent. Enregistre, puis relance le jeu depuis la bibliothèque. Sans affectation enregistrée pour une console, ses réglages habituels sont conservés.
 
@@ -14,6 +14,8 @@ Les sons de démarrage d’origine sont conservés et actifs par défaut. La cas
 
 **Sega Rally 2 reste bloqué dans le dernier essai**, sur du code non appris puis un accès mémoire invalide. Les anciennes captures en 3D appartiennent à une autre révision. Aucun nouveau résultat de jouabilité complète n’est annoncé pour GoldenEye.
 
+> **Version 1.0.11 — 13 décembre 2026 :** 39 jeux Dreamcast reconstruits, lancés et contrôlés avec le moteur final, avec la vitesse mesurée de chacun. Sega Rally 2 tourne à environ 48 images par seconde sur un essai de deux minutes. [Tableau complet, changements et limites](docs/updates/2026-12-13-release-1.0.11.md).
+
 > **Version de test :** toutes les consoles peuvent présenter des bugs. La Dreamcast reste particulièrement expérimentale. Utilise **F10** pour signaler un problème et transmettre le journal du jeu.
 
 La compilation PS2 et Dreamcast conserve localement des informations propres à chaque disque. Elles peuvent être reprises lors d’une prochaine compilation du même jeu. L’exécutable d’origine reste intact et la compatibilité complète n’est pas garantie.
@@ -23,6 +25,20 @@ Pour les futures compilations Dreamcast, F11 ouvre le menu des codes compatibles
 Le moteur Dreamcast gère maintenant les calculs en double précision et les tables de choix codées sur un octet : l’écran noir de Re-Volt est corrigé. Il imite aussi le processeur d’effets de la puce son (écho, réverbération) et écrête les crêtes sonores comme la console : le cri de Ryudo au début de Grandia II ne grésille plus. Un jeu déjà créé en profite après une nouvelle compilation.
 
 Pour les jeux Dreamcast ouverts depuis la bibliothèque, PhantomStation vérifie les nouveaux appels rencontrés après la fermeture de la partie, y compris quand plusieurs programmes utilisent la même adresse. S’il en trouve, il prépare une version d’essai en arrière-plan et vérifie son démarrage. Lors d’une partie suivante, la fenêtre indique que cette version est à l’essai. Après utilisation, elle est conservée automatiquement et les nouveaux appels peuvent être préparés à leur tour. Le jeu ne peut pas encore intégrer ces fonctions au milieu de la partie ; ni le démarrage ni la conservation automatique ne prouvent qu’un boss apparaît.
+
+**Nouveautés de la 1.0.11** :
+
+- **Beaucoup plus de jeux Dreamcast démarrent et arrivent en jeu.** Sur le PC de l’auteur, 19 jeux qui s’arrêtaient, se figeaient ou restaient noirs ont été reconstruits et vus en jeu : Chicken Run, Dino Crisis, F355 Challenge, Jedi Power Battles, Jet Set Radio, Rainbow Six, Shenmue, Shenmue II, Sonic Adventure 2, Soul Fighter, Tony Hawk’s Pro Skater 2, Toy Commander, Toy Story 2, Unreal Tournament (disques européen et américain), V-Rally 2, Vigilante 8 : 2nd Offense, et les jeux Windows CE Nightmare Creatures II, Tomb Raider : La Révélation Finale et Tomb Raider Chronicles (Sur les Traces de Lara Croft). Ce sont de courts essais automatiques : aucun jeu n’a été terminé.
+- **Jeux Windows CE** : la gestion de la mémoire, les appels système et les transferts graphiques demandés par Windows CE sont maintenant pris en charge.
+- **Un code inconnu n’arrête plus le jeu** : il passe par un interpréteur intégré, et le compilateur l’apprend pour la fois suivante.
+- **Compilations plus rapides** : le code est écrit sur plusieurs cœurs et les parties inchangées sont gardées. Vigilante 8 passe de 31 à 9 minutes, Jedi Power Battles de 28 à 9, Sonic Adventure de 40 à 17.
+- **Image plus juste** : profondeur exacte (les films d’introduction noirs sont visibles), rendu en plusieurs passes, rétroviseurs et zones découpées, couleur de fond du jeu, et les parties opaques des objets transparents triés cachent maintenant ce qui est derrière (les visages de Shenmue).
+- **Transferts du son** : un jeu qui demande si un transfert est en cours reçoit la bonne réponse. 102 Dalmatiens ne se fige plus pendant son film.
+- **Scènes scénarisées** : une routine qui rend la main plusieurs appels plus haut d’un coup est maintenant suivie. Shenmue ne s’arrête plus juste avant son introduction.
+- **Manettes** : **Paramètres → Manettes et ports…** attribue une manette, le clavier ou rien à chaque joueur, pour chaque console.
+- **Personnes en ligne** : le haut de la fenêtre affiche combien de personnes ont PhantomStation ouvert. Seul un numéro tiré au hasard est envoyé, sans nom ni information sur le PC, et **Paramètres** permet de refuser. Rien ne s’affiche quand le compteur ne répond pas.
+
+**Limites** : Sonic Adventure a été vu jusqu’à l’introduction de Station Square, Quake III Arena seulement dans ses menus, Grand Theft Auto 2 jusqu’à son écran de code parental, Sega GT dans ses menus et ses démonstrations en 3D. Les jeux créés avec une ancienne version gardent leur ancien moteur : il faut les recompiler. Le ZIP portable ne contient ni son de démarrage de console ni programme GoldenEye précompilé ; un WAV personnel peut être choisi dans les paramètres.
 
 **Nouveautés de la 1.0.10** :
 

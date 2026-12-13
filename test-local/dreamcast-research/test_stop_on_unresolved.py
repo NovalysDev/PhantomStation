@@ -23,7 +23,8 @@ HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-uint32_t sh4_reloc, sh4_sp_loads, sh4_unresolved_count;
+uint32_t sh4_reloc, sh4_sp_loads, sh4_unresolved_count,sh4_rte_count,sh4_rte_pc,sh4_rte_sp;
+void sh4_rts_completed(SH4CPU*c){(void)c;}
 int (*sh4_mmu_walk_hook)(SH4CPU *,uint32_t,uint32_t *);
 bool sh4_bios_syscall(SH4CPU *c){(void)c;return false;}
 bool sh4_stubbed_function(uint32_t a,uint32_t *v){(void)a;(void)v;return false;}

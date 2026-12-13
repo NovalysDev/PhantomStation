@@ -38,8 +38,12 @@ static struct {
     uint32_t sprite_offset;
     int awaiting_second;   /* 0=no, 1=poly header, 2=vertex */
 
+    /* Découpe par carreaux : la zone courante, et le mode du groupe (0 : aucun). */
+    uint32_t zone, zone_mode;
+
     /* Triangle buffers per list type */
     PVR2TriList lists[PVR2_NUM_LISTS];
+    int passes;          /* passes ouvertes après la première */
 
     /* Statistics */
     int total_vertices;
@@ -86,6 +90,7 @@ static void emit_triangle_vertex(const PVR2RenderVertex *v) {
     tl->vertices[tl->count].isp = g_ta.isp;
     tl->vertices[tl->count].tsp = g_ta.tsp;
     tl->vertices[tl->count].tcw = g_ta.tcw;
+    tl->vertices[tl->count].zone = g_ta.zone_mode >= 2u ? g_ta.zone | g_ta.zone_mode << 30 : 0;
     tl->count++;
 }
 
@@ -217,8 +222,10 @@ static int ta_poly_size(uint32_t pcw) {
 /* The list a game is currently filling. Like the real TA, the list type is
  * taken from the first global parameter after a list starts (TA_LIST_INIT,
  * TA_LIST_CONT or the previous End Of List) and the field is ignored in the
- * ones that follow. An End Of List carries no list type of its own, so the
- * interrupt it raises is the latched list's. Following every header instead
+ * ones that follow. The interrupt an End Of List raises is the latched
+ * list's. Only when no header opened a list does the marker's own type count:
+ * Sega GT sends its empty opaque list as bare markers and waits for that
+ * list's interrupt, not the previous one's. Following every header instead
  * sent Grandia II's translucent modifier list - modifier volumes copied from
  * the opaque one, only the first header retyped - to the opaque modifier
  * bit; Kamui never saw that list end and never started the render again. */
@@ -234,6 +241,8 @@ static void ta_process_polygon(const uint32_t *data, int size) {
     g_ta.vert_type = ta_get_vert_type(g_ta.pcw);
     g_ta.vert_size = ta_vert_size(g_ta.vert_type);
     g_ta.strip_count = 0;
+    /* Group_En : le mode de découpe ne change qu'avec un nouveau groupe. */
+    if (g_ta.pcw & (1u << 23)) g_ta.zone_mode = (g_ta.pcw >> 16) & 3u;
 
     /* A sprite's colour is in its header, not its vertices. */
     if (((g_ta.pcw >> 29) & 7) == TA_PARAM_SPRITE) {
@@ -479,6 +488,7 @@ static void ta_process_packet(const uint32_t *data) {
          * translucent and translucent modifier are consecutive; punch-through
          * sits on its own bit. */
         static const int eol_bit[8] = { 7, 8, 9, 10, 21, 21, 21, 21 };
+        if (!list_latched) open_list = (data[0] >> 24) & 7;
         { static int on = -1; static unsigned n;
           if (on < 0) on = getenv("PHANTOM_DC_TA_EOL_TRACE") != NULL;
           if (on && n++ < 400000)
@@ -490,7 +500,10 @@ static void ta_process_packet(const uint32_t *data) {
     }
 
     case TA_PARAM_USER_CLIP:
-        /* TODO: implement user clipping */
+        /* F355 Challenge dessine son rétroviseur comme l'écran entier et ne
+         * garde que les carreaux du petit cadre : ignorée, cette découpe
+         * laissait l'image inversée du rétroviseur couvrir la route. */
+        g_ta.zone = PVR2_ZONE(data[4], data[5], data[6], data[7], 0);
         break;
 
     case TA_PARAM_POLYGON:
@@ -580,7 +593,7 @@ void pvr2_ta_write(const uint32_t *data) {
 
 /* Diagnostic: preserve a completed list across the next TA_LIST_INIT. */
 static PVR2TriList g_saved_lists[PVR2_NUM_LISTS];
-static int g_saved_ready = 0, g_saved_selected = 0;
+static int g_saved_ready = 0, g_saved_selected = 0, g_saved_passes = 0;
 void pvr2_ta_test_save_list(void) {
     if (!g_ta.total_vertices) return;
     for (int i = 0; i < PVR2_NUM_LISTS; ++i) {
@@ -592,7 +605,9 @@ void pvr2_ta_test_save_list(void) {
         }
         if (n) memcpy(g_saved_lists[i].vertices, g_ta.lists[i].vertices, (size_t)n * sizeof(PVR2RenderVertex));
         g_saved_lists[i].count = n;
+        memcpy(g_saved_lists[i].pass_start, g_ta.lists[i].pass_start, sizeof(g_saved_lists[i].pass_start));
     }
+    g_saved_passes = g_ta.passes;
     g_saved_ready = 1;
 }
 int pvr2_ta_test_select_saved(int select) {
@@ -651,7 +666,9 @@ void pvr2_ta_reset(void) {
     for (int i = 0; i < PVR2_NUM_LISTS; i++) {
         g_ta.lists[i].count = 0;
     }
+    g_ta.passes = 0;
     g_ta.strip_count = 0;
+    g_ta.zone_mode = 0;
     g_ta.awaiting_second = 0;
     g_ta.total_vertices = 0;
     g_ta.total_polygons = 0;
@@ -661,8 +678,16 @@ void pvr2_ta_reset(void) {
     list_latched = 0;
 }
 
-/* TA_LIST_CONT: a new list starts on top of what is already there. */
-void pvr2_ta_list_continue(void) { list_latched = 0; }
+/* TA_LIST_CONT: a new list starts on top of what is already there, for the
+ * next pass of the region array. */
+void pvr2_ta_list_continue(void) {
+    list_latched = 0;
+    if (g_ta.passes + 1 >= PVR2_MAX_PASSES) return;
+    g_ta.passes++;
+    for (int i = 0; i < PVR2_NUM_LISTS; i++) g_ta.lists[i].pass_start[g_ta.passes] = g_ta.lists[i].count;
+}
+
+int pvr2_ta_pass_count(void) { return 1 + (g_saved_selected ? g_saved_passes : g_ta.passes); }
 
 const PVR2TriList* pvr2_ta_get_list(int list_type) {
     if (list_type < 0 || list_type >= PVR2_NUM_LISTS) return NULL;

@@ -6,8 +6,6 @@ import tempfile
 import unittest
 
 LAB=Path(__file__).resolve().parent
-if LAB.name == 'work':
-    LAB=Path(r'C:\Users\Novalys\Desktop\Dossier IA\PS1-Recomp-VF\test-local\dreamcast-research')
 CLANG=LAB.parents[1]/'toolchain/bin/clang.exe'
 SOURCE=LAB/'pal-prototype/pal_chd.c'
 INCLUDE=LAB/'libchdr-6cde5348eb118da3baf94f75a69577a005a484fd/include'

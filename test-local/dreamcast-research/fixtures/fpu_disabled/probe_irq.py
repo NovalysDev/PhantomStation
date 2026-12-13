@@ -61,6 +61,7 @@ static void dc_g2_retire_finished(void *hw){(void)hw;}
 static void dc_aica_update(void *hw){(void)hw;}
 static void dc_pvr_wait_vblank(void *hw){(void)hw;}
 static void dc_spg_poll(void *hw){(void)hw;}
+static int dc_jeu_dessine(void){return 0;}
 static uint32_t dc_hw_get_istnrm(void *hw){(void)hw;return 1;}
 static uint32_t dc_hw_get_istext(void *hw){(void)hw;return 0;}
 void sh4_dump_native_stack(const char *tag){(void)tag;}

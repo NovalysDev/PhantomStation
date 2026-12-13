@@ -1,5 +1,6 @@
 /* Local research bootstrap: deliberately does not assume Crazy Taxi addresses. */
 #include "recompiler/sh4_cpu.h"
+#include "recompiler/sh4_call_frame.h"
 #include "hal/dc_hardware.h"
 #include "hal/dc_bios.h"
 #include "hal/dc_vmu.h"
@@ -321,6 +322,7 @@ int main(int argc, char **argv) {
     if (boot_header < 0 || !size) { fprintf(stderr,"invalid boot layout\n"); return 1; }
     if (boot_header) fprintf(stderr,"[BOOT] Windows CE: descriptor at 8CE01000, code at 8C010000 (%zu bytes)\n", size);
     sh4_set_instruction_exceptions(boot_header != 0);
+    sh4_return_follow = boot_header == 0;   /* Windows CE : sh4_cpu.c suit déjà les retours d'appel système */
     sh4_mmu_fatal_hook = mmu_fatale;
     g_wince = boot_header != 0;
     phantom_learn_set_boot((uint32_t)size);
@@ -352,7 +354,7 @@ int main(int argc, char **argv) {
      * of the factory flash, "00211" on a European unit. Crazy Taxi's 1ST_READ
      * stub tells a retail console from a dev board by the leading "00"; without
      * it the stub waits forever for a debugger on the serial port. */
-    memcpy(cpu.ram + 0x70, "00211", 5);
+    memcpy(cpu.ram + 0x70, dc_bios_factory_settings(), 5);
     /* Juste après, en 0x8C000078, le BIOS recopie les réglages système de la
      * flash (date, langue, stéréo, démarrage automatique) : c'est là que les
      * jeux lisent la langue (octet 0x8C00007D). Il y avait 1, l'anglais, en

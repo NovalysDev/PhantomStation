@@ -260,9 +260,11 @@ def build_learned(image: Path, boot: bytes, boot_path: Path, info: dict, work: P
     game=work/'game'; build_dir=work/'build'; main_cache=work/'principal'
     # --stable-files : entre deux essais, seuls les fichiers C changés sont recompilés.
     options=list(LEARNING_OPTIONS)
-    def recompile(binary, src, inc, base, entries, *, runtime_pc_literals=False):
+    def recompile(binary, src, inc, base, entries, *, runtime_pc_literals=False, setjmp_externes='', jobs=1):
+        # jobs : seulement pour le programme principal ; les blocs se traduisent déjà plusieurs à la fois.
         run_command([sys.executable,LAB/'dcrecomp/tools/static_recompile.py',binary,src,inc,
-                     '--base',hex(base),'--entries',entries,*options,
+                     '--base',hex(base),'--entries',entries,*options,'--jobs',jobs,
+                     *(['--setjmp-externes',setjmp_externes] if setjmp_externes else []),
                      *(['--runtime-pc-literals'] if runtime_pc_literals else [])],env=env)
     configured=False
     exe=build_dir/'pal_probe.exe'
@@ -275,20 +277,30 @@ def build_learned(image: Path, boot: bytes, boot_path: Path, info: dict, work: P
     from wince_boot import module_entries
     modules=module_entries(boot,learn._function_start(boot))
     if modules: log(f'Windows CE : {len(modules)} fonction(s) des modules de l’image trouvée(s) d’avance.')
+    # Celles que rien ne désigne dans le programme : sans attendre qu'un essai les atteigne.
+    sans_appel=learn.fonctions_apres_fin(boot)
     started=time.monotonic(); limit=rounds
     for attempt in range(max(rounds,LEARNING_MAX_ROUNDS)+1):
         import sofdec_cinema
+        # Les appels déjà écrits dans le code connu n'attendent pas d'être joués.
+        suivis=learned.add_known_calls(boot)
+        if suivis:
+            learned.save()
+            log(f'{suivis} fonction(s) appelée(s) d’un programme à l’autre, ajoutée(s) d’avance.')
         entries=sorted(learned.main|({irq} if irq else set())|learn.block_pointers(learned.blocks,boot)
-                       |learn.code_constants(boot)|sofdec_cinema.entrees(boot)|modules)
+                       |learn.code_constants(boot)|sofdec_cinema.entrees(boot)|modules|sans_appel)
         entries_text=''.join(f'0x{e:08X}\n' for e in entries)
-        main_dir=main_cache/hashlib.sha1((translator+entries_text).encode()).hexdigest()[:12]
+        setjmps=learn.setjmp_entre_blocs(learned.blocks,boot)
+        main_setjmps=','.join(f'{x:08X}' for x in setjmps.get('',()))
+        main_dir=main_cache/hashlib.sha1((translator+entries_text+main_setjmps).encode()).hexdigest()[:12]
         if not main_dir.exists():
             log('Traduction du programme SH-4 en code natif…')
             partial=main_dir.with_name(main_dir.name+'.part')
             if partial.exists(): shutil.rmtree(partial)
             partial.mkdir(parents=True)
             (partial/'entrees.txt').write_text(entries_text,encoding='ascii')
-            recompile(boot_path,partial/'src/game',partial/'include/game',0x8c010000,partial/'entrees.txt')
+            recompile(boot_path,partial/'src/game',partial/'include/game',0x8c010000,partial/'entrees.txt',
+                      setjmp_externes=main_setjmps,jobs=compile_jobs())
             for old in main_cache.iterdir():
                 if old.is_dir() and old != partial: shutil.rmtree(old)
             partial.rename(main_dir)
@@ -297,7 +309,7 @@ def build_learned(image: Path, boot: bytes, boot_path: Path, info: dict, work: P
         shutil.copytree(main_dir/'src',stage/'src'); shutil.copytree(main_dir/'include',stage/'include')
         table=[]
         if learned.blocks: log(f'Traduction de {len(learned.blocks)} bloc(s) de code chargé(s) par le jeu…')
-        for block in learned.blocks: table+=learn.translate_block(block,work,recompile,stage,translator)
+        table+=learn.translate_blocks(learned.blocks,work,recompile,stage,translator,setjmps,compile_jobs())
         if info['boot_sha1'] == GRANDIA_BOOT_SHA1:
             import grandia_cinema
             if grandia_cinema.apply(stage, info['boot_sha1']):
@@ -382,15 +394,16 @@ def wire_learned(learned, work, game, env, boot, log):
         log(f'Reprise de ce qui a été appris sur ce disque : {len(learned.blocks)} bloc(s) de code, '
             f'{len(learned.main)} entrée(s) du programme principal.')
     translator = _translator_stamp()
-    def recompile(binary, src, inc, base, entries, *, runtime_pc_literals=False):
+    def recompile(binary, src, inc, base, entries, *, runtime_pc_literals=False, setjmp_externes=''):
         run_command([sys.executable, LAB/'dcrecomp/tools/static_recompile.py', str(binary), str(src), str(inc),
                      '--base', hex(base), '--entries', str(entries), *LEARNING_OPTIONS,
+                     *(['--setjmp-externes', setjmp_externes] if setjmp_externes else []),
                      *(['--runtime-pc-literals'] if runtime_pc_literals else [])], env=env)
     table = []
     if learned.blocks:
         log(f'Traduction de {len(learned.blocks)} bloc(s) de code chargé(s) par le jeu…')
-    for block in learned.blocks:
-        table += learn.translate_block(block, work, recompile, game, translator)
+    table += learn.translate_blocks(learned.blocks, work, recompile, game, translator,
+                                    learn.setjmp_entre_blocs(learned.blocks, boot), compile_jobs())
     if hashlib.sha1(boot).hexdigest() == GRANDIA_BOOT_SHA1:
         import grandia_cinema
         if grandia_cinema.apply(game, GRANDIA_BOOT_SHA1):

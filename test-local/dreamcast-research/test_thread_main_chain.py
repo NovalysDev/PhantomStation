@@ -35,6 +35,8 @@ typedef struct {uint32_t r[16],pc,pr;} SH4CPU;
 typedef struct {unsigned char ctx[256];int owner,irq_depth;uintptr_t mark;uint64_t scope;int native_expired;} ResumePoint;
 typedef struct {uint32_t start_pc,start_pr;int alive;ResumePoint *restart;} GuestThread;
 static GuestThread g_threads[1];
+static uint32_t sh4_rte_count;
+static int sh4_ended_by_rte(const SH4CPU *cpu,uint32_t avant){(void)cpu;(void)avant;return 0;}
 /* These return-path cases start without an expired context. The real restart
  * path is covered by the Windows-fiber probe; fail if it is entered here. */
 static int sh4_irq_depth(void){fputs("unexpected context restart\n",stderr);exit(23);}

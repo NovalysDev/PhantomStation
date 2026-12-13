@@ -39,13 +39,25 @@ typedef struct {
     float r, g, b, a;    /* Base color (RGBA 0-1) */
     uint32_t pcw, isp, tsp, tcw; /* Per-polygon texture state */
     uint8_t offset_rgba[4]; /* Offset color; bump maps use K2,K3,Q,K1. */
+    uint32_t zone;       /* Découpe par carreaux, ou 0 : voir PVR2_ZONE */
 } PVR2RenderVertex;
+
+/* Découpe par carreaux de 32 points (User Tile Clip) : bords compris, et mode
+ * du polygone, 2 = dessiner dans la zone, 3 = hors de la zone. */
+#define PVR2_ZONE(x0, y0, x1, y1, mode) \
+    (((x0) & 63u) | ((y0) & 15u) << 6 | ((x1) & 63u) << 10 | ((y1) & 15u) << 16 | (uint32_t)(mode) << 30)
+
+/* Passes d'une même image : la puce peut redessiner chaque carreau plusieurs
+ * fois, avec d'autres listes (TA_LIST_CONT) et d'autres réglages de profondeur
+ * et de tri (tableau des régions). Au-delà, tout va dans la dernière. */
+#define PVR2_MAX_PASSES 8
 
 /* Per-list triangle buffer */
 typedef struct {
     PVR2RenderVertex *vertices;
     int count;
     int capacity;
+    int pass_start[PVR2_MAX_PASSES];   /* premier sommet de chaque passe */
 } PVR2TriList;
 
 /* ========== TA FIFO API ========== */
@@ -61,7 +73,8 @@ void pvr2_ta_write(const uint32_t *data);
 
 /* Reset TA for new frame (called after render) */
 void pvr2_ta_reset(void);
-void pvr2_ta_list_continue(void);   /* TA_LIST_CONT */
+void pvr2_ta_list_continue(void);   /* TA_LIST_CONT : une passe de plus */
+int pvr2_ta_pass_count(void);
 void pvr2_ta_test_save_list(void);
 int pvr2_ta_test_select_saved(int select);
 

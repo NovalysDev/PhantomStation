@@ -2,7 +2,7 @@
 
 [English](FEATURES.en.md) · [Installation et versions d’essai](../README.md) · [Contribuer](../CONTRIBUTING.md)
 
-Ce guide décrit les sources du **4 décembre 2026**. PhantomStation réunit plusieurs moteurs de recompilation et portages dans une interface Windows français/anglais : **PlayStation, PlayStation 2, NES, Super Nintendo, Nintendo 64 et Dreamcast**. Vous fournissez vos propres images de jeux.
+Ce guide décrit les sources du **13 décembre 2026**. PhantomStation réunit plusieurs moteurs de recompilation et portages dans une interface Windows français/anglais : **PlayStation, PlayStation 2, NES, Super Nintendo, Nintendo 64 et Dreamcast**. Vous fournissez vos propres images de jeux.
 
 Le projet reste expérimental. Une compilation réussie, un écran de démarrage ou une courte partie ne prouvent pas qu’un jeu est jouable jusqu’à la fin. Les fonctions dépendent du moteur, du jeu et de sa révision. **Un ancien EXE conserve les fonctions et raccourcis de son moteur jusqu’à sa reconstruction** ; mettre à jour la bibliothèque ne reconstruit pas tous vos jeux.
 
@@ -73,7 +73,7 @@ La PS1 utilise un inventaire **SDL3**, distinct de l’inventaire SDL2 des autre
 
 Les sons de démarrage d’origine sont **actifs par défaut**. La case dans les paramètres permet d’activer ou de désactiver leur lecture sans retirer les fichiers. Les anciens EXE autonomes conservent leur son intégré. Les fichiers audio gardent leurs conditions et leur provenance propres.
 
-Cette mise à jour concerne les sources ; le ZIP portable v1.0.10 reste antérieur. [État des vérifications et blocages connus](VALIDATION-2026-12-04.md).
+Ces fonctions sont incluses dans la version 1.0.11. [État des vérifications et blocages connus](VALIDATION-2026-12-04.md).
 
 ## PlayStation (PS1)
 
@@ -291,6 +291,10 @@ La création Dreamcast utilise un parcours SH-4 expérimental. Choisir une éche
 La capture de diagnostic produit un fichier `capture-NNN.ppm` ; ce n’est pas un enregistrement vidéo. Les fichiers de codes sélectionnés sont préparés avec le paquet ; la présence du menu ne valide pas chaque code. Aucun ensemble de raccourcis F1–F9 PS1/PS2 ne doit être supposé ici.
 
 ## Apprentissage, problèmes et mises à jour
+
+### Personnes en ligne
+
+Le haut de la fenêtre, à droite, affiche combien de personnes ont PhantomStation ouvert et combien d’installations ont été comptées. Le logiciel envoie seulement un numéro tiré au hasard, environ toutes les 45 secondes quand il est ouvert : ni nom, ni information sur le PC, ni liste de jeux. Décoche **Paramètres → Me compter parmi les personnes en ligne** pour ne rien envoyer ; le nombre reste visible. Rien ne s’affiche quand le compteur ne répond pas. Le fichier du serveur est [serveur/phantomstation-en-ligne.php](../serveur/phantomstation-en-ligne.php).
 
 ### Ce que les sessions peuvent apprendre
 

@@ -42,7 +42,8 @@ class ResumePointTests(unittest.TestCase):
 typedef struct { uint32_t r[16],pr; } SH4CPU;
 typedef struct { int alive; } GuestThread;
 typedef struct { _Alignas(16) unsigned char ctx[256]; uint32_t buf,sp,ret;
-                 int owner,irq_depth; uintptr_t mark; uint64_t scope; int native_expired; uint64_t saved; } ResumePoint;
+                 int owner,irq_depth; uintptr_t mark; uint64_t scope; int native_expired; uint64_t saved; struct Sh4CallFrame *frames; } ResumePoint;
+static struct Sh4CallFrame *sh4_call_frames;
 static GuestThread g_threads[MAX_THREADS];
 static GuestThread *g_current;
 static ResumePoint g_resume[MAX_RESUME];

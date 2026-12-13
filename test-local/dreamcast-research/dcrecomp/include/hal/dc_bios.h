@@ -55,6 +55,8 @@ void sh4_bios_set_flashrom(const void *data, uint32_t size);
 /* Langue de la console : 0 japonais, 1 anglais, 2 allemand, 3 français,
  * 4 espagnol, 5 italien (PHANTOM_DC_LANGUE, sinon celle de PhantomStation). */
 int dc_bios_console_language(void);
+/* Réglages d'usine de la console, selon la région du disque. */
+const char *dc_bios_factory_settings(void);
 
 /* Serve GD-ROM sector reads from a disc data track. `start_lba` is the absolute
  * LBA the track begins at, which for a Dreamcast GD-ROM is not 0 - the

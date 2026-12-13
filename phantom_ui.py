@@ -194,6 +194,9 @@ ENGLISH = {
     'Ouvrir un e-mail': 'Open an email', 'Joindre le diagnostic': 'Attach the diagnostic',
     'Le résumé est copié. Le ZIP contient les journaux complets.': 'The summary was copied. The ZIP contains the full logs.',
     'Envoi en cours…': 'Sending…', 'Rapport copié': 'Report copied', 'Envoi impossible': 'Unable to send',
+    'en ligne': 'online', 'utilisateur au total': 'user in total', 'utilisateurs au total': 'users in total',
+    'Personnes en ligne': 'People online', 'Me compter parmi les personnes en ligne': 'Count me among the people online',
+    'PhantomStation envoie seulement un numéro tiré au hasard, sans nom ni information sur ton PC. Décoché, rien n’est envoyé et tu vois quand même le nombre.': 'PhantomStation only sends a random number, with no name or information about your PC. When unchecked, nothing is sent and you still see the number.',
     'Mise à jour — PhantomStation': 'Update — PhantomStation', 'Une mise à jour est disponible': 'An update is available',
     'Mise à jour impossible': 'Unable to update', 'Tes jeux, sauvegardes et réglages sont conservés.': 'Your games, saves and settings are kept.',
     'Préparation de l’installation et du redémarrage…': 'Preparing installation and restart…',
@@ -323,6 +326,7 @@ class HeroBanner(tk.Canvas):
         super().__init__(parent, height=112, bg=BG, highlightthickness=0, bd=0)
         self.original = Image.open(BASE / 'assets' / 'phantom-startup.png').convert('RGB')
         self.logo_source = Image.open(BASE / 'assets' / 'phantomstation-symboles.png').convert('RGBA')
+        self.online = None   # (personnes en ligne, installations comptées)
         self.bind('<Configure>', self.redraw)
 
     def redraw(self, event):
@@ -343,3 +347,22 @@ class HeroBanner(tk.Canvas):
         self.create_text(93, 25, text='PHANTOMSTATION', fill='#f3f8ff', anchor='nw', font=('Segoe UI', 23, 'bold'))
         self.create_text(94, 67, text=tr('Ton univers rétro, réinventé.'), fill='#a8c9dc', anchor='nw', font=('Segoe UI', 11))
         self.create_line(30, h-2, w-30, h-2, fill='#245671', width=1)
+        self.draw_online()
+
+    def show_online(self, counts):
+        self.online = counts
+        self.draw_online()
+
+    def draw_online(self):
+        """En haut à droite : le nombre de personnes qui ont PhantomStation ouvert. Rien sans réponse du serveur."""
+        self.delete('online')
+        if not self.online: return
+        now, total = self.online
+        right = max(1, self.winfo_width()) - 34
+        label = self.create_text(right, 28, text=f'{now} ' + tr('en ligne'), fill='#f3f8ff', anchor='ne',
+                                 font=('Segoe UI', 15, 'bold'), tags='online')
+        left, top, _, bottom = self.bbox(label)
+        middle = (top + bottom) // 2
+        self.create_oval(left-19, middle-5, left-9, middle+5, fill='#4ade80', outline='', tags='online')
+        self.create_text(right, bottom+4, text=f'{total} ' + tr('utilisateur au total' if total < 2 else 'utilisateurs au total'),
+                         fill='#a8c9dc', anchor='ne', font=('Segoe UI', 10), tags='online')

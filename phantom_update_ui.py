@@ -1,4 +1,4 @@
-"""Contrôle et installation des mises à jour au lancement."""
+"""Contrôle et installation des mises à jour au lancement ; personnes en ligne."""
 import queue
 import threading
 import tkinter as tk
@@ -24,6 +24,37 @@ def start_update_check(root, app):
         install_dialog(root, result)
     threading.Thread(target=check, daemon=True).start()
     root.after(250, poll)
+
+
+def start_online_counter(root, show, period=45):
+    """Tient à jour le nombre de personnes en ligne ; show(None) quand le serveur ne répond plus.
+    Retourne la fonction qui redemande le nombre tout de suite (réglage changé)."""
+    answers = queue.Queue(); wake = threading.Event(); closing = threading.Event()
+    def ask():
+        missed = 0
+        while not closing.is_set():
+            counts = updates.online_count()
+            if closing.is_set(): break
+            # Une réponse manquée ne dit rien : le dernier nombre reste encore affiché une fois.
+            missed = 0 if counts else missed + 1
+            if counts or missed >= 2: answers.put(counts)
+            wake.wait(period); wake.clear()
+    def poll():
+        if not root.winfo_exists(): return
+        counts = False
+        try:
+            while True: counts = answers.get_nowait()
+        except queue.Empty: pass
+        if counts is not False: show(counts)
+        root.after(500, poll)
+    def leave(event):
+        if event.widget is not root or closing.is_set(): return
+        closing.set(); wake.set()
+        threading.Thread(target=updates.online_count, kwargs={'leaving': True, 'timeout': 2}).start()
+    root.bind('<Destroy>', leave, add='+')
+    threading.Thread(target=ask, daemon=True).start()
+    root.after(500, poll)
+    return wake.set
 
 
 def install_dialog(root, manifest):

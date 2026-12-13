@@ -1608,3 +1608,242 @@ Bureau, avec le cache SR2 existant, sans remplacer les jeux ou sauvegardes perso
 - Rapports : `work/reprise-20261205/performance-20261212/`,
   `construction-fps-rts-irq-20261212.json`, `construction-tables-o2-20261212.json`.
   Aucune installation ni publication réalisée pendant ces corrections.
+
+### 12 décembre après-midi : course à 62 images/s (traductions et gardes mémorisées)
+
+- Mesure de départ en course : 4,6 % du processeur pour le code du jeu, environ
+  65 % pour les gardes et la traduction d'adresses.
+- Raccourci de traduction (`sh4_cpu.c`, bloc MMU) : 256 cases par page de 4 Ko,
+  clé VPN + ASID + SR.MD + MMUCR.SV. Remplie seulement après une recherche
+  complète réussie, par la seule entrée qui puisse répondre ; pages de 1 Ko
+  exclues. Entrée UTLB relue à chaque usage, URC avance comme avant. Réservé au
+  processeur du jeu, jamais à ses copies. Vidé à la reprise d'un état.
+- Gardes mémorisées (`sh4_guard_memo.h`, `emission_identity.py`,
+  `apprentissage._guard_memo`) : une preuve réussie note ses pages (12 au plus),
+  leur version et leur traduction. Ces pages passent en lecture seule ; une
+  écriture déclenche une exception qui change la version. Les traductions sont
+  revérifiées à chaque reprise. Une page écrite 8 fois en 1 s n'est pas gardée
+  pendant 4 s. Les gardes restent toutes en place.
+- `g_api` : masque des places occupées et adresses de retour côte à côte.
+- Interrupteurs : `PHANTOM_DC_TLB_DISABLE`, `PHANTOM_GUARD_MEMO_DISABLE`,
+  `PHANTOM_GUARD_MEMO_CHECK` (refait la preuve complète et signale `ECART`),
+  `PHANTOM_GUARD_MEMO_STATS`.
+- Contrôle : même course avec `CHECK`, 121 362 474 reprises, 0 écart.
+- Sega Rally 2, course Desert, même scénario : 12-15 → 62-63 images/s. Essai de
+  240 s avec son et direction, deux courses : surtout 62, avec des passages à
+  31-41 dans la première. Saisie du nom 15-21 → 31-37, creux à 17. La voiture
+  suit la gauche et la droite. Pause sans image après la course : environ 6 s.
+- Crazy Taxi 2 reconstruit à part, même lieu en ville : 31 → 60-62 images/s.
+- Suite : 670 tests, 7 erreurs. Les mêmes 7 échouent avec l'ancien moteur : ces
+  essais n'ont pas suivi des changements plus anciens (RTS, journal PVR,
+  `wince_loaded_modules.py`).
+- Moteur `7d2c7b3a…`, exécutable `a10da2c3…`. Livrable local à côté de celui de
+  Codex : `outputs/Sega Rally 2 - rapide.exe`, SHA256 `bdb66cb4a8bc8ab1…`, relu
+  entièrement mais pas lancé depuis ce fichier. Aucune publication.
+
+### 12 décembre au soir : jeux en panne, un par un (retours d'appel, apprentissage)
+
+- **Retours par saut** (`recompiler/sh4_call_frame.h`, `apprentissage._call_frames`,
+  `threads.c`) : un appel du jeu est un appel natif, mais une routine SH-4 peut
+  rendre la main par `jmp @r2` (PR sauvé dans un registre) ou finir par un `rts`
+  vers une autre adresse. Chaque appel du répartiteur garde son adresse de retour
+  et sa pile. Saut vers les deux : retour. RTS ailleurs : le jeu continue là-bas,
+  puis l'appel se termine. Non suivis : RTE, changement de tâche, retour chez un
+  appelant plus lointain, Windows CE (déjà fait par `sh4_cpu.c`).
+  `PHANTOM_CALL_FRAMES_DISABLE=1` rend l'ancien comportement.
+- **Points opaques de la liste transparente** (`objet_a_points_opaques`, pvr2_render.c) :
+  en tri automatique, la console trie point par point ; nous classons des objets
+  entiers. Shenmue envoie ses personnages dans cette liste : les yeux et la bouche de
+  Ryo, posés derrière la peau, étaient dessinés après elle. Avant les couleurs, les
+  objets au mélange ordinaire inscrivent la profondeur de leurs points opaques. Elle
+  est posée un rien plus loin (0,9999995) : deux plans confondus mais découpés
+  autrement diffèrent aux derniers bits. Test : `test_points_opaques.py`.
+  `PHANTOM_DC_SANS_POINTS_OPAQUES=1` rend l'ancien dessin.
+- **Retour plusieurs appels plus haut** (`far_return`, threads.c) : les scènes de
+  Shenmue sont des scripts compilés qui ont leur propre pile (r13). Leur pause
+  (0x8C3C696C) dépile les registres de l'appelant du script et part chez lui : deux
+  appels natifs, ou plus, sont à abandonner. Quand l'adresse et la pile sont celles
+  d'un appel en cours plus lointain, la pile native est relue avec les tables de
+  déroulement de Windows (`RtlVirtualUnwind`) et le répartiteur de cet appel reprend
+  comme si sa fonction venait de revenir. Rien de plus à chaque appel. Pas à travers
+  une exception ; pas sous Windows CE. Test : `test_retour_lointain.py`.
+  Symptôme d'avant : appel à l'adresse 0, puis arrêt avant l'introduction.
+- Piège : le répartiteur a deux variantes. Les jeux livrés sont construits avec
+  `DCRECOMP_ABI_CHECK` ; un correctif posé sur l'autre branche passe les tests
+  sans rien changer aux jeux. `test_retours_par_saut` couvre les deux.
+- **Adresses impaires** : une constante impaire devant un appel n'est plus une
+  fonction (Jet Set Radio ne se construisait pas).
+- **Fonctions feuilles** (`_dans_du_code`, `cible_appelee`) : une cible vraiment
+  appelée est acceptée si le code se lit d'un bout à l'autre. La capture peut
+  commencer au milieu d'un mot long : `base` donne l'alignement.
+- **Tables d'adresses de JMP** (`_address_jump_table_targets`) : copie mémoire
+  déroulée de la bibliothèque Hitachi, 17 entrées d'un coup.
+- **Appels d'un bloc à l'autre** (`appels_par_constante`, `add_known_calls`) :
+  suivis avant chaque traduction au lieu d'attendre un essai par étape.
+- Toy Commander : 0 → 4260 images en 90 s, menus puis mission.
+- **setjmp rangé dans un autre bloc** (`setjmp_entre_blocs`, option
+  `--setjmp-externes` du traducteur) : Jet Set Radio garde son setjmp
+  (0x8C013A68) dans un programme et l'appelle d'un autre. Non reconnu, chaque
+  changement de tâche créait une tâche neuve ; la 65e n'avait plus de place et
+  le jeu sautait dans un texte. La table pleine est maintenant dite dans le
+  journal (`[THREAD] table pleine`).
+- **Flottants lus par `mova`** : comptés comme constantes par `_dans_du_code`.
+- Jet Set Radio : 0 → 2940 images en 90 s, jusque dans la partie (34 images/s).
+- **Vitesse** (`translate_blocks`, `_registre`) : blocs traduits ensemble
+  (11 blocs : 3 min 30 → 40 s, 1 Go de mémoire), registres d'identité gardés
+  entre deux essais (6,4 s → 1,1 s par bloc inchangé). Un tour complet de Jet
+  Set Radio, traduction et compilation, hors essai : 3 min → 2 min.
+- **Blocs décalés** (`test_blocs_decales.py`) : une image de code relue en mémoire
+  à une autre adresse garde ses fonctions. Quake III : 1260 → 3420 images.
+- **« Tops dus »** (`dc_jeu_dessine`, `test_tops_dus.py`) : les VBlank manqués ne
+  sont rattrapés que si le jeu n'a lancé aucun rendu depuis 100 ms. Chicken Run
+  recevait des rafales de VBlank et passait son film. `PHANTOM_DC_TOPS_DUS=0`.
+- **Fichiers pathologiques** (`longest_straight_accesses`) : des données prises
+  pour du code donnent une fonction sans étiquette. Au-dessus de 512 accès
+  mémoire de suite, le fichier est compilé en `-O0`. Temps de clang -O1 mesuré :
+  50 accès 0,2 s, 200 → 1,1 s, 400 → 4,3 s, 3310 → environ 20 min.
+  Vigilante 8 entier : 1890 → 541 s.
+- **Constantes prises pour des BSR** (`_literal_words`) : un mot chargé par
+  `mov.l/mov.w @(PC)` n'est pas un appel. F355 en avait plus de 2000 sur 7300,
+  qui coupaient ses fonctions. Ils restent des entrées internes possibles.
+- **Switch dans une fonction qui a fait un setjmp** (`_switch_arms`,
+  `_saves_context`) : les bras connus du `braf/jmp` restent dans la fonction
+  traduite. La quitter, même par un saut gardé, périme le point de reprise ; le
+  longjmp suivant ouvrait une fibre neuve (ordonnanceur de F355, 0x8C0F44CE).
+- **Places des tâches mortes** (`place_morte`, `oublier_perimees`, `threads.c`) :
+  F355 garde une cinquantaine de tâches en attente, et chaque tâche finie ou
+  annulée laissait en plus sa fibre garée. Table de 256 places ; pleine, elle
+  reprend celles dont le contexte, sur leur pile, a été écrasé ou remplacé
+  (`temoin` : où l'adresse de retour est empilée). Sans preuve, la tâche reste.
+- **Tables de switch loin du saut** (`_far_table`, `_masked_table_arms`) : la
+  table est donnée par `mov.l @(PC)` (Vigilante 8, 0x8C06A872), par une `mova`
+  jusqu'à 40 instructions plus haut (Jedi Power Battles, 0x8C0BD364), ou bornée
+  par un `and #masque` et placée n'importe où (copies de Windows CE, Shenmue).
+  Sur les 40 jeux : aucune branche perdue, 3 à 191 en plus dans 15 d'entre eux
+  (GTA 2 : 191). Ces branches étaient découvertes une par essai.
+- **Découpe par carreaux** (User Tile Clip, `PVR2_ZONE`, `poser_zone`) : elle
+  était ignorée. F355 dessine son rétroviseur plein écran, gardé dans un petit
+  cadre : il couvrait la route. Utilisée aussi par Alone in the Dark, Sonic
+  Adventure 2, South Park Rally, Tony Hawk 2, Quake III, Vigilante 8.
+- **Passes d'une image** (`lire_regions`, `pass_start`, `TA_LIST_CONT`) : le
+  tableau des régions demande une ou plusieurs passes par carreau, chacune avec
+  son bit de tri (29) et de profondeur gardée (30). Entrées de six mots si
+  FPU_PARAM_CFG bit 21 (tous les jeux Kamui) : c'est là qu'est le mode de tri,
+  et non dans ISP_FEED_CFG. V-Rally 2 met son tableau de bord dans une seconde
+  passe pré-triée : il était caché par le décor, menu pause compris. En mode
+  pré-trié, la comparaison et l'écriture de profondeur du polygone comptent.
+  Le journal écrit « [PVR2] image n : x passe(s) sur y demandée(s) ».
+- **FSRRA(0) = infini** (`sh4_fsrra`, `test_racine_inverse.py`) : Vigilante 8
+  calcule racine(x) par 1 / FSRRA(x) (0x8C0A4740). Rendre 0 donnait une vitesse
+  infinie à un véhicule arrêté, puis NaN dans la caméra, écran noir. Trouvé en
+  suivant le premier infini avec `PHANTOM_DC_WATCH_ZONE` (valeur sur 32 bits).
+- **Tâche relancée sur sa pile** (`threads.c`, `remplacer_relancee` et
+  `relancee_ici`, `test_tache_relancee.py`) : le noyau du jeu arrête une tâche
+  et la relance par RTE, à la même entrée et sur la même pile. L'ancienne fibre
+  était reprise à la place de la nouvelle. Signe au journal : « new thread »
+  deux fois avec la même entrée et la même pile, puis « left the stack
+  unbalanced » de quelques mots. Soul Fighter (lecteur de films, 0x8C066354) et
+  Tony Hawk 2 (tâche principale, 0x8C03C55C). Ne pas élargir aux contextes
+  rétablis : chez F355, l'ancienne fibre du lanceur porte une tâche vivante.
+- **Parcours rapide** (`static_recompile.py`, `_flow` ; `emission_identity.py`,
+  `Node`, `test_parcours_rapide.py`) : recherche des fonctions de Toy Story 2
+  331 s → 37 s, mémoire 9,5 → 6,1 Go, code produit identique.
+- **Saut vers une autre tâche** (`_popped_jump`, `sh4_jump_to_task`,
+  `sh4_jump_switched`, `test_saut_vers_une_tache.py`) : la bibliothèque de tâches
+  de Sonic Adventure (0x8C099990) finit par `mov.l @r15+,r0 ; jmp @r0` après
+  avoir chargé la pile de la tâche suivante. C'est un retour chez elle, pas un
+  saut. Au premier départ d'une tâche, PC est son entrée et PR l'adresse de fin :
+  threads.c prend PC. Trace : « switch … saut ». Seul jeu des 40 dans ce cas.
+- **Table des points de reprise pleine** : le message FATAL groupe maintenant ce
+  qui la remplit (pile, retour, tâche). Un point caché par un plus récent (même
+  pile, même retour) ne peut plus être choisi : il cède sa place.
+- **Fonctions que rien ne désigne** (`fonctions_apres_fin`,
+  `test_fonctions_apres_fin.py`) : code placé juste après la fin d'une autre
+  fonction, ajouté d'avance aux entrées du programme et des blocs du disque.
+  Couvre 94 à 98 % de ce que les essais découvraient une partie après l'autre.
+- **Écriture en parallèle** (`--jobs`, `test_ecriture_parallele.py`) : fichiers C
+  du programme principal partagés entre processus, sortie identique.
+- **Région de la console** (`dc_bios.c`, `disc_region`, `test_region_console.py`) :
+  la console annoncée suit l'en-tête du disque (JUE). Unreal Tournament (2) est le
+  disque américain (T15125N) : annoncé « Europe, français », il cherchait
+  ENTRY_FRT.DAT, absent, puis prenait un reste de sa pile pour une taille. Les 39
+  autres disques de la bibliothèque sont européens et ne changent pas.
+- **Interpréteur SH-4** (`interprete.c`, `test_interprete.py`) : filet pour le code
+  inconnu, choisi par le répartiteur quand rien d'autre ne convient. Il note le code
+  pour l'apprentissage. `PHANTOM_DC_INTERPRETE=0` le coupe,
+  `PHANTOM_DC_INTERPRETE_STATS=1` affiche ses compteurs, journal `[INTERPRETE]`.
+- **Copies de mémoire partagées** (`learn.c`, `test_copies_partagees.py`) : 48 copies
+  par essai, mais un point dont le code est identique dans une copie déjà prise la
+  réutilise. Sous MMU, seulement si les pages sont toujours contiguës.
+- **TST.B/AND.B/XOR.B/OR.B #imm,@(R0,GBR)** (0xCC à 0xCF) : traduites.
+- **Retour caché par une tâche** (`apprentissage.py`, `test_retours_par_saut.py`) :
+  `sh4_stack_switches` est lu après la fonction, pas avant. Lu avant, un changement
+  de tâche aller-retour pendant l'appel faisait oublier un retour par PR
+  (Shenmue II, 0x8C039B40 → 0x8C039CAC) et abîmait les registres.
+- **GD-ROM : une seule place de commande** (`dc_bios.c`, `gdc_occupe`) : ReqCmd rend
+  0 tant que le résultat précédent n'a pas été relevé (2 ou -1 par GetCmdStat),
+  sauf InitSystem, ABORT du même numéro, RESET, ou 3 s sans question. Les flux
+  (38, 39) ont leur propre suivi. Shenmue II envoyait la commande 34 pendant une
+  lecture ; acceptée, elle faisait oublier la lecture et l'écran restait noir.
+- **Fin de liste sans en-tête** (`pvr2_ta.c`, `test_fin_de_liste.py`) : le type vient
+  alors du marqueur lui-même. Sega GT : 3 → 33 images/s.
+- **Plan de fond** (`pvr2_render.c`, `lire_fond`, `test_plan_de_fond.py`) :
+  ISP_BACKGND_T/_D, trois sommets lus par le bus 32 bits à PARAM_BASE (arrondi au
+  méga-octet) + étiquette ; attributs prolongés par le plan des trois sommets. Il
+  écrit la profondeur : ce qui est plus loin que lui est caché. Avant : bleu fixe
+  (0, 0, 25) dans tous les jeux. Description illisible : noir.
+- **Largeur de l'image** (`g_largeur`) : 640, 320 si VO_CONTROL bit 8, double si
+  SCALER_CTL bit 16. Films de Dino Crisis. Les images de 240 lignes ne sont pas
+  traitées (aucun jeu rencontré).
+- **Chercher une panne sans erreur** : `work/a1212/tmp/poser_zone.py` (toute une zone
+  par l'interpréteur : même panne = pas la traduction), `poser_arbre.py` (arbre des
+  appels et mémoire à un instant), `poser_etats.py` (chaque changement de mots
+  choisis, avec l'heure et la fonction), sur la copie `garde/<jeu>`.
+- **`-g0`** sur le code traduit : environ 25 % de compilation en moins.
+- **Niveaux compressés (PRS) de Sonic Adventure 1 et 2** : le code des niveaux est
+  décompressé en 0x8C500000 (SA2), 0x8C900000 et 0x8CB80000 (SA1) ; l'apprentissage
+  ne prend que ceux que l'essai atteint.
+- **Instruction impossible sous Windows CE** (`sh4_illegal_instruction`) : un appel vers
+  un endroit sans aucune instruction lève EXPEVT 180 (VBR+100) dans le noyau du jeu,
+  qui ferme le programme fautif. Nightmare Creatures II contient encore l'outil de mise
+  au point « Windows CE Shell », qui appelle 0xAC008000 sans fin. Seulement si le noyau
+  peut la prendre (VBR posé, BL à 0, pas d'interruption en cours).
+- **SB_RBSPLT** (0x005F68A0) : seul le bit 31 existe sur la console du commerce ; le
+  noyau de Windows CE y écrit FFFFFFFF et relit, pour savoir où il tourne.
+- **Sort-DMA** (`sort_dma`, dc_hardware.c) : table SB_SDSTAW (mots de 16 ou 32 bits selon
+  SB_SDWLT), base SB_SDBAAW, adresses par 32 octets si SB_SDLAS. Chaque morceau porte sa
+  taille au mot 6 (0 = 256 paquets) et le suivant au mot 7 (1 = fin de chaîne, 2 = fin).
+  Les jeux Windows CE envoient ainsi tout ce qui est transparent ou trié.
+- **Voies G2** (`g2_depart`, `g2_lire_depart`, dc_hardware.c) : le registre de départ vaut
+  1 pendant le transfert **et jusqu'à l'accusé de réception de l'interruption de fin** si
+  le jeu l'a demandée (64 lectures au plus, pour une attente interruptions coupées) ; un
+  second départ est ignoré. Il se lisait toujours 0 : 102 Dalmatiens
+  relançait le même transfert, recevait une fin de trop et perdait la demande suivante
+  (film figé). Le défaut existait depuis le début ; un nouveau rythme l'a montré.
+- **Tâche relancée après un appel système de Windows CE** (`sh4_ended_by_rte`,
+  threads.c) : le programme reprend au PC du RTE, pas à PR, resté dans le noyau.
+- **Profondeur** : `gl_FragDepth = z × 2^-40` dans un tampon de flottants 32 bits. Rien
+  n'est arrondi : deux valeurs voisines restent rangées. Avant : minimum de 1e-6, puis
+  logarithme sur 24 bits, et les films des Tomb Raider restaient noirs.
+- **Film noir avec le son** : `PHANTOM_DC_YUV_TRACE=1` (images reçues ; une image plus
+  petite que la texture n'est jamais comptée « complète »), puis
+  `DCRECOMP_TRACE_GEOM_FRAME=<image>` (profondeur et comparaison de chaque dessin).
+- `work/a1212/copie.sh [patch.py…]` : copie du moteur et de ses tests dans
+  `work/a1212-copie`, pour tester pendant qu'un jeu se construit.
+- Sonic Adventure (3e19) : 1800 → 3420 images, introduction à Station Square.
+- Toy Story 2 (887c) : 3420 → 4320 images, en jeu. Tony Hawk 2 : 1080 → 4800, en
+  partie. Soul Fighter : 1380 → 5280, en combat.
+- V-Rally 2 (062b) : 2160 → 5400 images, en course, 59 images/s.
+- Jedi Power Battles (293a) : 1260 → 5520 images, en combat ; construction 1672 s → 544 s.
+- F355 (moteur 062b) : 0 → 5280 images en 90 s, en course, 59 images/s.
+- Vigilante 8 (fc28) : 1560 → 4140 images, en partie, sans erreur.
+- Sonic Adventure 2 (ffcf), Unreal Tournament (d317) et (2) (d317 puis c82b) : en jeu,
+  5100 images et 56 images/s pour les deux Unreal.
+- Shenmue II (c82b puis moteur relié) : 5580 images, 29,7 images/s, du bateau aux rues
+  de Hong Kong. Sega GT : 3120 images en 100 s, démonstrations en 3D. Dino Crisis
+  (5ae6) : partie commencée, l'héroïne se déplace, 32 images/s. Rainbow Six (5ae6) :
+  en mission, 60 images/s dans les menus.
+- Windows CE (moteur a9f1 puis relié) : Nightmare Creatures II 0 → 9480 images en 150 s,
+  en jeu (cellule, pause) ; Tomb Raider La Révélation Finale, Chronicles et Sur les
+  Traces de Lara Croft : films, titre, en jeu, inventaire, 32 à 41 images/s.
+- Outils et journaux : `work/a1212/`.

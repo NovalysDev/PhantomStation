@@ -46,7 +46,8 @@ int main(int argc,char **argv) {
         /* REQSTAT deliberately maps standby to pause, unlike GetDrvStat. */
         for(unsigned i=0;i<4;i++)sh4_write32(&c,0x8c0030a0+i*4,0x8c0031a0+i*4);
         api(&c,0x8c003180,0,4);assert(sh4_read32(&c,0x8c003180)==2);
-        api(&c,36,0x8c0030a0,0);assert(sh4_read32(&c,0x8c0031a0)==1);
+        unsigned etat=api(&c,36,0x8c0030a0,0);assert(sh4_read32(&c,0x8c0031a0)==1);
+        assert(poll(&c,etat)==1 && poll(&c,etat)==2);
         unsigned id=api(&c,17,0x8c003000,0);assert(poll(&c,id)==1 && poll(&c,id)==2);
         assert(read_count==2 && dma_completions==1 && learned_bytes==4096);
     } else if(mode>=1 && mode<=4) {

@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 void sh4_call_indirect(SH4CPU *cpu);
 
@@ -50,15 +51,47 @@ static const struct { uint32_t offset, size; } FLASH_PARTS[] = {
 };
 #define FLASH_PART_COUNT ((int)(sizeof FLASH_PARTS / sizeof FLASH_PARTS[0]))
 
+/* Région de la console : celle du disque (« JUE », octets 0x30 à 0x32 de son
+ * en-tête), puisqu'une console n'accepte que les disques de sa région. Un
+ * disque qui contient l'Europe garde la console européenne. Unreal Tournament
+ * américain, sur une console européenne réglée en français, demandait
+ * ENTRY_FRT.DAT, absent de ce disque, et se bloquait au début du match. */
+static char disc_region(void) {
+    static char region;
+    unsigned char s[2048];
+    uint32_t lba = 45000;                                 /* zone haute densité d'un GD-ROM */
+    if (region) return region;
+    for (unsigned n = 0; n <= pal_chd_track_count(); ++n) {
+        uint32_t fin; unsigned controle;
+        if (n) {
+            if (pal_chd_track_info(n, &lba, &fin, &controle)) continue;
+            lba -= 150u;                                  /* la table des pistes compte 150 secteurs de plus */
+        }
+        if (pal_chd_sector(lba, s) || memcmp(s, "SEGA SEGAKATANA", 15)) continue;
+        return region = s[0x32] == 'E' ? 'E' : s[0x31] == 'U' ? 'U' : s[0x30] == 'J' ? 'J' : 'E';
+    }
+    return 'E';
+}
+/* Les cinq caractères d'usine : version, version, région, langue, télévision
+ * (0 = NTSC, 1 = PAL). */
+const char *dc_bios_factory_settings(void) {
+    char r = disc_region();
+    return r == 'U' ? "00110" : r == 'J' ? "00000" : "00211";
+}
+
 /* Langue de la console, comme celle choisie dans le menu de la Dreamcast :
  * 0 japonais, 1 anglais, 2 allemand, 3 français, 4 espagnol, 5 italien.
  * PHANTOM_DC_LANGUE=fr/en/de/es/it/ja l'impose ; sinon la langue de
- * PhantomStation (language.txt), et le français à défaut. */
+ * PhantomStation (language.txt), et le français à défaut. Un disque vendu
+ * seulement hors d'Europe reçoit la langue de son pays : ses autres langues
+ * peuvent être incomplètes. */
 int dc_bios_console_language(void) {
     static const char *codes[] = { "ja", "en", "de", "fr", "es", "it" };
     char texte[8] = { 0 };
     const char *e = getenv("PHANTOM_DC_LANGUE");
     if (e) snprintf(texte, sizeof texte, "%s", e);
+    else if (disc_region() == 'U') return 1;
+    else if (disc_region() == 'J') return 0;
     else {
         const char *local = getenv("LOCALAPPDATA");
         char chemin[1024];
@@ -89,7 +122,7 @@ static uint16_t flash_crc(const uint8_t *b) {
  * House of the Dead 2 lisent la langue. La partition commence par l'en-tête
  * « KATANA_FLASH____ » et finit par une carte des blocs occupés (bit à 0). */
 static void flash_format_settings(void) {
-    memcpy(g_flash_store + 0x1A000, "00211", 5);          /* usine : Europe, PAL */
+    memcpy(g_flash_store + 0x1A000, dc_bios_factory_settings(), 5);   /* usine */
     uint8_t *part = g_flash_store + 0x1C000;
     memcpy(part, "KATANA_FLASH____", 16);
     part[16] = 2; part[17] = 0;
@@ -284,6 +317,29 @@ static struct { uint32_t id, octets, erreur, rapporte, attente_irq, flux_fini; }
  * https://mc.pp.se/dc/syscalls.html (MISC_INIT / MISC_SETVECTOR). */
 static uint32_t g_gdc_handlers[8];
 static int g_gdc_builtin = 1;
+/* Le BIOS n'a qu'une place pour une commande : elle reste prise jusqu'à ce que
+ * GetCmdStat ait rendu son résultat, et ReqCmd rend 0 d'ici là. Acceptée, la
+ * deuxième effaçait la première dans la bibliothèque de fichiers du jeu, qui ne
+ * garde qu'un numéro : Shenmue II demandait la position du disque (34) pendant
+ * la lecture de HUMANS.AFS, ne relevait plus jamais cette lecture, et restait
+ * noir après « Hong Kong » en attendant son personnage (13/12/2026).
+ * Les lectures en flux (38, 39) ont leur propre suivi (g_flux). */
+static uint32_t g_gdc_active;
+static clock_t g_gdc_active_vue;       /* clock() : temps réel sous Windows */
+static int gdc_occupe(void) {
+    if (!g_gdc_active) return 0;
+    if (g_gdc_transferts[g_gdc_active % GDC_SUIVIS].id != g_gdc_active
+            || g_gdc_transferts[g_gdc_active % GDC_SUIVIS].rapporte >= 2) { g_gdc_active = 0; return 0; }
+    /* Un résultat que personne ne demande plus : la console resterait bloquée.
+     * Dit dans le journal, et la place est rendue comme avant. */
+    if (clock() - g_gdc_active_vue > 3 * CLOCKS_PER_SEC) {
+        static int dit;
+        if (dit++ < 8) printf("[BIOS] gdrom: resultat de la commande %u jamais demande, place rendue\n", g_gdc_active);
+        g_gdc_active = 0;
+        return 0;
+    }
+    return 1;
+}
 /* Used only by the isolated House of the Dead 2 overlay experiment. */
 static int g_test_house_overlay = 0;
 int dc_test_house_overlay(void) { return g_test_house_overlay; }
@@ -851,6 +907,11 @@ static int syscall_gdrom(SH4CPU *cpu) {
             reqlog++;
             printf("[BIOS] gdrom ReqCmd cmd=%u param=0x%08X\n", cpu->r[4], cpu->r[5]);
         }
+        if (gdc_occupe()) {
+            if (gd_trace())
+                fprintf(stderr, "[GD] ReqCmd cmd=%u refusee : commande %u en cours\n", cpu->r[4], g_gdc_active);
+            return 0;
+        }
         if (!g_gdc_next_id || g_gdc_next_id == UINT32_MAX) g_gdc_next_id = 1;
         uint32_t request_id = g_gdc_next_id++;
         g_gdc_last_id = request_id;
@@ -879,6 +940,8 @@ static int syscall_gdrom(SH4CPU *cpu) {
           g_gdc_transferts[request_id % GDC_SUIVIS].attente_irq = lu == 0
               && (cmd == GDC_CMD_DMAREAD || cmd == GDC_CMD_REQSTAT);
           g_gdc_transferts[request_id % GDC_SUIVIS].flux_fini = 0; }
+        g_gdc_active = cmd == GDC_CMD_DMAREAD_STREAM_EX || cmd == GDC_CMD_PIOREAD_STREAM_EX ? 0 : request_id;
+        g_gdc_active_vue = clock();
         /* Tell the driver its command finished. It registered a completion
          * callback and is waiting on the drive's interrupt, so finishing
          * quietly leaves it waiting forever. */
@@ -935,6 +998,7 @@ static int syscall_gdrom(SH4CPU *cpu) {
                 sh4_write32(cpu, cpu->r[5] + 8, g_gdc_transferts[id % GDC_SUIVIS].octets);
         }
         uint32_t request = cpu->r[4];
+        if (request == g_gdc_active) g_gdc_active_vue = clock();
         /* Flux fini, commande suivante lancée : toujours « terminé ». */
         if (request && g_gdc_transferts[request % GDC_SUIVIS].id == request
                 && g_gdc_transferts[request % GDC_SUIVIS].flux_fini) return 2;
@@ -991,6 +1055,7 @@ static int syscall_gdrom(SH4CPU *cpu) {
     case 2:     /* ExecServer - nothing to advance, we finish synchronously */
         return 0;
     case 3:     /* InitSystem */
+        g_gdc_active = 0;
         g_gdc_next_id = 1;
         g_gdc_last_id = 0;
         memset(g_gdc_transferts, 0, sizeof g_gdc_transferts);
@@ -1012,6 +1077,7 @@ static int syscall_gdrom(SH4CPU *cpu) {
         if (cpu->r[5]) sh4_write32(cpu, cpu->r[5], g_flux.id && cpu->r[4] == g_flux.id ? g_flux.restant : 0);
         return g_flux.id && cpu->r[4] == g_flux.id && g_flux.erreur ? -1 : 0;
     case 8:     /* ABORT_COMMAND(requête) */
+        if (cpu->r[4] == g_gdc_active) g_gdc_active = 0;
         if (g_flux.id && cpu->r[4] == g_flux.id) {
             g_flux.id = 0; g_flux.restant = 0;
             g_flux_rappel_attendu = g_flux_rappel_du = 0;
@@ -1038,6 +1104,7 @@ static int syscall_gdrom(SH4CPU *cpu) {
         return 0;
     default: {
         static unsigned seen;
+        if (cpu->r[7] == 9) g_gdc_active = 0;   /* RESET */
         if (cpu->r[7] < 32 && !(seen & (1u << cpu->r[7]))) {
             seen |= 1u << cpu->r[7];
             printf("[BIOS] gdrom: unhandled function %u (r4=%08X r5=%08X)\n", cpu->r[7], cpu->r[4], cpu->r[5]);

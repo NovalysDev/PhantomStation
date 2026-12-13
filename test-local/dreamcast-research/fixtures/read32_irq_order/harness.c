@@ -53,6 +53,7 @@ void dc_g2_retire_finished(DCHardware*h){(void)h;}
 void dc_aica_update(DCHardware*h){(void)h;++device_updates;}
 void dc_pvr_wait_vblank(DCHardware*h){(void)h;}
 void dc_spg_poll(DCHardware*h){(void)h;}
+int dc_jeu_dessine(void){return 0;}
 void sh4_call_indirect(SH4CPU *cpu);
 void test_instruction(SH4CPU *cpu,int mode);
 

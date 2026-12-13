@@ -237,6 +237,8 @@ static uint32_t poll_last_addr = 0;
 static int poll_count = 0;
 static int poll_reported = 0;
 
+static uint32_t g2_lire_depart(DCHardware *hw, uint32_t base, int istnrm_bit);
+
 uint32_t dc_hw_read32(DCHardware *hw, uint32_t addr) {
     if (!hw) return 0;
 
@@ -311,6 +313,11 @@ uint32_t dc_hw_read32(DCHardware *hw, uint32_t addr) {
     case SB_ISTEXT:
         return hw->sb_istext;
 
+    case 0x005F7818: return g2_lire_depart(hw, 0x005F7800, 15);
+    case 0x005F7838: return g2_lire_depart(hw, 0x005F7820, 16);
+    case 0x005F7858: return g2_lire_depart(hw, 0x005F7840, 17);
+    case 0x005F7878: return g2_lire_depart(hw, 0x005F7860, 18);
+
     case SB_ISTERR:
         return hw->sb_isterr;
 
@@ -319,6 +326,13 @@ uint32_t dc_hw_read32(DCHardware *hw, uint32_t addr) {
 
     case PVR_FB_ADDR2:
         return hw->pvr_fb_addr2;
+
+    case 0x005F68A0:
+        /* SB_RBSPLT : seul le bit 31 existe sur la console du commerce. Le
+         * noyau de Windows CE y écrit FFFFFFFF et relit : 80000000 y dit
+         * « console du commerce », le reste une console de mise au point
+         * (Nightmare Creatures II, 0x8C02C9C4, 13/12/2026). */
+        return hw->hw_regs[hw_reg_idx(phys)] & 0x80000000u;
 
     case 0x005F6880:
         /* SB_TFREM, room left in the TA FIFO in 32-byte units: 8 when it is
@@ -703,6 +717,38 @@ static void run_dma(DCHardware *hw, uint32_t base, int istnrm_bit,
     g2_start_busy(base, istnrm_bit, len);
 }
 
+/* Le registre de départ vaut 1 tant que la voie travaille, et un second départ
+ * pendant ce temps ne fait rien. 102 Dalmatiens tient une file de transferts
+ * vers la puce son : l'interruption de fin retire la demande de la file, puis
+ * lance la suivante si ce registre est libre. Il lisait toujours 0, relançait
+ * le même transfert, recevait une fin de trop, et la demande suivante sortait
+ * de la file sans jamais être faite.
+ *
+ * Sur la console, l'interruption arrive aussitôt après la fin. Ici la fin est
+ * découverte à une lecture ou à un contrôle, parfois pendant l'interruption de
+ * l'écran, qui lançait elle aussi la demande pas encore retirée. Le registre
+ * reste donc occupé tant que l'interruption de fin, demandée par le jeu, n'est
+ * pas acquittée. Un jeu qui attend ce registre interruptions coupées finit
+ * toujours par lire 0. */
+#define G2_LECTURES_OCCUPEES 64
+static unsigned g_g2_lectures[4];
+
+static uint32_t g2_lire_depart(DCHardware *hw, uint32_t base, int istnrm_bit) {
+    uint32_t demandee = hw->hw_regs[hw_reg_idx(SB_IML2NRM)] | hw->hw_regs[hw_reg_idx(SB_IML4NRM)]
+                      | hw->hw_regs[hw_reg_idx(SB_IML6NRM)];
+    unsigned *lectures = &g_g2_lectures[(base >> 5) & 3];
+    if (hw->hw_regs[hw_reg_idx(base + DMA_OFF_START)]) { *lectures = 0; return 1; }
+    if (!(hw->sb_istnrm & demandee & (1u << istnrm_bit))) { *lectures = 0; return 0; }
+    return ++*lectures <= G2_LECTURES_OCCUPEES;
+}
+
+static void g2_depart(DCHardware *hw, uint32_t base, int istnrm_bit, const char *name) {
+    for (int i = 0; i < 5; i++)
+        if (g_g2_busy[i].busy && g_g2_busy[i].base == base) return;
+    hw->hw_regs[hw_reg_idx(base + DMA_OFF_START)] = 1;
+    run_dma(hw, base, istnrm_bit, name);
+}
+
 /* ---- YUV converter ----
  * Movie players (Sofdec, and Grandia II's intro through it) write YUV420
  * macroblocks to 0x10800000, usually by channel-2 DMA. Holly turns them into
@@ -806,6 +852,12 @@ static void yuv_feed(DCHardware *hw, const uint8_t *src, uint32_t len) {
     }
 }
 
+static uint64_t g_dernier_dessin_ms;   /* dernier STARTRENDER, 0 : aucun */
+
+int dc_jeu_dessine(void) {
+    return g_dernier_dessin_ms && platform_get_ticks_ms() - g_dernier_dessin_ms < 100u;
+}
+
 int dc_video_movie_active(void) {
     if (g_yuv_pictures < 2 || !g_yuv_last_picture_us)
         return 0;
@@ -825,6 +877,50 @@ static int hw_write_log = 0;
 
 /* SH4 DMAC register indices (0xFFA00000 base, 4 bytes each) */
 #define DMAC_SAR2_IDX  8   /* Source Address Register ch2 (0xFFA00020) */
+
+/* Sort-DMA (Dreamcast System Architecture, 2.6.4) : les morceaux à dessiner
+ * sont rangés en chaînes, une par tranche de profondeur. Chaque morceau est un
+ * en-tête suivi de ses sommets ; l'en-tête porte sa taille (mot 6, par 32
+ * octets, 0 pour 256) et l'adresse du suivant (mot 7). 1 finit la chaîne : la
+ * table donne alors le début de la prochaine. 2 finit le transfert.
+ * Rien n'était envoyé : les jeux Windows CE passent par là tout ce qui est
+ * transparent ou dessiné dans l'ordre (le héros, le lit et le menu de
+ * Nightmare Creatures II, 13/12/2026). */
+static void sort_dma(DCHardware *hw) {
+    uint32_t table = hw->hw_regs[hw_reg_idx(SB_SDSTAW)] & 0x1FFFFFE0u, base = hw->hw_regs[hw_reg_idx(SB_SDBAAW)];
+    unsigned large = hw->hw_regs[hw_reg_idx(SB_SDWLT)] & 1u, par32 = hw->hw_regs[hw_reg_idx(SB_SDLAS)] & 1u;
+    const uint8_t *ram = sh4_get_ram_ptr();
+    uint32_t tranche = 0, suivant = 1, paquets = 0, morceaux = 0;
+    const char *arret = NULL;
+    if (!ram) return;
+    for (;;) {
+        if (suivant == 1u) {
+            uint32_t a = table + tranche * (large ? 4u : 2u);
+            if ((a & 0x1C000000u) != 0x0C000000u || tranche >= 0x10000u) { arret = "table"; break; }
+            suivant = 0;
+            memcpy(&suivant, ram + (a & 0x00FFFFFFu), large ? 4 : 2);
+            tranche++;
+            if (suivant == 1u) continue;                       /* tranche vide */
+        }
+        if (suivant == 2u) break;
+        uint32_t a = ((par32 ? suivant << 5 : suivant) + base) & 0x1FFFFFE0u, mots[8];
+        if ((a & 0x1C000000u) != 0x0C000000u || morceaux >= 0x40000u) { arret = "maillon"; break; }
+        a &= 0x00FFFFFFu;
+        memcpy(mots, ram + a, sizeof mots);
+        uint32_t n = mots[6] ? mots[6] : 256u;
+        if (n > (0x01000000u - a) / 32u) { arret = "taille"; break; }
+        for (uint32_t k = 0; k < n; k++) pvr2_ta_write((const uint32_t *)(const void *)(ram + a + 32u * k));
+        paquets += n; morceaux++;
+        suivant = mots[7];
+    }
+    hw->hw_regs[hw_reg_idx(SB_SDDIV)] = tranche;
+    static int dit, dit_arret;
+    if (dit < 8 || (arret && dit_arret < 8)) {
+        dit++; dit_arret += arret != NULL;
+        printf("[SORT-DMA] table %08X base %08X : %u tranches, %u morceaux, %u paquets%s%s\n",
+               table, base, tranche, morceaux, paquets, arret ? " ; arret, invalide : " : "", arret ? arret : "");
+    }
+}
 
 void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
     if (!hw) return;
@@ -861,6 +957,7 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
     case PVR_STARTRENDER:
         pvr_trace_state(hw,"STARTRENDER",val);
         dc_rythme("debut-dessin");
+        g_dernier_dessin_ms = platform_get_ticks_ms();
         hw->pvr_rendering = true;
         hw->frame_count++;
         if (getenv("DCRECOMP_TEST_FRAME_TRACE") && (hw->frame_count % 300) == 0) {
@@ -976,10 +1073,10 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
         break;
 
     /* G2 channels: AICA, Ext1, Ext2, Dev - and the PVR channel. */
-    case 0x005F7818: if (val & 1) run_dma(hw, 0x005F7800, 15, "AICA"); return;
-    case 0x005F7838: if (val & 1) run_dma(hw, 0x005F7820, 16, "EXT1"); return;
-    case 0x005F7858: if (val & 1) run_dma(hw, 0x005F7840, 17, "EXT2"); return;
-    case 0x005F7878: if (val & 1) run_dma(hw, 0x005F7860, 18, "DEV");  return;
+    case 0x005F7818: if (val & 1) g2_depart(hw, 0x005F7800, 15, "AICA"); return;
+    case 0x005F7838: if (val & 1) g2_depart(hw, 0x005F7820, 16, "EXT1"); return;
+    case 0x005F7858: if (val & 1) g2_depart(hw, 0x005F7840, 17, "EXT2"); return;
+    case 0x005F7878: if (val & 1) g2_depart(hw, 0x005F7860, 18, "DEV");  return;
 
     case SB_C2DST:
         if (val & 1) {
@@ -1024,7 +1121,7 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
                             pvr2_ta_write(pkt);
                             packets++;
                         }
-                        if (ch2_log <= 20) {
+                        if (ch2_log < 20) {
                             printf("[CH2-DMA] Sent %d packets (%u bytes) to TA FIFO\n",
                                    packets, c2d_len);
                         }
@@ -1054,7 +1151,7 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
                                 memcpy(vram+vram_offset+copied,ram+source,chunk);
                                 copied+=chunk;
                             }
-                            if (ch2_log <= 20)
+                            if (ch2_log < 20)
                                 printf("[CH2-DMA] Texture upload: %u bytes to VRAM[0x%06X]\n",
                                        copy_len, vram_offset);
                         }
@@ -1067,12 +1164,12 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
                             if (vram_offset + copy_len > DC_VRAM_SIZE)
                                 copy_len = DC_VRAM_SIZE - vram_offset;
                             memcpy(vram + vram_offset, ram + src_offset, copy_len);
-                            if (ch2_log <= 20)
+                            if (ch2_log < 20)
                                 printf("[CH2-DMA] Direct VRAM: %u bytes to VRAM[0x%06X]\n",
                                        copy_len, vram_offset);
                         }
                     } else {
-                        if (ch2_log <= 20)
+                        if (ch2_log < 20)
                             printf("[CH2-DMA] Unknown dest 0x%08X (len=%u)\n",
                                    c2d_dest, c2d_len);
                     }
@@ -1094,30 +1191,7 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
 
     case SB_SDST:
         if (val & 1) {
-            /* Sort-DMA: system RAM â†’ TA with sorting */
-            uint32_t sd_tag  = hw->hw_regs[hw_reg_idx(SB_SDSTAG)];
-            uint32_t sd_star = hw->hw_regs[hw_reg_idx(SB_SDSTAR)];
-            uint32_t sd_len  = hw->hw_regs[hw_reg_idx(SB_SDLEN)];
-            uint32_t sd_dir  = hw->hw_regs[hw_reg_idx(SB_SDDIR)];
-            printf("[SORT-DMA] TRIGGER: tag=0x%08X star=0x%08X len=%u dir=%u\n",
-                   sd_tag, sd_star, sd_len, sd_dir);
-            if (sd_dir == 0 && sd_len > 0) {
-                uint8_t *ram = sh4_get_ram_ptr();
-                if (ram) {
-                    /* Sort-DMA uses a table of pointers (sort table) to
-                     * traverse linked list entries and send to TA in sorted order.
-                     * For now, do a simple linear DMA from sd_star to TA. */
-                    uint32_t ram_offset = sd_star & 0x00FFFFFF;
-                    int packets = 0;
-                    for (uint32_t off = 0; off + 32 <= sd_len; off += 32) {
-                        const uint32_t *pkt = (const uint32_t *)(ram + ram_offset + off);
-                        pvr2_ta_write(pkt);
-                        packets++;
-                    }
-                    printf("[SORT-DMA] Sent %d packets (%u bytes) to TA\n",
-                           packets, sd_len);
-                }
-            }
+            sort_dma(hw);
             hw->sb_istnrm |= (1 << 20); /* Sort-DMA complete */
             hw->hw_regs[hw_reg_idx(SB_SDST)] = 0;
         }

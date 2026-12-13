@@ -82,6 +82,25 @@ class EmissionLines(list):
         super().append(line)
 
 
+class Node:
+    """Ce qu'une instruction émise lit, appelle et atteint. Un programme de 8 Mo
+    en a quatre millions, presque toutes avec une seule lecture et aucun appel :
+    quatre ensembles et un dictionnaire chacune demandaient 9,5 Go."""
+    __slots__ = ('reads', 'next', 'calls', 'continuations', 'code')
+
+    def __init__(self, pc):
+        self.reads, self.next = (), (pc + 2,)
+        self.calls = self.continuations = self.code = ()
+
+    def add(self, field, values):
+        """Ajoute sans doublon."""
+        known = getattr(self, field)
+        for value in values:
+            if value not in known:
+                known += (value,)
+        setattr(self, field, known)
+
+
 class Capture:
     def __init__(self, compiler, owner, entries):
         self.compiler = compiler
@@ -92,8 +111,8 @@ class Capture:
 
     def start(self, pc):
         self.current = pc
-        self.nodes.setdefault(pc, {"reads": set(), "next": {pc + 2}, "calls": set(),
-                                   "continuations": set(), "code": []})
+        if pc not in self.nodes:
+            self.nodes[pc] = Node(pc)
 
     def read(self, address, size):
         if self.current is None:
@@ -101,25 +120,27 @@ class Capture:
         offset = address - self.compiler.base
         if offset < 0 or offset + size > self.compiler.size:
             raise ValueError("An emitted identity read is outside its source image")
-        self.nodes[self.current]["reads"].add((address, size))
+        self.nodes[self.current].add('reads', ((address, size),))
 
     def flow(self, *successors):
-        self.nodes[self.current]["next"] = set(successors)
+        self.nodes[self.current].next = tuple(dict.fromkeys(successors))
 
     def finish(self, lines, origins, significant):
         for line, origin in zip(lines, origins):
             if origin is None:
                 continue
             meaningful = " ".join(token.group() for token in significant(line))
-            fallthrough = re.fullmatch(
+            fallthrough = "fall-through" in line and re.fullmatch(
                 r"\s*func_([0-9A-Fa-f]{8})\(cpu\); /\* fall-through \*/", line,
             )
             # The emitter can append this line after an already terminal RTS
             # or BRA. Such unreachable text is not an executable dependency.
-            if fallthrough and not self.nodes[origin]["next"]:
+            if fallthrough and not self.nodes[origin].next:
                 continue
-            calls = re.findall(r"\bfunc_([0-9A-Fa-f]{8})\s*\(\s*cpu\s*\)", meaningful)
-            self.nodes[origin]["calls"].update(int(address, 16) for address in calls)
+            calls = "func_" in meaningful and re.findall(
+                r"\bfunc_([0-9A-Fa-f]{8})\s*\(\s*cpu\s*\)", meaningful)
+            if calls:
+                self.nodes[origin].add('calls', [int(address, 16) for address in calls])
             # Capture runs before musttail and dispatcher_gates. A direct
             # terminal transfer continues this guest routine, possibly after
             # its prologue has already changed SP. Prove its complete closure
@@ -128,22 +149,24 @@ class Capture:
             continuations = re.findall(
                 r"\bfunc_([0-9A-Fa-f]{8})\s*\(\s*cpu\s*\)\s*;\s*return\s*;",
                 meaningful,
-            )
+            ) if calls else []
             if fallthrough:
                 continuations.append(fallthrough[1])
-            self.nodes[origin]["continuations"].update(int(address, 16) for address in continuations)
+            if continuations:
+                self.nodes[origin].add('continuations', [int(address, 16) for address in continuations])
             # A label introduced only by an unreachable data word is not an
             # implementation effect. Its actual incoming edges are in the CFG.
-            if not re.fullmatch(r"L_(?:AFTER_SLOT_)?[0-9A-Fa-f]{8}\s*:\s*;", meaningful):
-                self.nodes[origin]["code"].append(meaningful)
+            if not (meaningful.startswith("L_") and re.fullmatch(
+                    r"L_(?:AFTER_SLOT_)?[0-9A-Fa-f]{8}\s*:\s*;", meaningful)):
+                self.nodes[origin].code += (meaningful,)
         reached, pending = set(), list(self.entries)
         while pending:
             pc = pending.pop()
             if pc in reached or pc not in self.nodes:
                 continue
             reached.add(pc)
-            pending.extend(self.nodes[pc]["next"])
-        intervals = sorted({span for pc in reached for span in self.nodes[pc]["reads"]})
+            pending.extend(self.nodes[pc].next)
+        intervals = sorted({span for pc in reached for span in self.nodes[pc].reads})
         merged = []
         for address, size in intervals:
             if merged and address <= merged[-1][1]:
@@ -151,12 +174,12 @@ class Capture:
             else:
                 merged.append([address, address + size])
         contract = [
-            [pc, sorted(self.nodes[pc]["next"]), self.nodes[pc]["code"]]
+            [pc, sorted(self.nodes[pc].next), self.nodes[pc].code]
             for pc in sorted(reached)
         ]
         # Form a shared CFG once. Entry roots split linear chains, rather than
         # each entry materializing its suffix/reachable closure in Python.
-        successors={pc:sorted(self.nodes[pc]['next'] & reached) for pc in reached}
+        successors={pc:sorted(x for x in self.nodes[pc].next if x in reached) for pc in reached}
         predecessors={pc:[] for pc in reached}
         for pc,targets in successors.items():
             for target in targets:predecessors[target].append(pc)
@@ -175,50 +198,58 @@ class Capture:
             groups.append((first,group))
         blocks=[]
         for first,group in groups:
-            spans=sorted({span for pc in group for span in self.nodes[pc]['reads']})
+            spans=sorted({span for pc in group for span in self.nodes[pc].reads})
             ranges=[]
             for address,size in spans:
                 if ranges and address<=ranges[-1][1]:ranges[-1][1]=max(ranges[-1][1],address+size)
                 else:ranges.append([address,address+size])
-            local=[[pc,self.nodes[pc]['code']] for pc in group]
+            local=[[pc,self.nodes[pc].code] for pc in group]
             blocks.append(dict(address=first,samples=[[a,b-a] for a,b in ranges],
                 successors=sorted({assigned[target] for pc in group for target in successors[pc]
                                    if assigned[target]!=first or target==first}),
-                calls=sorted({target for pc in group for target in self.nodes[pc]['calls']}),
-                continuations=sorted({target for pc in group for target in self.nodes[pc]['continuations']}),
+                calls=sorted({target for pc in group for target in self.nodes[pc].calls}),
+                continuations=sorted({target for pc in group for target in self.nodes[pc].continuations}),
                 implementation=hashlib.sha256(json.dumps(local,separators=(',',':')).encode()).hexdigest()))
         return {
             "owner": self.owner,
             "entries": self.entries,
             "samples": [[first, last - first] for first, last in merged],
-            "calls": sorted({target for pc in reached for target in self.nodes[pc]["calls"]}),
-            "continuations": sorted({target for pc in reached for target in self.nodes[pc]["continuations"]}),
+            "calls": sorted({target for pc in reached for target in self.nodes[pc].calls}),
+            "continuations": sorted({target for pc in reached for target in self.nodes[pc].continuations}),
             "implementation": hashlib.sha256(json.dumps(contract, separators=(",", ":")).encode()).hexdigest(),
             "reachable_instructions": len(reached),
             "gate_policy": GATE_POLICY if self.compiler.guarded_native_calls else None,
             "gate_relocatable": bool(self.compiler.relocatable_code),
             "blocks":blocks,
-            "instructions":[[pc,sorted(self.nodes[pc]['reads']),successors[pc],
-                sorted(self.nodes[pc]['calls']),hashlib.sha256(json.dumps(
-                    self.nodes[pc]['code'],separators=(',',':')).encode()).hexdigest(),
-                sorted(self.nodes[pc]['continuations'])] for pc in sorted(reached)],
+            "instructions":[[pc,sorted(self.nodes[pc].reads),successors[pc],
+                sorted(self.nodes[pc].calls),hashlib.sha256(json.dumps(
+                    self.nodes[pc].code,separators=(',',':')).encode()).hexdigest(),
+                sorted(self.nodes[pc].continuations)] for pc in sorted(reached)],
         }
 
 
-def export_metadata(compiler, output_dir):
+def owner_text(proof):
+    """La preuve d'une fonction, comme export_metadata l'écrit."""
+    return json.dumps(proof, sort_keys=True, separators=(",", ":"))
+
+
+def export_metadata(compiler, output_dir, texts=None):
+    """texts : preuves déjà écrites (owner_text), dans l'ordre des adresses."""
+    if texts is None:
+        texts = [owner_text(compiler.emission_identities[key]) for key in sorted(compiler.emission_identities)]
     data = {
         "format": FORMAT,
         "source_base": compiler.base,
         "source_size": compiler.size,
         "source_sha256": hashlib.sha256(compiler.data).hexdigest(),
-        "owners": [compiler.emission_identities[key] for key in sorted(compiler.emission_identities)],
+        "owners": [],
     }
     path = Path(output_dir) / FILENAME
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(data, sort_keys=True, separators=(",", ":"))
+    before, after = json.dumps(data, sort_keys=True, separators=(",", ":")).split('"owners":[]')
+    text = "".join((before, '"owners":[', ",".join(texts), "]", after))
     if not path.exists() or path.read_text(encoding="utf-8") != text:
         path.write_text(text, encoding="utf-8")
-    return data
 
 
 def registry_from_metadata(metadata, data, prefix):
@@ -502,6 +533,7 @@ def table_source(entries, registry=None, layouts=()):
                "    {" + ",".join("0" for _ in range(fields)) + "}\n};\n"
     text = '''/* Per-entry reachable identities; format phantom-entry-guards-v3. */
 #include "recompiler/sh4_cpu.h"
+#include "recompiler/sh4_guard_memo.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -540,7 +572,9 @@ extern int (*sh4_mmu_walk_hook)(SH4CPU*,uint32_t,uint32_t*) __attribute__((weak)
 #define GUARD_WALK_HOOK 0
 #endif
 #endif
-/* Scratch marks only; successful byte comparisons are NEVER cached. */
+/* Scratch marks only. A successful proof is reused only by the dispatcher
+ * (recompiler/sh4_guard_memo.h), while none of its pages moved or was
+ * written; here every byte is compared, after its page was declared. */
 static GUARD_TLS uint32_t *guard_stack,*guard_seen,guard_epoch;
 static GUARD_TLS uint64_t guard_compared;
 uint64_t phantom_identity_compared_bytes(void){return guard_compared;}
@@ -569,12 +603,13 @@ static void guard_memory_init(GuardMemory *memory,SH4CPU *cpu,uint32_t translate
 }
 static const unsigned char *guard_current(SH4CPU *cpu,GuardMemory *memory,
         const GuardSample *sample,uint32_t cursor,uint32_t *length) {
-    uint32_t physical;
+    uint32_t physical,proof_virtual=0;
     *length=sample->length-cursor;
 #if COMPLETE_GUARDS
     if(memory->virtual_map) {
         uint32_t virtual_address=cpu->pc+(sample->ram+0x8c000000u-memory->translated)+cursor;
         uint32_t page=virtual_address&~1023u,index=(virtual_address>>10)&31u,bit=1u<<index;
+        proof_virtual=virtual_address;
         if(memory->cache_enabled&&(memory->page_valid&bit)&&memory->page_virtual[index]==page) {
             physical=memory->page_physical[index]|(virtual_address&1023u);
             /* A future walker may inspect the shadow. Preserve the raw
@@ -604,6 +639,7 @@ static const unsigned char *guard_current(SH4CPU *cpu,GuardMemory *memory,
     if(physical<0x0c000000u||physical>=0x0d000000u)return NULL;
     uint32_t offset=physical-0x0c000000u;
     if(offset>cpu->ram_size||*length>cpu->ram_size-offset)return NULL;
+    if(sh4_proof_bytes)sh4_proof_bytes(memory->virtual_map,proof_virtual,offset,*length);
     return cpu->ram+offset;
 }
 static int begin_guard_walk(void) {
@@ -618,6 +654,7 @@ static int begin_guard_walk(void) {
 }
 static int complete_guard(SH4CPU *cpu,uint32_t root,GuardMemory *memory) {
     if(!begin_guard_walk())return 0;
+    if(sh4_proof_start)sh4_proof_start();
     uint32_t count=0;guard_stack[count++]=root;guard_seen[root]=guard_epoch;
     while(count) {
         const GuardComponent *component=&guard_components[guard_stack[--count]];

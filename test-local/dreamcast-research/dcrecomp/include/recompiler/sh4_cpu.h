@@ -327,11 +327,17 @@ int sh4_mmu_user_refused(const SH4CPU *cpu, uint32_t address);
 uint32_t sh4_sq_destination(SH4CPU *cpu, uint32_t address);
 void sh4_set_instruction_exceptions(int enabled);
 int sh4_handle_instruction_exception(SH4CPU *cpu);
+/* Instruction impossible au départ d'un appel : le noyau du jeu la reçoit
+ * (Windows CE). Rend 0, sans rien faire, quand il ne peut pas la prendre. */
+int sh4_illegal_instruction(SH4CPU *cpu);
 /* SR.FD: run the guest's lazy-FPU handler before an FPU instruction has any
  * effects. instruction_pc is the live, relocated address of that instruction. */
 void sh4_fpu_disabled(SH4CPU *cpu, uint32_t instruction_pc, int delay_slot);
 void sh4_rts_completed(SH4CPU *cpu);
 void sh4_rte_completed(SH4CPU *cpu);
+/* Le code du jeu vient-il de finir par un RTE (Windows CE) ? Il reprend alors
+ * en cpu->pc, pas à son PR. avant : sh4_rte_count lu avant ce code. */
+int sh4_ended_by_rte(const SH4CPU *cpu, uint32_t avant);
 
 /* ========== Interrupt delivery ==========
  *
@@ -372,6 +378,9 @@ extern void (*sh4_on_exception)(SH4CPU *cpu);
 /* Stack pointer loads (not adjustments) in code translated with --sp-loads.
  * Interrupts leave it as they found it. */
 extern uint32_t sh4_sp_loads;
+/* Ce saut finit un changement de tâche : le code traduit rend la main au lieu
+ * de sauter (sh4_jump_to_task ; définie avec la table de répartition). */
+int sh4_jump_switches(SH4CPU *cpu);
 /* VRAM through its 32-bit area (0x05000000, where framebuffers and the
  * region array live): the two 4MB banks alternate every 32-bit word in the
  * 64-bit view that the texture area and cpu->vram use, bit 22 picking the
@@ -466,6 +475,21 @@ static inline uint32_t sh4_ftrc_s(float f) {
     if (f != f || f <= -2147483648.0f) return 0x80000000u;
     if (f >= 2147483648.0f) return 0x7FFFFFFFu;
     return (uint32_t)(int32_t)f;
+}
+
+/* FSRRA FRn : 1 / racine. De 0 elle rend l'infini, comme 1 / 0, et avec
+ * FPSCR.DN un nombre dénormalisé vaut 0. Des jeux calculent la racine par
+ * 1 / FSRRA(x) : il faut l'infini pour retrouver racine(0) = 0. Rendre 0 ici
+ * donnait une vitesse infinie à tout véhicule arrêté de Vigilante 8 (0x8C0A4740),
+ * puis une caméra hors de tout, et un écran noir dès le début de la partie. */
+static inline float sh4_fsrra(const SH4CPU *cpu, float x) {
+    uint32_t bits;
+    __builtin_memcpy(&bits, &x, 4);
+    if ((cpu->fpscr & FPSCR_DN) && !(bits & 0x7F800000u)) {
+        bits &= 0x80000000u;
+        __builtin_memcpy(&x, &bits, 4);
+    }
+    return 1.0f / __builtin_sqrtf(x);
 }
 
 #endif /* SH4_CPU_H */

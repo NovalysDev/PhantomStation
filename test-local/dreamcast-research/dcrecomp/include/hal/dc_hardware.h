@@ -123,11 +123,12 @@ typedef struct {
 #define SB_C2DSTAT      0x005F6800
 #define SB_C2DLEN       0x005F6804
 #define SB_C2DST        0x005F6808
-#define SB_SDSTAG       0x005F6810
-#define SB_SDSTAR       0x005F6814
-#define SB_SDLEN        0x005F6818
-#define SB_SDDIR        0x005F681C
+#define SB_SDSTAW       0x005F6810  /* Sort-DMA : table des premiers maillons */
+#define SB_SDBAAW       0x005F6814  /* base ajoutée aux maillons */
+#define SB_SDWLT        0x005F6818  /* table en mots de 16 (0) ou 32 bits (1) */
+#define SB_SDLAS        0x005F681C  /* maillons comptés en octets (0) ou par 32 (1) */
 #define SB_SDST         0x005F6820
+#define SB_SDDIV        0x005F6860  /* divisions de la table déjà prises */
 #define SB_ISTNRM       0x005F6900  /* Normal interrupt status */
 #define SB_ISTEXT       0x005F6904  /* External interrupt status */
 #define SB_ISTERR       0x005F6908  /* Error interrupt status */
@@ -152,7 +153,7 @@ typedef struct {
 #define SB_PDEN         0x005F7C14  /* PVR DMA enable */
 #define SB_PDST         0x005F7C18  /* PVR DMA start trigger */
 
-/* Sort-DMA registers already defined above: SB_SDSTAG..SB_SDST */
+/* Sort-DMA registers already defined above: SB_SDSTAW..SB_SDST */
 
 /* ========== Hardware Init/Access Functions ========== */
 
@@ -221,6 +222,8 @@ void dc_maple_set_connected(DCHardware *hw, int port, bool connected);
 
 /* Sofdec/YUV movie detection: true while complete TA pictures keep arriving. */
 int dc_video_movie_active(void);
+/* Le jeu a lancé un dessin depuis moins de 100 ms. */
+int dc_jeu_dessine(void);
 unsigned dc_video_movie_frames(void);
 void dc_video_movie_size(int *width, int *height);
 

@@ -34,7 +34,8 @@ def fixture(name):
 def write_sources(folder,body,post=None,pre=None,*,name='native'):
     default_pre,_,default_post=fixture('lifetime')
     source=folder/(name+'.c')
-    source.write_text(THREADS.read_text(encoding='utf-8')+'\n'+
+    rte='uint32_t sh4_rte_count;\nint sh4_ended_by_rte(const SH4CPU *cpu,uint32_t avant){(void)cpu;(void)avant;return 0;}\n'
+    source.write_text(THREADS.read_text(encoding='utf-8')+'\n'+rte+
         (default_pre if pre is None else pre)+body+(default_post if post is None else post),encoding='utf-8')
     return source
 

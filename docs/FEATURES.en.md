@@ -2,7 +2,7 @@
 
 [Français](FEATURES.fr.md) · [Installation and test releases](../README.md) · [Contributing](../CONTRIBUTING.md)
 
-This guide describes the source as of **4 December 2026**. PhantomStation brings several recompilation engines and ports into one French/English Windows interface: **PlayStation, PlayStation 2, NES, Super Nintendo, Nintendo 64 and Dreamcast**. You supply your own game images.
+This guide describes the source as of **13 December 2026**. PhantomStation brings several recompilation engines and ports into one French/English Windows interface: **PlayStation, PlayStation 2, NES, Super Nintendo, Nintendo 64 and Dreamcast**. You supply your own game images.
 
 The project remains experimental. A successful build, boot screen or short play session does not establish that a game can be completed. Features depend on the engine, game and revision. **An existing game EXE keeps its engine features and shortcuts until rebuilt**; updating the library does not rebuild every game.
 
@@ -73,7 +73,7 @@ PS1 uses a separate **SDL3** inventory, matching its engine rather than the SDL2
 
 The original startup sounds are **enabled by default**. The Settings checkbox disables or enables playback while retaining the files. Older standalone executables keep their embedded sound. Audio assets retain their separate provenance and licensing terms.
 
-This update concerns the source; the v1.0.10 portable ZIP is an older package. [Validation status and known blockers](VALIDATION-2026-12-04.md).
+These features are included in version 1.0.11. [Validation status and known blockers](VALIDATION-2026-12-04.md).
 
 ## PlayStation (PS1)
 
@@ -290,6 +290,10 @@ Dreamcast creation uses an experimental SH-4 path. The launcher selects render s
 A diagnostic screenshot produces `capture-NNN.ppm`; it is not video recording. Selected code files are prepared with the package; having a menu does not establish that every code works. Do not assume PS1/PS2 F1–F9 shortcuts apply here.
 
 ## Learning, reporting and updates
+
+### People online
+
+The top right of the window shows how many people have PhantomStation open, and how many installations have been counted. The program sends only a random number, about every 45 seconds while it is open: no name, no PC information, no game list. Untick **Settings → Count me among the people online** to send nothing; the number stays visible. Nothing is shown when the counter does not answer. The server file is [serveur/phantomstation-en-ligne.php](../serveur/phantomstation-en-ligne.php).
 
 ### What sessions can learn
 

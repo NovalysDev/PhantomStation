@@ -35,7 +35,9 @@ static int pixel_case(const char *name,int format,int alpha,int src,int dst,
     pvr2_ta_reset();feed=(uint32_t)presorted;
     uint16_t texel=format==1?0xffff:0x8fff;
     for(int i=0;i<64;i++){vram[2*i]=(uint8_t)texel;vram[2*i+1]=(uint8_t)(texel>>8);}
-    uint32_t h[8]={0x8200000au|(shadow?0x80u:0),6u<<29,
+    /* Pre-sorted lists obey each polygon's own Z write bit (13/12/2026), so the
+     * presorted witness disables it: submission order alone must decide. */
+    uint32_t h[8]={0x8200000au|(shadow?0x80u:0),6u<<29|(presorted?1u<<26:0),
                    (uint32_t)src<<29|(uint32_t)dst<<26|1u<<20|3u<<6,(uint32_t)format<<27};
     pvr2_ta_write(h);
     /* Same material, two separate overlapping strips, deliberately near first.
@@ -61,7 +63,8 @@ int main(void) {
     failed+=pixel_case("texture-alpha-unchanged",2,255,4,5,0,0,0,64,0,136);
     failed+=pixel_case("additive-unchanged",1,255,1,1,0,0,0,255,0,255);
     failed+=pixel_case("presorted-unchanged",1,255,4,5,1,0,0,0,0,255);
-    failed+=pixel_case("shadow-unchanged",1,255,4,5,0,1,0,0,0,255);
+    /* Le bit d'ombre ne change pas l'ordre : un point opaque cache ce qui est derrière (13/12/2026). */
+    failed+=pixel_case("shadow-opaque-overlap",1,255,4,5,0,1,0,255,0,0);
     failed+=pixel_case("mixed-vertex-alpha-unchanged",1,255,4,5,0,0,1,0,0,255);
     GLboolean mask[4];glColorMask(GL_TRUE,GL_FALSE,GL_TRUE,GL_FALSE);
     failed+=pixel_case("color-mask-restored",1,255,4,5,0,0,0,255,0,0);

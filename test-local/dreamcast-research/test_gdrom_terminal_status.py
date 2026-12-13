@@ -66,6 +66,9 @@ class GdromTerminalStatusTests(unittest.TestCase):
     # Sega Rally 2 (03/12/2026) : la demande d'état du fil de contrôle est
     # achevée par la tâche d'interruption du pilote, pas sur ce fil.
     def test_status_request_is_left_to_driver_interrupt_task(self):self.run_case(10)
+    # Shenmue II (13/12/2026) : une commande envoyée pendant une lecture.
+    def test_command_is_refused_until_previous_result_is_read(self):self.run_case(11)
+    def test_forgotten_result_frees_the_drive_after_three_seconds(self):self.run_case(12)
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

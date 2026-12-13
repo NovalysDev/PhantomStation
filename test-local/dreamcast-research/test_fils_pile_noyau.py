@@ -26,6 +26,7 @@ CLANG = os.environ.get('PHANTOM_DC_CLANG') or (str(bundled) if bundled.is_file()
 FIXTURE = r'''
 #include <string.h>
 uint32_t sh4_rte_count, sh4_rte_pc, sh4_rte_sp;
+int sh4_ended_by_rte(const SH4CPU *cpu, uint32_t avant) { (void)cpu; (void)avant; return 0; }
 void (*sh4_on_exception)(SH4CPU *cpu);
 void (*sh4_native_unwind_hook)(uintptr_t frame);
 static int depth_value, wince = 1;

@@ -96,6 +96,17 @@ static void call(SH4CPU *c,uint32_t pc,uint32_t selector) {
     c->pc=pc; c->r[6]=0; c->r[7]=selector;
     assert(sh4_bios_syscall(c)); assert(c->pr==0x8c123456);
 }
+/* Une commande du lecteur, comme un pilote l'envoie : le résultat de la
+ * précédente est relevé d'abord, sinon le BIOS refuse (une seule place). */
+__attribute__((unused)) static void commande(SH4CPU *c,uint32_t pc) {
+    static uint32_t derniere;
+    uint32_t r4=c->r[4],r5=c->r[5];
+    for(int i=0;derniere && i<3;i++) {
+        c->r[4]=derniere; c->r[5]=0; call(c,BIOS_ENTRY_GDROM2,1);
+        if((int)c->r[0]<=0) break;
+    }
+    c->r[4]=r4; c->r[5]=r5; call(c,pc,0); derniere=c->r[0];
+}
 static void misc(SH4CPU *c,uint32_t selector,uint32_t slot,uint32_t handler,int expected) {
     c->pc=BIOS_ENTRY_GDROM2; c->r[6]=UINT32_MAX; c->r[7]=selector;
     c->r[4]=slot; c->r[5]=handler;
@@ -126,12 +137,12 @@ int main(void) {
     c.r[4]=0x1234; c.r[5]=0; call(&c,BIOS_ENTRY_GDROM2,1); assert(c.r[0]==0);
     /* BC and GD2 share state, not a second drive or a fabricated success. */
     call(&c,BIOS_ENTRY_GDROM2,3);
-    c.r[4]=24; c.r[5]=0; call(&c,BIOS_VEC_GDROM,0); assert(c.r[0]==1);
-    c.r[4]=24; c.r[5]=0; call(&c,BIOS_ENTRY_GDROM2,0); assert(c.r[0]==2);
+    c.r[4]=24; c.r[5]=0; commande(&c,BIOS_VEC_GDROM); assert(c.r[0]==1);
+    c.r[4]=24; c.r[5]=0; commande(&c,BIOS_ENTRY_GDROM2); assert(c.r[0]==2);
     sh4_write32(&c,0x8c003000,45150);
     sh4_write32(&c,0x8c003004,1);
     sh4_write32(&c,0x8c003008,0x8c020000);
-    c.r[4]=17; c.r[5]=0x8c003000; call(&c,BIOS_ENTRY_GDROM2,0);
+    c.r[4]=17; c.r[5]=0x8c003000; commande(&c,BIOS_ENTRY_GDROM2);
     uint32_t id=c.r[0]; assert(id==3 && read_count==1 && dma_completions==1 && learned_bytes==2048);
     for(unsigned i=0;i<2048;i++) assert(ram[0x20000+i]==(uint8_t)(45000+i));
     assert(!read_timing && credits>0);
@@ -175,16 +186,16 @@ int main(void) {
     misc(&c,0,0,0,0);
     call(&c,BIOS_ENTRY_GDROM2,3);
     sh4_write32(&c,0x8c003000,0x0100b076u); /* upper byte ignored, FAD 45174 */
-    c.r[4]=27; c.r[5]=0x8c003000; call(&c,BIOS_ENTRY_GDROM2,0);
+    c.r[4]=27; c.r[5]=0x8c003000; commande(&c,BIOS_ENTRY_GDROM2);
     uint32_t seek=c.r[0]; assert(seek==1);
     c.r[4]=seek;c.r[5]=0x8c003100;call(&c,BIOS_ENTRY_GDROM2,1);assert(c.r[0]==1);
     call(&c,BIOS_ENTRY_GDROM2,1);assert(c.r[0]==2 && sh4_read32(&c,0x8c003108)==0);
     sh4_write32(&c,0x8c003020,1);sh4_write32(&c,0x8c003024,14);sh4_write32(&c,0x8c003028,0x8c003200);
-    c.r[4]=34;c.r[5]=0x8c003020;call(&c,BIOS_ENTRY_GDROM2,0);
+    c.r[4]=34;c.r[5]=0x8c003020;commande(&c,BIOS_ENTRY_GDROM2);
     assert(sh4_read8(&c,0x8c00320b)==0 && sh4_read8(&c,0x8c00320c)==0xb0 && sh4_read8(&c,0x8c00320d)==0x76);
     /* TOC preserves area selection, track numbers, controls and lead-out. */
     sh4_write32(&c,0x8c003040,1);sh4_write32(&c,0x8c003044,0x8c004000);
-    c.r[4]=19;c.r[5]=0x8c003040;call(&c,BIOS_ENTRY_GDROM2,0);
+    c.r[4]=19;c.r[5]=0x8c003040;commande(&c,BIOS_ENTRY_GDROM2);
     assert(sh4_read32(&c,0x8c004000)==UINT32_MAX && sh4_read32(&c,0x8c004004)==UINT32_MAX);
     assert(sh4_read32(&c,0x8c004008)==(0x41000000u|45150u));
     assert(sh4_read32(&c,0x8c00400c)==(0x01000000u|50150u));
@@ -192,7 +203,7 @@ int main(void) {
     assert(sh4_read32(&c,0x8c004000+100*4)==0x01040000u);
     assert(sh4_read32(&c,0x8c004000+101*4)==(0x01000000u|51150u));
     sh4_write32(&c,0x8c003040,0);
-    c.r[4]=19;c.r[5]=0x8c003040;call(&c,BIOS_ENTRY_GDROM2,0);
+    c.r[4]=19;c.r[5]=0x8c003040;commande(&c,BIOS_ENTRY_GDROM2);
     assert(sh4_read32(&c,0x8c004000)==(0x41000000u|150u));
     assert(sh4_read32(&c,0x8c004004)==(0x01000000u|450u));
     assert(sh4_read32(&c,0x8c004008)==UINT32_MAX);
@@ -202,38 +213,42 @@ int main(void) {
     assert(sh4_read8(&c,0x8c003205)==3); /* seek FAD belongs to data track 3 */
     /* CD audio commands use the real track range and wire the AICA input. */
     sh4_write32(&c,0x8c003080,4);sh4_write32(&c,0x8c003084,4);sh4_write32(&c,0x8c003088,2);
-    c.r[4]=20;c.r[5]=0x8c003080;call(&c,BIOS_ENTRY_GDROM2,0);
+    c.r[4]=20;c.r[5]=0x8c003080;commande(&c,BIOS_ENTRY_GDROM2);
     assert(audio_status==0x11 && audio_fad==50150 && audio_repeat==2 && external_provider==pal_cdda_sample);
     c.r[4]=0x8c003180;call(&c,BIOS_ENTRY_GDROM2,4);assert(sh4_read32(&c,0x8c003180)==3);
-    c.r[4]=34;c.r[5]=0x8c003020;call(&c,BIOS_ENTRY_GDROM2,0);
+    c.r[4]=34;c.r[5]=0x8c003020;commande(&c,BIOS_ENTRY_GDROM2);
     assert(sh4_read8(&c,0x8c003201)==0x11 && sh4_read8(&c,0x8c003205)==4 && sh4_read8(&c,0x8c003204)==1);
-    c.r[4]=22;c.r[5]=0;call(&c,BIOS_ENTRY_GDROM2,0);assert(audio_status==0x12);
+    c.r[4]=22;c.r[5]=0;commande(&c,BIOS_ENTRY_GDROM2);assert(audio_status==0x12);
     c.r[4]=0x8c003180;call(&c,BIOS_ENTRY_GDROM2,4);assert(sh4_read32(&c,0x8c003180)==1);
     for(unsigned i=0;i<4;i++)sh4_write32(&c,0x8c0030a0+i*4,0x8c0031a0+i*4);
-    c.r[4]=36;c.r[5]=0x8c0030a0;call(&c,BIOS_ENTRY_GDROM2,0);uint32_t state_id=c.r[0];
+    c.r[4]=36;c.r[5]=0x8c0030a0;commande(&c,BIOS_ENTRY_GDROM2);uint32_t state_id=c.r[0];
     assert(sh4_read32(&c,0x8c0031a0)==0x201 && sh4_read32(&c,0x8c0031a4)==4);
     assert(sh4_read32(&c,0x8c0031a8)==(0x10000000u|50150u) && sh4_read32(&c,0x8c0031ac)==1);
     c.r[4]=state_id;c.r[5]=0x8c003100;call(&c,BIOS_ENTRY_GDROM2,1);assert(c.r[0]==1);
     call(&c,BIOS_ENTRY_GDROM2,1);assert(c.r[0]==2 && sh4_read32(&c,0x8c003108)==10);
-    c.r[4]=23;c.r[5]=0;call(&c,BIOS_ENTRY_GDROM2,0);assert(audio_status==0x11);
-    c.r[4]=33;call(&c,BIOS_ENTRY_GDROM2,0);assert(audio_status==0x15);
+    c.r[4]=23;c.r[5]=0;commande(&c,BIOS_ENTRY_GDROM2);assert(audio_status==0x11);
+    c.r[4]=33;commande(&c,BIOS_ENTRY_GDROM2);assert(audio_status==0x15);
     /* Sector playback routes the FAD range rather than treating it as track numbers. */
     sh4_write32(&c,0x8c003080,50160);sh4_write32(&c,0x8c003084,50170);sh4_write32(&c,0x8c003088,0);
-    c.r[4]=21;c.r[5]=0x8c003080;call(&c,BIOS_ENTRY_GDROM2,0);
+    c.r[4]=21;c.r[5]=0x8c003080;commande(&c,BIOS_ENTRY_GDROM2);
     assert(audio_status==0x11 && audio_fad==50160 && !audio_repeat);
-    /* Independent requests complete even when two tasks alternate polls. */
-    c.r[4]=27;c.r[5]=0x8c003000;call(&c,BIOS_ENTRY_GDROM2,0);uint32_t first=c.r[0];
-    c.r[4]=27;c.r[5]=0x8c003000;call(&c,BIOS_ENTRY_GDROM2,0);uint32_t second=c.r[0];
+    /* Two tasks share the drive: the second command is refused until the
+     * first result has been read, and the first is never lost. */
+    c.r[4]=27;c.r[5]=0x8c003000;commande(&c,BIOS_ENTRY_GDROM2);uint32_t first=c.r[0];
+    c.r[4]=27;c.r[5]=0x8c003000;call(&c,BIOS_ENTRY_GDROM2,0);assert(first && c.r[0]==0);
     c.r[5]=0;
     c.r[4]=first;call(&c,BIOS_ENTRY_GDROM2,1);assert(c.r[0]==1);
-    c.r[4]=second;call(&c,BIOS_ENTRY_GDROM2,1);assert(c.r[0]==1);
-    c.r[4]=first;call(&c,BIOS_ENTRY_GDROM2,1);assert(c.r[0]==2);
-    c.r[4]=second;call(&c,BIOS_ENTRY_GDROM2,1);assert(c.r[0]==2);
+    c.r[4]=27;c.r[5]=0x8c003000;call(&c,BIOS_ENTRY_GDROM2,0);assert(c.r[0]==0);
+    c.r[4]=first;c.r[5]=0;call(&c,BIOS_ENTRY_GDROM2,1);assert(c.r[0]==2);
+    c.r[4]=27;c.r[5]=0x8c003000;commande(&c,BIOS_ENTRY_GDROM2);uint32_t second=c.r[0];
+    assert(second==first+1);c.r[4]=second;c.r[5]=0;
+    call(&c,BIOS_ENTRY_GDROM2,1);assert(c.r[0]==1);
+    call(&c,BIOS_ENTRY_GDROM2,1);assert(c.r[0]==2);
     /* Failed reads retain an ID but report a real medium error, no bytes. */
     fail_sector=1;
     sh4_write32(&c,0x8c003000,45166);sh4_write32(&c,0x8c003004,1);sh4_write32(&c,0x8c003008,0x8c020000);
     unsigned before_dma=dma_completions,before_learn=learned_bytes;
-    c.r[4]=17;c.r[5]=0x8c003000;call(&c,BIOS_ENTRY_GDROM2,0);uint32_t failed=c.r[0];
+    c.r[4]=17;c.r[5]=0x8c003000;commande(&c,BIOS_ENTRY_GDROM2);uint32_t failed=c.r[0];
     c.r[4]=failed;c.r[5]=0x8c003100;call(&c,BIOS_ENTRY_GDROM2,1);assert(c.r[0]==1);
     call(&c,BIOS_ENTRY_GDROM2,1);assert(c.r[0]==UINT32_MAX);
     assert(sh4_read32(&c,0x8c003100)==3 && sh4_read32(&c,0x8c003104)==0x11 && sh4_read32(&c,0x8c003108)==0);

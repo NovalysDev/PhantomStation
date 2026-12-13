@@ -29,7 +29,8 @@ from phantom_compiler_game import GameInCompiler
 from phantom_ui import ctk, button, panel, HeroBanner, tr, load_language, set_language, BG, SURFACE, CARD, BORDER, TEXT, MUTED, ACCENT, ACCENT_HOVER
 from phantom_window_icon import set_process_identity, set_window_icon
 from phantom_report_ui import open_report_dialog
-from phantom_update_ui import start_update_check
+from phantom_update_ui import start_online_counter, start_update_check
+import phantom_updates
 from phantom_ps2 import build_ps2, package_ps2, cleanup_ps2_build, ENGINE as PS2_ENGINE
 from rapport_erreur import report_text, launch_report_text, save_report
 from emballer import package_game, _cue_files
@@ -644,6 +645,7 @@ class App:
 
         self.hero = HeroBanner(root)
         self.hero.pack(fill='x')
+        self.refresh_online = lambda: None   # remplacé quand le compteur démarre
         shell = ctk.CTkFrame(root, fg_color=BG, corner_radius=0)
         shell.pack(fill='both', expand=True, padx=18, pady=(14, 16))
         sidebar = panel(shell, width=190)
@@ -675,7 +677,7 @@ class App:
         self.library = LibraryView(self.content, lambda: self.output_dir, play_game=self.open_compiled_game,
                                    operation_active=lambda: self.moving_games)
         guide = ctk.CTkFrame(self.content, fg_color='transparent')
-        settings = ctk.CTkFrame(self.content, fg_color='transparent')
+        settings = ctk.CTkScrollableFrame(self.content, fg_color='transparent')   # plus haute que la fenêtre
         self.pages.update(creation=creation, library=self.library, guide=guide, settings=settings)
 
         ctk.CTkLabel(settings, text=tr('TON ESPACE'), text_color='#6ddbe9', font=('Segoe UI', 10, 'bold'), anchor='w').pack(fill='x')
@@ -721,6 +723,15 @@ class App:
         import phantom_controllers
         button(controllers_body, 'Controllers and ports…' if load_language() == 'en' else 'Manettes et ports…',
                lambda: phantom_controllers.show_settings(self.root), width=240).pack(anchor='w')
+
+        online_panel = panel(settings); online_panel.pack(fill='x', pady=(14, 0))
+        online_body = ctk.CTkFrame(online_panel, fg_color='transparent'); online_body.pack(fill='x', padx=18, pady=14)
+        ctk.CTkLabel(online_body, text=tr('Personnes en ligne'), text_color=TEXT, font=('Segoe UI', 16, 'bold'), anchor='w').pack(fill='x')
+        self.online_counted = tk.BooleanVar(value=phantom_updates.online_counted())
+        ctk.CTkCheckBox(online_body, text=tr('Me compter parmi les personnes en ligne'), variable=self.online_counted,
+            command=self.toggle_online_counted, text_color=TEXT, font=('Segoe UI', 12), fg_color=ACCENT).pack(anchor='w', pady=(8, 6))
+        ctk.CTkLabel(online_body, text=tr('PhantomStation envoie seulement un numéro tiré au hasard, sans nom ni information sur ton PC. Décoché, rien n’est envoyé et tu vois quand même le nombre.'),
+            text_color=MUTED, font=('Segoe UI', 11), anchor='w', justify='left', wraplength=650).pack(fill='x')
 
         title = ctk.CTkFrame(creation, fg_color='transparent')
         title.pack(fill='x', pady=(0, 10))
@@ -1015,6 +1026,16 @@ The selected interface language does not translate the game itself: the game lan
         self.startup_sound_info.set((tr('Son personnel : ') + selected.name) if selected else
             tr('Son d’origine de la console.') if startup_audio.default_path(self.sound_console.get()) else
             tr('Son de démarrage indisponible pour cette console.'))
+
+    def toggle_online_counted(self):
+        """Refuser retire d'abord cette personne du compteur, puis oublie son numéro."""
+        counted = self.online_counted.get()
+        def apply():
+            if not counted: phantom_updates.online_count(leaving=True, timeout=3)
+            try: phantom_updates.set_online_counted(counted)
+            except OSError as exc: self.events.put(('log', 'Choix non enregistré : ' + str(exc) + '\n'))
+            self.refresh_online()
+        threading.Thread(target=apply, daemon=True).start()
 
     def toggle_startup_sound(self):
         if self.busy:
@@ -2145,6 +2166,7 @@ if __name__ == '__main__':
     elif accept_responsible_use(app):
         compiler = App(app)
         app.after(1200, lambda: start_update_check(app, compiler))
+        compiler.refresh_online = start_online_counter(app, compiler.hero.show_online)
     else:
         app.destroy()
         sys.exit(0)

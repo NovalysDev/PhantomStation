@@ -123,13 +123,21 @@ class Source(unittest.TestCase):
         ancien = re.compile(r"\(cpu->mmucr & 1u\) && !\(cpu->sr & SR_MD\) && addr >= 0x80000000u\) sh4_mmu_abort")
         self.assertIsNone(ancien.search(CPU))
         for taille, acces in ((8, 'READ'), (16, 'READ'), (32, 'READ'), (8, 'WRITE'), (16, 'WRITE'), (32, 'WRITE')):
-            nom = ('uint%d_t sh4_read%d(SH4CPU *cpu, uint32_t addr) {' % (taille, taille) if acces == 'READ'
+            nom = ('static uint32_t sh4_read32_impl(SH4CPU *cpu, uint32_t addr, bool *poll_due) {' if (taille, acces) == (32, 'READ')
+                   else 'uint%d_t sh4_read%d(SH4CPU *cpu, uint32_t addr) {' % (taille, taille) if acces == 'READ'
                    else 'void sh4_write%d(SH4CPU *cpu, uint32_t addr, uint%d_t val) {' % (taille, taille))
             with self.subTest(fonction=nom):
                 corps = fonction(nom)
-                premiere = corps.split('\n')[1].strip()
+                lignes = [ligne.strip() for ligne in corps.split('\n')[1:]]
+                # Le raccourci de traduction peut passer devant : il ne répond
+                # que sous 0x80000000, où la règle ne refuse jamais rien.
+                if re.fullmatch(r'MMU_CACHE_%s\(uint%d_t\)' % (acces, taille), lignes[0]): lignes.pop(0)
+                premiere = lignes[0]
                 self.assertEqual(premiere, 'if (sh4_mmu_user_refused(cpu, addr)) sh4_mmu_abort(cpu, addr, '
                                            'SH4_MMU_%s, SH4_MMU_BAD_ADDRESS);' % acces)
+        raccourci = fonction('static inline __attribute__((always_inline)) uint8_t *mmu_cache_ram(')
+        self.assertEqual(raccourci.split('\n')[1].strip(),
+                         'if (!(cpu->mmucr & 1u) || addr >= 0x80000000u || (addr & (size - 1u))) return NULL;')
         envoi = fonction('void sh4_sq_prefetch(SH4CPU *cpu, uint32_t addr) {')
         self.assertIn('uint32_t dest = sh4_sq_destination(cpu, addr);', envoi)
         self.assertNotIn('>> 2) & 7', envoi)

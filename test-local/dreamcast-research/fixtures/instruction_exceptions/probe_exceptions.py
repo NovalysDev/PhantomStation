@@ -34,12 +34,21 @@ static uint64_t p4_now_ns(void){return 0;}
 body=r'''
 enum { VECTOR=0x8c001100u,SERVICE1=0x8c001200u,SERVICE2=0x8c001300u,
        RETURN_PC=0x8c001400u,NEST_RETURN=0x8c001500u,
-       API1=0xfffffd1fu,API2=0xfffffd21u,API_RETURN=0xfffffd01u };
+       VIDE=0xac004000u,API1=0xfffffd1fu,API2=0xfffffd21u,API_RETURN=0xfffffd01u };
 static struct {uint32_t ret,sp,sr;} frames[8];
 static int depth,mode,events,services;
 static void check(int truth,int line){if(!truth){fprintf(stderr,"check failed %d mode %d\n",line,mode);exit(2);}}
 #define CHECK(x) check(!!(x),__LINE__)
 static void guest_vector(SH4CPU *cpu){
+    if(mode>=20){
+        /* Instruction impossible : TEA et PTEH gardent leur valeur. */
+        CHECK(cpu->pc==VECTOR && cpu->expevt==0x180 && cpu->spc==VIDE && cpu->sgr==cpu->r[15]);
+        CHECK(cpu->tea==0x0dead000u && cpu->pteh==0x12340037u);
+        CHECK((cpu->sr&(SR_MD|SR_BL|SR_RB))==(SR_MD|SR_BL|SR_RB));++events;
+        if(mode==20)cpu->r_bank[0]=13;             /* le noyau reprend après l'appel */
+        cpu->spc=mode==20?cpu->pr:mode==21?SERVICE1:VIDE;
+        goto rte;
+    }
     CHECK(cpu->pc==VECTOR && cpu->expevt==0xe0);
     CHECK(cpu->spc==cpu->tea && (cpu->sr&(SR_MD|SR_BL|SR_RB))==(SR_MD|SR_BL|SR_RB));
     CHECK(cpu->pteh==(cpu->tea&0xfffffc00u|0x37u));
@@ -57,11 +66,13 @@ static void guest_vector(SH4CPU *cpu){
         cpu->spc=frames[depth].ret;cpu->pr=frames[depth].ret;
         cpu->r[15]=frames[depth].sp;cpu->ssr=frames[depth].sr;
     }else CHECK(0);
+rte:;
     $RTE
 }
 void sh4_call_indirect(SH4CPU *cpu){
     if(sh4_handle_instruction_exception(cpu))return;
     if(cpu->pc==VECTOR){guest_vector(cpu);return;}
+    if(cpu->pc==VIDE){CHECK(sh4_illegal_instruction(cpu));return;}
     if(cpu->pc==SERVICE1){
         ++services;
         if(mode==8)return;
@@ -92,8 +103,24 @@ int main(int argc,char **argv){
     sh4_set_instruction_exceptions(1);
     if(mode==7)cpu.sr|=SR_BL;
     if(mode==9){cpu.pc=RETURN_PC;SH4CPU before=cpu;CHECK(!sh4_handle_instruction_exception(&cpu));CHECK(!memcmp(&cpu,&before,sizeof(cpu)));puts("{\"even_unchanged\":true}");return 0;}
+    if(mode>=20){cpu.pc=VIDE;cpu.tea=0x0dead000u;}
+    if(mode>=23){
+        /* Pas de noyau prêt à la prendre : refusée, rien ne change. */
+        if(mode==23)cpu.sr|=SR_BL;
+        if(mode==24)cpu.vbr=0;
+        if(mode==25)g_irq_depth=1;
+        if(mode==26)sh4_set_instruction_exceptions(0);
+        SH4CPU before=cpu;
+        CHECK(!sh4_illegal_instruction(&cpu));CHECK(!memcmp(&cpu,&before,sizeof(cpu)));
+        puts("{\"refused_identical\":true}");return 0;
+    }
     uint32_t original_sr=cpu.sr;
     sh4_call_indirect(&cpu);
+    if(mode>=20){
+        CHECK(cpu.pc==RETURN_PC && cpu.pr==RETURN_PC && cpu.r[15]==0x8c0ffe00u && cpu.sr==original_sr && cpu.r[0]==13u);
+        CHECK(events==1 && services==(mode==21) && !g_irq_by_vector);
+        puts("{\"illegal\":true}");return 0;
+    }
     CHECK(cpu.pc==RETURN_PC && cpu.pr==RETURN_PC && cpu.r[15]==0x8c0ffe00u);
     CHECK(cpu.sr==original_sr && cpu.r[4]==6 && cpu.r[5]==7);
     CHECK(cpu.r[0]==(mode==2?43u:13u));CHECK(depth==0 && !g_irq_by_vector && !g_irq_depth);
@@ -105,7 +132,9 @@ int main(int argc,char **argv){
 source=OUT/'native.c'
 source.write_text(pre+state+'\n'+function('void sh4_set_accurate_p4(')+'\n'+function('static void swap_banks(')+'\n'+
     function('void sh4_take_exception(')+'\n'+function('void sh4_sr_restored(')+'\n'+
-    function('int sh4_handle_instruction_exception(')+'\n'+body,encoding='utf-8')
+    'static int instruction_exception(SH4CPU *cpu, uint32_t event, int step_only);\n'+
+    function('int sh4_handle_instruction_exception(')+'\n'+function('int sh4_illegal_instruction(')+'\n'+
+    function('static int instruction_exception(SH4CPU *cpu, uint32_t event, int step_only) {')+'\n'+body,encoding='utf-8')
 rows=[]
 for level in ('O0','O1','O2'):
     exe=OUT/('native-'+level+'.exe')
@@ -113,9 +142,9 @@ for level in ('O0','O1','O2'):
         '-I'+str(ROOT/'dcrecomp/include'),'-I'+str(LAB/'dcrecomp/include'),str(source),'-o',str(exe)],
         capture_output=True,text=True,timeout=30)
     if built.returncode:raise RuntimeError(built.stderr)
-    for mode in (0,1,2,3,5,6,7,8,9):
+    for mode in (0,1,2,3,5,6,7,8,9,20,21,22,23,24,25,26):
         ran=subprocess.run([str(exe),str(mode)],capture_output=True,text=True,timeout=5)
-        expected=1 if mode in (5,6,7,8) else 0
+        expected=1 if mode in (5,6,7,8,22) else 0
         row={'optimization':level,'mode':mode,'returncode':ran.returncode,'expected':expected,
             'stdout':ran.stdout,'stderr':ran.stderr,'passed':ran.returncode==expected}
         rows.append(row);print(json.dumps(row),flush=True)

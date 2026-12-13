@@ -26,9 +26,11 @@
  * resume point (--setjmp-sites), and a restore that lands on one jumps back
  * there, on the fiber that saved it. */
 #include "recompiler/sh4_cpu.h"
+#include "recompiler/sh4_call_frame.h"
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 void sh4_call_indirect(SH4CPU *cpu);
 int sh4_irq_depth(void);
@@ -38,7 +40,8 @@ void sh4_set_irq_vectors(uint32_t mask);
 int sh4_api_return_pending(void);
 int sh4_wince_threads(void);
 
-#define MAX_THREADS 64
+/* F355 Challenge garde une cinquantaine de tâches en attente pendant la course. */
+#define MAX_THREADS 256
 #define MAX_RESUME 128
 #define SWITCH_DISTANCE 0x200u
 #define FIBER_STACK (256u << 20)
@@ -48,6 +51,7 @@ typedef struct ResumePoint ResumePoint;
 typedef struct {
     void *fiber;
     uint32_t key, start_pc, start_pr;
+    uint32_t start_sp;        /* pile du départ, si un RTE l'a lancée ; sinon 0 */
     int irq_depth, alive;
     uint32_t irq_vectors;     /* exceptions ouvertes par cette tâche (sh4_irq_vectors) */
     uintptr_t parked_at;      /* host frame it waits in, while parked */
@@ -55,6 +59,7 @@ typedef struct {
     ResumePoint *pending;     /* where to jump once woken */
     ResumePoint *restart;     /* expired guest context adopted by this fiber */
     uint32_t park_ret;        /* adresse de retour de l'appel où elle s'est arrêtée */
+    uint32_t temoin;          /* où park_ret est rangée sur sa pile pendant l'attente, ou 0 (mot_de_pile) */
 } GuestThread;
 
 /* A guest setjmp: the guest context it saved (stack pointer, return address)
@@ -67,6 +72,7 @@ struct ResumePoint {
     uint64_t scope;
     int native_expired;
     uint64_t saved;           /* ordre des sauvegardes : la plus récente gagne (resume_point) */
+    Sh4CallFrame *frames;     /* appels en cours au même moment (sh4_call_frame.h) */
 };
 
 static GuestThread g_threads[MAX_THREADS];
@@ -95,7 +101,10 @@ static void native_unwound(uintptr_t frame) {
             g_resume[i].native_expired = 1;
 }
 
-void phantom_threads_enable(void) { g_enabled = 1; sh4_on_exception = note_exception; sh4_native_unwind_hook = native_unwound; }
+static void far_return(Sh4CallFrame *target);
+void phantom_threads_enable(void) {
+    g_enabled = 1; sh4_on_exception = note_exception; sh4_native_unwind_hook = native_unwound; sh4_far_return = far_return;
+}
 
 /* setjmp/longjmp without unwinding, for the Win64 ABI (buffer in rcx): the
  * C library's longjmp unwinds through SEH and clang's __builtin variant lost
@@ -122,6 +131,37 @@ __attribute__((naked, noreturn)) static void phantom_ctx_jump(void *ctx) {
 }
 
 
+/* Retour chez un appelant plus lointain (sh4_return_elsewhere) : reprendre le
+ * répartiteur de cet appel comme si sa fonction venait de revenir. Les
+ * registres qu'il attend sont relus sur la pile native grâce aux tables de
+ * déroulement que Windows exige de toute fonction x64 : rien à sauver à chaque
+ * appel. Si la pile ne se relit pas jusque-là, le retour reste ordinaire. */
+static __attribute__((noinline)) void far_return(Sh4CallFrame *target) {
+    static _Alignas(16) unsigned char ctx[256];
+    static unsigned ratees;
+    uintptr_t but = (uintptr_t)target;
+    CONTEXT cadre, plus_bas;
+    RtlCaptureContext(&cadre);
+    for (int n = 0; n < 100000; n++) {
+        DWORD64 base = 0, etablisseur = 0; void *donnees = NULL;
+        PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(cadre.Rip, &base, NULL);
+        if (!f) break;
+        plus_bas = cadre;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, cadre.Rip, f, &cadre, &donnees, &etablisseur, NULL);
+        if (!cadre.Rip || cadre.Rsp <= plus_bas.Rsp) break;
+        if (cadre.Rsp <= but) continue;
+        if (!n || plus_bas.Rsp > but) break;
+        uint64_t mots[10] = { plus_bas.Rbx, plus_bas.Rbp, plus_bas.Rdi, plus_bas.Rsi, plus_bas.R12, plus_bas.R13,
+                              plus_bas.R14, plus_bas.R15, plus_bas.Rsp, plus_bas.Rip };
+        memcpy(ctx, mots, sizeof mots);
+        memcpy(ctx + 80, &plus_bas.Xmm6, 10 * 16);
+        native_unwound(but);
+        sh4_call_frames = target;
+        phantom_ctx_jump(ctx);
+    }
+    if (ratees++ < 5) fprintf(stderr, "[THREAD] retour lointain vers %08X : pile native illisible, retour ordinaire\n", target->ret);
+}
+
 /* A translated activation with a saved guest context explicitly retires its
  * native continuation before returning or transferring its frame. Guest
  * SP/PC metadata remains available to start a fresh fiber. */
@@ -146,6 +186,7 @@ static void retire_younger_scopes(ResumePoint *target) {
 static void jump_to(ResumePoint *r) {
     retire_younger_scopes(r);
     sh4_set_irq_depth(r->irq_depth);
+    sh4_call_frames = r->frames;
     phantom_ctx_jump(r->ctx);
 }
 
@@ -169,13 +210,30 @@ __attribute__((noinline)) void *phantom_setjmp_slot(SH4CPU *cpu) {
      * came back as a plain return and the loop ran off the end of its task
      * list into address 0. */
     uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+    int libre = r != NULL;
     for (int i = 0; i < MAX_RESUME && !r; i++) {
         ResumePoint *p = &g_resume[i];
-        if (!p->mark || (p->owner == me && p->mark < here) || (g_count && !g_threads[p->owner].alive))
-            r = p;
+        if (!p->mark || (p->owner == me && p->mark < here) || p->owner < 0 || (g_count && !g_threads[p->owner].alive))
+            { r = p; libre = 1; }
     }
+    /* Table pleine : un point que cache un plus récent, de même pile et de
+     * même retour, n'est jamais choisi (resume_point). Le lanceur de tâches de
+     * Sonic Adventure, repris chaque fois sur une fibre neuve, en laissait un
+     * par changement de tâche (13/12/2026). Le plus ancien cède sa place. */
+    for (int i = 0; i < MAX_RESUME && !libre; i++)
+        for (int k = 0; k < MAX_RESUME; k++)
+            if (g_resume[k].sp == g_resume[i].sp && g_resume[k].ret == g_resume[i].ret && g_resume[k].saved > g_resume[i].saved
+                    && (!r || g_resume[i].saved < r->saved)) r = &g_resume[i];
     if (!r) {
         fprintf(stderr, "[FATAL] no free guest resume point (%d live contexts)\n", MAX_RESUME);
+        /* Ce qui remplit la table : mêmes piles et retours réunis. */
+        for (int i = 0; i < MAX_RESUME; i++) {
+            int n = 0, avant = 0;
+            for (int k = 0; k < MAX_RESUME; k++)
+                if (g_resume[k].sp == g_resume[i].sp && g_resume[k].ret == g_resume[i].ret && g_resume[k].owner == g_resume[i].owner) { n++; avant |= k < i; }
+            if (!avant) fprintf(stderr, "[FATAL]   %d x retour %08X pile %08X tache %d (tampon %08X, cadre %p)\n", n, g_resume[i].ret,
+                                g_resume[i].sp, g_resume[i].owner, g_resume[i].buf, (void *)g_resume[i].mark);
+        }
         exit(1);
     }
     { static int on = -1; static unsigned n; static uint64_t since;
@@ -192,7 +250,7 @@ __attribute__((noinline)) void *phantom_setjmp_slot(SH4CPU *cpu) {
     r->owner = g_current ? (int)(g_current - g_threads) : 0;
     r->irq_depth = sh4_irq_depth();
     r->mark = (uintptr_t)__builtin_frame_address(0);
-    r->scope = 0; r->native_expired = 0;
+    r->scope = 0; r->native_expired = 0; r->frames = sh4_call_frames;
     { static uint64_t saves; r->saved = ++saves; }
     return r->ctx;
 }
@@ -239,11 +297,15 @@ static void WINAPI thread_main(void *param) {
     }
     cpu->pc = t->start_pc;
     for (;;) {
-        uint32_t pc = cpu->pc, pr = cpu->pr, sp = cpu->r[15];
+        uint32_t pc = cpu->pc, pr = cpu->pr, sp = cpu->r[15], rte = sh4_rte_count;
         sh4_call_indirect(cpu);
         /* A restored continuation can pop several native callers that no
          * longer exist on this fiber. Follow each guest RTS until it ends. */
         uint32_t ret = cpu->pr;
+        /* Un appel système de Windows CE rend la main au programme par un RTE :
+         * PR garde une adresse du noyau, et y retourner en mode utilisateur
+         * arrêtait Nightmare Creatures II au début de la partie (8C012286). */
+        if (sh4_ended_by_rte(cpu, rte)) ret = cpu->pc;
         if (!ret) break;
         /* A leaf may leave PC/PR/SP unchanged and still return to a different
          * address. Only an unchanged self-return proves no forward progress. */
@@ -258,6 +320,66 @@ static void WINAPI thread_main(void *param) {
     fprintf(stderr, "[THREAD] %08X has nowhere left to run\n", t->start_pc);
     t->alive = 0;
     for (;;) Sleep(1000);
+}
+
+/* Un mot de la pile du jeu, sans effet sur lui ; NULL hors de la mémoire
+ * principale ou avec des adresses virtuelles. */
+static const uint8_t *mot_de_pile(const SH4CPU *cpu, uint32_t adresse) {
+    uint32_t place = (adresse & 0x1FFFFFFFu) - 0x0C000000u;
+    if (!cpu->ram || (cpu->mmucr & 1u) || (adresse & 3u) || cpu->ram_size < 4u || place > cpu->ram_size - 4u) return NULL;
+    return cpu->ram + place;
+}
+static int mot_vaut(const SH4CPU *cpu, uint32_t adresse, uint32_t valeur) {
+    const uint8_t *p = mot_de_pile(cpu, adresse);
+    return p && !memcmp(p, &valeur, 4);
+}
+
+/* La routine qui rend la main empile les registres de la tâche, dont son
+ * adresse de retour, juste sous sp0 : où, ou 0 (contexte rangé ailleurs). */
+static uint32_t temoin_de_pile(const SH4CPU *cpu, uint32_t sp0, uint32_t ret) {
+    for (uint32_t sous = 4; sous <= 0x80u; sous += 4)
+        if (mot_vaut(cpu, sp0 - sous, ret)) return sp0 - sous;
+    return 0;
+}
+
+/* Table pleine : les tâches garées que le jeu ne peut plus reprendre. Leur
+ * contexte, sur leur pile, a été écrasé, ou une autre s'est garée après au même
+ * mot : une tâche finie ou annulée dont la pile a resservi. Sans témoin, rien
+ * ne le prouve et la tâche reste. */
+static void oublier_perimees(const SH4CPU *cpu) {
+    for (int i = 0; i < g_count; i++) {
+        GuestThread *t = &g_threads[i];
+        if (!t->alive || !t->key || !t->temoin || t == g_current) continue;
+        int perimee = mot_de_pile(cpu, t->temoin) && !mot_vaut(cpu, t->temoin, t->park_ret);
+        for (int k = 0; k < g_count && !perimee; k++)
+            perimee = g_threads[k].alive && g_threads[k].key && g_threads[k].temoin == t->temoin && g_threads[k].parked > t->parked;
+        if (perimee) { t->alive = 0; t->key = 0; }
+    }
+}
+
+/* Table pleine : la place d'une tâche morte, libérée, ou -1. Une tâche morte
+ * (remplacée sur sa pile, finie, ou périmée) n'est jamais reprise. F355
+ * Challenge : sa tâche principale en lance d'autres par un simple appel, sur
+ * une autre pile (0x8C020404) ; la fibre du lanceur devient celle de la tâche
+ * et une neuve continue le lanceur. Une tâche finie ou annulée en laissait
+ * donc une de trop : plus de place au début de la course, et le jeu continuait
+ * sur la pile d'une autre tâche (13/12/2026). Seulement quand la table est
+ * pleine : l'ordre des places choisit la tâche reprise, et les jeux qui ne la
+ * remplissent pas gardent le leur. */
+static int place_morte(void) {
+    for (int i = 1; i < g_count; i++) {
+        GuestThread *t = &g_threads[i];
+        if (t->alive || t == g_current) continue;
+        if (t->fiber) DeleteFiber(t->fiber);
+        /* Ses points de reprise ne désignent plus de cadre natif. Le contexte
+         * du jeu reste valable : il peut encore démarrer une fibre neuve. */
+        for (int k = 0; k < MAX_RESUME; k++)
+            if (g_resume[k].mark && g_resume[k].owner == i) { g_resume[k].owner = -1; g_resume[k].native_expired = 1; }
+        if (g_exc_thread == t) g_exc_thread = NULL;
+        memset(t, 0, sizeof *t);
+        return i;
+    }
+    return -1;
 }
 
 static int fibers_ready(SH4CPU *cpu) {
@@ -283,7 +405,12 @@ static void switch_to(GuestThread *next, uint32_t sp0) {
     g_current = next;
     sh4_set_irq_depth(next->irq_depth);
     sh4_set_irq_vectors(next->irq_vectors);
+    /* Les appels en cours sont ceux de la pile native : chaque fibre a les siens. */
+    Sh4CallFrame *frames = sh4_call_frames;
+    sh4_call_frames = NULL;
+    sh4_stack_switches++;
     SwitchToFiber(next->fiber);
+    sh4_call_frames = frames;
     g_current = self;
     self->key = 0; self->parked_at = 0;
     sh4_set_irq_depth(self->irq_depth);
@@ -309,18 +436,47 @@ static int se_reconnait(const GuestThread *t, const SH4CPU *cpu) {
     return t->park_ret && (cpu->pr == t->park_ret || cpu->pc == t->park_ret);
 }
 
+/* Le noyau du jeu relance une tâche depuis son entrée, sur sa pile : celle
+ * qui y attendait ne reprendra jamais. Tony Hawk's Pro Skater 2 arrête et
+ * relance ainsi sa tâche principale (0x8C03C55C, pile 0x8C334B70) à chaque
+ * partie ; l'ancienne, garée 0x30 octets plus bas, était reprise à la place de
+ * la nouvelle, avec ses registres, et le jeu appelait l'adresse 0 (13/12/2026).
+ * Seulement si elle attend sur cette pile : une fibre peut porter la tâche
+ * d'une autre pile, lancée par un simple appel (F355 Challenge). Windows CE a
+ * la même adresse de pile dans plusieurs processus, et sa propre règle. */
+#define PILE_MAX 0x10000u
+static void remplacer_relancee(uint32_t pc, uint32_t sp, uint32_t sp0) {
+    for (int i = 0; i < g_count; i++) {
+        GuestThread *t = &g_threads[i];
+        uint32_t attente = t == g_current ? sp0 : t->key;
+        if (!t->alive || !attente || t->start_sp != sp || t->start_pc != pc) continue;
+        if (attente <= sp && sp - attente < PILE_MAX) { t->alive = 0; t->key = 0; }
+    }
+}
+
+/* Le même nouveau départ, quand l'ancienne attend au sommet de sa pile : même
+ * adresse, même pile, mais ni son adresse de retour ni son PR. Interrompue à
+ * son entrée, elle retrouverait son PR et reprendrait. Tony Hawk's Pro Skater
+ * 2 : l'ancienne continuait au milieu de sa boucle, registres à zéro. */
+static int relancee_ici(const GuestThread *t, const SH4CPU *cpu) {
+    return t->start_sp == cpu->r[15] && t->start_pc == cpu->pc && cpu->pr != t->park_ret && cpu->pc != t->park_ret;
+}
+
 void phantom_stack_switched(SH4CPU *cpu, uint32_t sp0, uint32_t ret, int sp_loaded) {
     /* Retour d'appel système en train de remonter (sh4_cpu.c, g_api) : rien
      * n'a tourné, ce n'est pas un changement de tâche. */
     if (sh4_api_return_pending()) return;
-    uint32_t sp1 = cpu->r[15];
+    /* Où le contexte rétabli continue : RTS part à PR ; un saut, à PC, et PR
+     * est alors ce que la tâche appelante y attend (sh4_jump_to_task). */
+    int saut = sh4_jump_switched; sh4_jump_switched = 0;
+    uint32_t sp1 = cpu->r[15], suite = saut ? cpu->pc : cpu->pr;
     /* How the switch ended. An RTE goes to SPC: a kernel restoring a thread.
      * An RTS that loaded the stack pointer and went somewhere other than the
      * call restored a saved context - longjmp, or a coroutine library built
      * on it, like the server tasks Grandia II runs from its interrupt
      * handler. A stack that was only moved is a function that left it
      * unbalanced; Grandia II has those in code it loads. */
-    int rte = cpu->pc == cpu->spc, restored = sp_loaded && cpu->pr != ret;
+    int rte = !saut && cpu->pc == cpu->spc, restored = saut || (sp_loaded && suite != ret);
     /* PC égal à SPC ne prouve pas non plus qu'un RTE vient d'avoir lieu :
      * l'interpréteur de scénario de Grandia II (cadre de 0x20C octets sur la
      * pile 0x8C00F300) rappelait la fonction où la dernière interruption avait
@@ -331,7 +487,7 @@ void phantom_stack_switched(SH4CPU *cpu, uint32_t sp0, uint32_t ret, int sp_load
       if (sh4_rte_count && rte)
           rte = sh4_rte_count != vus && sh4_rte_pc == cpu->pc && sh4_rte_sp == sp1;
       vus = sh4_rte_count; }
-    ResumePoint *point = restored ? resume_point(sp1, cpu->pr) : NULL;
+    ResumePoint *point = restored ? resume_point(sp1, suite) : NULL;
     /* PC equal to SPC does not prove an RTE: an interrupt taken at the very
      * call leaves SPC on the same address, and House of the Dead 2's
      * scheduler then lost the longjmp that ends each frame, at a different
@@ -347,6 +503,7 @@ void phantom_stack_switched(SH4CPU *cpu, uint32_t sp0, uint32_t ret, int sp_load
           fprintf(stderr, "\n");
       } }
     ResumePoint *found = point;
+    if (found) sh4_stack_switches++;   /* contexte restauré : pas un simple retour */
     if (point && point->native_expired) point = NULL;
     if (point) {
         /* Its fiber has to still be inside the frame that saved it. */
@@ -421,7 +578,8 @@ void phantom_stack_switched(SH4CPU *cpu, uint32_t sp0, uint32_t ret, int sp_load
          * attendait) : reprise à la place, l'ancienne repartait au milieu de sa
          * boucle avec les registres d'une tâche neuve et sautait n'importe où. */
         int sur_sa_pile = sur_la_pile(t, sp1, slack);
-        if (sur_sa_pile && restored && !rte && t->park_ret && cpu->pr != t->park_ret) { remplacee = t; continue; }
+        if (sur_sa_pile && restored && !rte && t->park_ret && suite != t->park_ret) { remplacee = t; continue; }
+        if (sur_sa_pile && rte && !sh4_wince_threads() && relancee_ici(t, cpu)) continue;
         if (sur_sa_pile && reconnue && !se_reconnait(t, cpu)) continue;
         if (sur_sa_pile && next && plus_recente) {
             GuestThread *morte = t->parked > next->parked ? next : t;
@@ -435,7 +593,7 @@ void phantom_stack_switched(SH4CPU *cpu, uint32_t sp0, uint32_t ret, int sp_load
       if (trace < 0) { const char *e = getenv("PHANTOM_DC_THREAD_TRACE"); trace = e ? atoi(e) > 1 ? atoi(e) : 200 : 0; }
       if (n++ < trace)
           fprintf(stderr, "[THREAD] switch sp %08X -> %08X pc=%08X spc=%08X pr=%08X ret=%08X %s to %d%s\n", sp0, sp1,
-                  cpu->pc, cpu->spc, cpu->pr, ret, rte ? "rte" : restored ? "context" : "rts",
+                  cpu->pc, cpu->spc, cpu->pr, ret, rte ? "rte" : saut ? "saut" : restored ? "context" : "rts",
                   next ? (int)(next - g_threads) : -1, point ? " (setjmp)" : ""); }
     /* Nobody parked there: a thread running for the first time, from where
      * the RTE or the restored context goes. Anything else (a stack reset)
@@ -443,29 +601,39 @@ void phantom_stack_switched(SH4CPU *cpu, uint32_t sp0, uint32_t ret, int sp_load
     if (!next && !rte && !restored) return;
     if (!fibers_ready(cpu)) return;
     if (!next) {
-        if (g_count >= MAX_THREADS) return;
-        next = &g_threads[g_count];
-        next->start_pc = rte ? cpu->pc : cpu->pr; next->start_pr = cpu->pr;
+        /* L'ancienne tâche de cette pile ne reprendra jamais : sa pile sert au nouveau départ. */
+        if (remplacee) { remplacee->alive = 0; remplacee->key = 0; }
+        int place = g_count;
+        if (place >= MAX_THREADS) { oublier_perimees(cpu); place = place_morte(); }
+        if (place < 0) {
+            /* Sans place, l'appelant continue avec la pile d'un autre : le jeu déraille plus loin. */
+            static int plein;
+            if (!plein++) fprintf(stderr, "[THREAD] table pleine (%d taches) ; depart en %08X perdu\n", MAX_THREADS, cpu->pr);
+            return;
+        }
+        next = &g_threads[place];
+        next->start_pc = rte ? cpu->pc : suite; next->start_pr = cpu->pr;
         next->restart = restored ? found : NULL;
+        if (next->restart) next->restart->frames = NULL;   /* repris au pied d'une fibre neuve */
         next->fiber = CreateFiberEx(0x10000, FIBER_STACK, 0, thread_main, next);
         if (!next->fiber) return;
+        if (rte && !sh4_wince_threads()) remplacer_relancee(next->start_pc, sp1, sp0);
+        next->start_sp = rte ? sp1 : 0;
         /* An RTE ends the exception; a restored context stays at the
          * interrupt level it was restored from. */
         next->alive = 1; next->irq_depth = rte ? 0 : sh4_irq_depth(); next->key = 0; next->park_ret = 0;
         next->irq_vectors = rte ? 0 : sh4_irq_vectors();
-        g_count++;
-        /* L'ancienne tâche de cette pile ne reprendra jamais : sa pile sert au nouveau départ. */
-        if (remplacee) { remplacee->alive = 0; remplacee->key = 0; }
+        if (place == g_count) g_count++;
         static int announced;
         /* Relevé (PHANTOM_DC_THREAD_TRACE) : toutes les tâches, pas seulement les 16 premières. */
         if (announced++ < 16 || (getenv("PHANTOM_DC_THREAD_TRACE") && announced < 64)) {
-            fprintf(stderr, "[THREAD] new thread %d entry %08X stack %08X\n", g_count - 1, next->start_pc, sp1);
+            fprintf(stderr, "[THREAD] new thread %d entry %08X stack %08X\n", place, next->start_pc, sp1);
             /* Relevé : d'où l'on vient et où attendent les autres tâches. */
             if (getenv("PHANTOM_DC_THREAD_TRACE")) {
                 fprintf(stderr, "[THREAD]   depuis la tache %d (pile %08X, %s, pc %08X pr %08X) ; en attente :",
                         g_current ? (int)(g_current - g_threads) : -1, sp0, rte ? "rte" : "contexte", cpu->pc, cpu->pr);
-                for (int i = 0; i < g_count - 1; i++)
-                    if (g_threads[i].alive && g_threads[i].key) fprintf(stderr, " %d@%08X", i, g_threads[i].key);
+                for (int i = 0; i < g_count; i++)
+                    if (i != place && g_threads[i].alive && g_threads[i].key) fprintf(stderr, " %d@%08X", i, g_threads[i].key);
                 fprintf(stderr, "\n[THREAD]   derniere exception : tache %d pile %08X ; SGR %08X SPC %08X SSR %08X\n",
                         g_exc_thread ? (int)(g_exc_thread - g_threads) : -1, g_exc_sgr, cpu->sgr, cpu->spc, cpu->ssr);
                 /* Les derniers appels avant ce départ : d'où vient le contexte. */
@@ -475,6 +643,9 @@ void phantom_stack_switched(SH4CPU *cpu, uint32_t sp0, uint32_t ret, int sp_load
         }
     }
     next->pending = point;
-    if (g_current) g_current->park_ret = ret;   /* elle reprendra en revenant à ret */
+    if (g_current) {
+        g_current->park_ret = ret;   /* elle reprendra en revenant à ret */
+        g_current->temoin = restored && !rte ? temoin_de_pile(cpu, sp0, ret) : 0;
+    }
     switch_to(next, sp0);
 }

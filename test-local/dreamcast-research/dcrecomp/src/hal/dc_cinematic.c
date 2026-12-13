@@ -49,6 +49,10 @@ void dc_cinematic_update(DCHardware *hw) {
 }
 
 uint16_t dc_cinematic_buttons(void) {
+    /* Atelier : PHANTOM_DC_SANS_PASSER=1 laisse le jeu gérer START seul. */
+    static int sans = -1;
+    if (sans < 0) sans = getenv("PHANTOM_DC_SANS_PASSER") != NULL;
+    if (sans) return 0;
     return movie_running && start_until && platform_get_ticks_us() < start_until
         ? CONT_START : 0;
 }

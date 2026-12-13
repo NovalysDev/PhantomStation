@@ -2,6 +2,9 @@
 #include <stddef.h>
 #include <string.h>
 
+/* sh4_cpu.c : les traductions gardees viennent de l'ancien UTLB. */
+void sh4_mmu_cache_flush(void);
+
 /* Deliberately private to a matching build. A complete file format must also
  * identify the game, generated code and versions of every device section. */
 typedef struct {
@@ -95,6 +98,7 @@ int sh4_checkpoint_restore(SH4CPU *cpu, const void *buffer, size_t size) {
     uint8_t *ram=cpu->ram, *vram=cpu->vram, *aica=cpu->aica_ram;
     copy_registers(cpu, &wire);
     cpu->ram=ram; cpu->vram=vram; cpu->aica_ram=aica;
+    sh4_mmu_cache_flush();
     memcpy(ram, bytes+p, cpu->ram_size); p += cpu->ram_size;
     memcpy(vram, bytes+p, DC_VRAM_SIZE); p += DC_VRAM_SIZE;
     memcpy(aica, bytes+p, DC_AICA_SIZE);

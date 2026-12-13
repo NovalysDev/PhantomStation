@@ -94,6 +94,22 @@ class FonctionsGeantes(unittest.TestCase):
 
 
 class DelaiDepasse(unittest.TestCase):
+    def test_longue_suite_d_acces(self):
+        """Vigilante 8 (12/12/2026) : une zone de données lue comme du code,
+        3310 lectures à la suite, occupait clang -O1 vingt minutes."""
+        R = sr.SH4Recompiler
+        lecture = '    cpu->spc = sh4_read32(cpu, cpu->r[7]); cpu->r[7] += 4;\n'
+        ecriture = '    { uint32_t addr = cpu->r[15] - 4; sh4_write32(cpu, addr, cpu->r[1]); cpu->r[15] = addr; }\n'
+        tete = 'void func_8C008100(SH4CPU *cpu) {\nL_8C008100:;\n'
+        self.assertTrue(R.is_giant_function(tete + lecture * 600 + '}\n'))
+        self.assertTrue(R.is_giant_function(tete + ecriture * 600 + '}\n'))
+        self.assertTrue(R.is_giant_function(tete + (lecture + ecriture) * 300 + '}\n'))
+        # Autant d'accès, mais coupés par des points d'arrivée : du vrai code.
+        coupe = ''.join(lecture * 100 + f'L_8C00{0x8200 + 2 * i:04X}:;\n' for i in range(20))
+        self.assertFalse(R.is_giant_function(tete + coupe + '}\n'))
+        self.assertFalse(R.is_giant_function(tete + lecture * 400 + '}\n'))
+        self.assertEqual(R.longest_straight_accesses(tete + coupe + '}\n'), 100)
+
     def test_descendance_arretee(self):
         script = ('import subprocess, sys, time; '
                   'subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]); time.sleep(60)')

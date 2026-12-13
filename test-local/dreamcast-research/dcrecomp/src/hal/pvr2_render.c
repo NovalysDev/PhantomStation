@@ -35,7 +35,8 @@ static GLint  g_uniform_gouraud, g_uniform_offset;
 static GLint  g_uniform_shading, g_uniform_alpha, g_uniform_ignore_tex_alpha;
 static GLint  g_uniform_clamp_u, g_uniform_clamp_v, g_uniform_flip_u, g_uniform_flip_v, g_uniform_show_uv;
 static GLint  g_uniform_filtre;
-static GLint  g_uniform_punch, g_uniform_punch_ref;
+static GLint  g_uniform_punch, g_uniform_punch_ref, g_uniform_opaque;
+static GLint  g_uniform_zone, g_uniform_zone_mode;
 /* Textures gardées d'une image à l'autre. Avant, le cache était vidé à chaque
  * image : chaque texture était redécodée et renvoyée à la carte graphique à
  * chaque fois, près d'un tiers du temps de House of the Dead 2 en jeu. Une
@@ -86,7 +87,27 @@ static int compare_translucent(const void *left, const void *right) {
     return (a->index > b->index) - (a->index < b->index);
 }
 static int meme_objet(const PVR2RenderVertex *a, const PVR2RenderVertex *b) {
-    return a->pcw == b->pcw && a->isp == b->isp && a->tsp == b->tsp && a->tcw == b->tcw;
+    return a->pcw == b->pcw && a->isp == b->isp && a->tsp == b->tsp && a->tcw == b->tcw && a->zone == b->zone;
+}
+/* Découpe par carreaux des triangles qui suivent (PVR2_ZONE), en points du
+ * rendu, dont la ligne 0 est en bas. */
+/* Points dessinés sur la largeur de l'écran : 640, la moitié quand la sortie
+ * vidéo double chaque point (VO_CONTROL bit 8), le double quand l'image est
+ * réduite de moitié à l'écriture (SCALER_CTL bit 16). Dino Crisis montre ses
+ * films en 320 points : ils tenaient dans la moitié gauche de l'écran. */
+static float g_largeur = 640.0f;
+static void poser_zone(uint32_t zone) {
+    static uint32_t posee = ~0u;
+    static GLuint programme;
+    static float largeur;
+    if (zone == posee && programme == g_shader && largeur == g_largeur) return;
+    posee = zone; programme = g_shader; largeur = g_largeur;
+    float carreau = 32.0f * (float)g_render_width / g_largeur, ligne = 32.0f * (float)g_render_height / 480.0f;
+    glUniform1i(g_uniform_zone_mode, (GLint)(zone >> 30));
+    glUniform4f(g_uniform_zone, (float)(zone & 63u) * carreau,
+                (float)g_render_height - (float)(((zone >> 16) & 15u) + 1u) * ligne,
+                (float)(((zone >> 10) & 63u) + 1u) * carreau,
+                (float)g_render_height - (float)((zone >> 6) & 15u) * ligne);
 }
 /* Tri automatique, objet par objet. Un objet est une suite de triangles aux
  * mêmes réglages (texture, mélange, profondeur) : les objets sont dessinés du
@@ -166,7 +187,8 @@ static void translucent_opaque_depth(const PVR2RenderVertex *vertices, int count
         if (!translucent_triangle_opaque(vertices+cursor)) { cursor+=3; continue; }
         int begin=cursor;
         do { cursor+=3; }
-        while (cursor+2<count && translucent_triangle_opaque(vertices+cursor));
+        while (cursor+2<count && vertices[cursor].zone == vertices[begin].zone && translucent_triangle_opaque(vertices+cursor));
+        poser_zone(vertices[begin].zone);
         glDrawArrays(GL_TRIANGLES,begin,cursor-begin);
     }
     glUniform1i(g_uniform_textured,textured);
@@ -174,12 +196,39 @@ static void translucent_opaque_depth(const PVR2RenderVertex *vertices, int count
     glDepthMask(depth_mask);
     glColorMask(color_mask[0],color_mask[1],color_mask[2],color_mask[3]);
 }
+/* Le tri automatique de la console se fait point par point : un point tout à
+ * fait opaque cache ce qui est derrière lui, quel que soit l'ordre d'envoi. Le
+ * nôtre classe des objets entiers. Shenmue envoie ses personnages dans la liste
+ * transparente ; les yeux et la bouche de Ryo, petits objets posés derrière la
+ * peau, étaient dessinés après elle et passaient devant (13/12/2026). Avant les
+ * couleurs, ces objets inscrivent donc la profondeur de leurs points opaques
+ * (uOpaque, dans le nuanceur). Seulement le mélange ordinaire, qui remplace
+ * entièrement le fond quand l'opacité vaut 1 ; les triangles que
+ * translucent_opaque_depth a déjà traités ne sont pas repris.
+ * PHANTOM_DC_SANS_POINTS_OPAQUES=1 rend l'ancien comportement. */
+static int objet_a_points_opaques(const PVR2RenderVertex *v, int count) {
+    static int off = -1;
+    if (off < 0) off = getenv("PHANTOM_DC_SANS_POINTS_OPAQUES") != NULL;
+    uint32_t tsp=v->tsp;
+    unsigned format=(v->tcw >> 27) & 7u, nuance=(tsp >> 6) & 3u;
+    int textured=(v->pcw & 8u) != 0;
+    if (off || ((tsp >> 29) & 7u) != 4u || ((tsp >> 26) & 7u) != 5u || (tsp & (3u << 24)) || (v->pcw & 64u)) return 0;
+    if (textured && (format == 4u || (format == 1u && nuance == 3u && ((tsp >> 20) & 1u) && !(v->pcw & 128u)))) return 0;
+    if (!((tsp >> 20) & 1u) || (textured && nuance < 2u)) return 1;      /* l'opacité des sommets ne compte pas */
+    for (int n=0;n+2<count;n+=3)
+        if (v[n].a >= 1.0f && v[n+1].a >= 1.0f && v[n+2].a >= 1.0f) return 1;
+    return 0;
+}
 static int    g_width = 640;
 static int    g_height = 480;
 
 /* Vertex shader: PVR2 screen-space coords → NDC. The reciprocal-depth
- * reconstruction and depth range follow Flycast's GPL-2.0 PVR renderer:
- * https://github.com/flyinghead/flycast/blob/master/core/rend/gles/gles.cpp */
+ * reconstruction follows Flycast's GPL-2.0 PVR renderer:
+ * https://github.com/flyinghead/flycast/blob/master/core/rend/gles/gles.cpp
+ * La profondeur garde tous ses bits, comme sur la carte : elle est seulement
+ * divisée par 2^40 pour tenir entre 0 et 1 dans un tampon de flottants. Un
+ * logarithme rangé sur 24 bits confondait deux profondeurs voisines : le film
+ * de Tomb Raider (1e-6) restait derrière son fond noir (9,9999985e-7). */
 static const char *vert_shader_src =
     "#version 330 core\n"
     "layout(location = 0) in vec3 aPos;\n"
@@ -198,7 +247,7 @@ static const char *vert_shader_src =
     "void main() {\n"
     "    float x = (aPos.x / uScreenSize.x) * 2.0 - 1.0;\n"
     "    float y = 1.0 - (aPos.y / uScreenSize.y) * 2.0;\n"
-    "    float z = max(aPos.z, 0.000001);\n"
+    "    float z = max(aPos.z, 1e-20);\n"
     "    gl_Position = vec4(x, y, 0.0, 1.0);\n"
     "    vColor = aColor;\n"
     "    vColorFlat = aColor;\n"
@@ -225,6 +274,9 @@ static const char *frag_shader_src =
     "uniform bool uIgnoreTexAlpha;\n"
     "uniform bool uPunch;\n"
     "uniform float uPunchRef;\n"
+    "uniform bool uOpaque;\n"
+    "uniform vec4 uZone;\n"
+    "uniform int uZoneMode;\n"
     "uniform bool uClampU;\n"
     "uniform bool uClampV;\n"
     "uniform bool uFlipU;\n"
@@ -266,10 +318,14 @@ static const char *frag_shader_src =
     "    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);\n"
     "}\n"
     "void main() {\n"
-    "    vec4 color = uGouraud ? vColor : vColorFlat;\n"
+    "    if (uZoneMode != 0) {\n"
+    "      bool dedans = all(greaterThanEqual(gl_FragCoord.xy, uZone.xy)) && all(lessThan(gl_FragCoord.xy, uZone.zw));\n"
+    "      if (dedans != (uZoneMode == 2)) discard;\n"
+    "    }\n"
+    "    vec4 color = clamp(uGouraud ? vColor : vColorFlat, 0.0, 1.0);\n"
     "    if (!uUseAlpha) color.a = 1.0;\n"
     "    if (uTextured) {\n"
-    "      vec2 uv = vUV.xy / max(vUV.z, 0.000001);\n"
+    "      vec2 uv = vUV.xy / max(vUV.z, 1e-20);\n"
     "      vec4 texel = lire_texture(uv);\n"
     /* PowerVR bump: high byte encodes S (0..pi/2), low byte R (0..2pi).
      * Offset A/R/G/B carry K1/K2/K3/Q, not an ordinary RGB color.
@@ -292,7 +348,11 @@ static const char *frag_shader_src =
     "    if (uOffset && !uBump && !uShowUV) color.rgb += (uGouraud ? vOffsetSmooth : vOffset).rgb;\n"
     "    if (uPunch && floor(color.a * 255.0 + 0.5) < uPunchRef) discard;\n"
     "    if (uPunch) color.a = 1.0;\n"
-    "    gl_FragDepth = log2(1.0 + max(vUV.z, 0.0) * 100000.0) / 34.0;\n"
+    "    if (uOpaque && color.a < 0.999) discard;\n"
+    "    gl_FragDepth = max(vUV.z, 0.0) * 9.094947017729282e-13;\n"   /* 2^-40 */
+    /* Un rien plus loin que le point dessiné ensuite : deux plans confondus,
+     * mais découpés autrement, diffèrent aux derniers bits. */
+    "    if (uOpaque) gl_FragDepth *= 0.9999995;\n"
     "    FragColor = color;\n"
     "}\n";
 
@@ -368,6 +428,9 @@ int pvr2_render_init(int width, int height) {
     g_uniform_filtre = glGetUniformLocation(g_shader, "uFiltre");
     g_uniform_punch = glGetUniformLocation(g_shader, "uPunch");
     g_uniform_punch_ref = glGetUniformLocation(g_shader, "uPunchRef");
+    g_uniform_opaque = glGetUniformLocation(g_shader, "uOpaque");
+    g_uniform_zone = glGetUniformLocation(g_shader, "uZone");
+    g_uniform_zone_mode = glGetUniformLocation(g_shader, "uZoneMode");
     g_texture_pixels = malloc(1024u * 1024u * 4u);
 
     /* Create VAO/VBO */
@@ -411,7 +474,7 @@ int pvr2_render_init(int width, int height) {
     glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,g_render_width,g_render_height,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
     glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,g_render_color,0);
     glGenRenderbuffers(1,&g_render_depth); glBindRenderbuffer(GL_RENDERBUFFER,g_render_depth);
-    glRenderbufferStorage(GL_RENDERBUFFER,GL_DEPTH_COMPONENT24,g_render_width,g_render_height);
+    glRenderbufferStorage(GL_RENDERBUFFER,GL_DEPTH_COMPONENT32F,g_render_width,g_render_height);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,g_render_depth);
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE) {
         fprintf(stderr,"[PVR2] Internal render framebuffer unavailable\n"); return -1;
@@ -420,7 +483,7 @@ int pvr2_render_init(int width, int height) {
     printf("[PVR2] Internal resolution %dx%d\n",g_render_width,g_render_height);
     /* Initial GL state */
     pvr2_render_resize(width, height);
-    glClearColor(0.0f, 0.0f, 0.1f, 1.0f);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glDisable(GL_CULL_FACE);
     glEnable(GL_DEPTH_TEST);
     glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
@@ -860,6 +923,103 @@ void pvr2_osd_frame(void) {
     glEnable(GL_DEPTH_TEST);
 }
 
+/* Ce que le tableau des régions demande pour chaque passe : bit 30, garder la
+ * profondeur de la passe d'avant ; bit 29, transparents dans l'ordre du jeu.
+ * Renvoie le nombre de passes, ou 0 si le tableau n'est pas lisible. Les
+ * carreaux n'ont pas tous autant de passes : on prend le dernier de ceux qui
+ * en ont le plus, car le premier est souvent un carreau vide, sans réglage. */
+#define REGION_GARDE_PROFONDEUR 0x40000000u
+#define REGION_PRE_TRIE         0x20000000u
+static unsigned lire_regions(DCHardware *hw, uint32_t passes[PVR2_MAX_PASSES]) {
+    /* FPU_PARAM_CFG bit 21 : entrées de six mots, avec leur propre bit de tri ;
+     * sinon cinq mots, et le tri est le même partout (ISP_FEED_CFG bit 0). */
+    int mots = (dc_hw_read32(hw, 0x005f807cu) >> 21) & 1u ? 6 : 5;
+    uint32_t base = dc_hw_read32(hw, 0x005f802cu), tri = dc_hw_read32(hw, 0x005f8098u) & 1u ? REGION_PRE_TRIE : 0;
+    const uint8_t *vram = sh4_get_vram_ptr();
+    uint32_t lues[PVR2_MAX_PASSES], mieux[PVR2_MAX_PASSES], carreau = ~0u;
+    unsigned n = 0, meilleur = 0;
+    for (unsigned i = 0; i < 40u * 15u * PVR2_MAX_PASSES + 1u; i++) {
+        uint32_t mot;
+        memcpy(&mot, vram + dc_vram32((base + i * (unsigned)mots * 4u) & 0x7FFFFCu), 4);
+        if (mot & 0x0FFFC003u) return 0;
+        if ((mot & 0x3FFCu) != carreau) { carreau = mot & 0x3FFCu; n = 0; }
+        if (n < PVR2_MAX_PASSES) lues[n++] = mot;
+        if (n >= meilleur) {
+            meilleur = n;
+            for (unsigned k = 0; k < n; k++)
+                mieux[k] = (lues[k] & REGION_GARDE_PROFONDEUR) | (mots == 6 ? lues[k] & REGION_PRE_TRIE : tri);
+        }
+        if (mot >> 31) {
+            memcpy(passes, mieux, meilleur * sizeof *passes);
+            return meilleur;
+        }
+    }
+    return 0;
+}
+
+/* Le plan de fond (ISP_BACKGND_T et _D) : trois sommets que le jeu écrit dans
+ * la mémoire vidéo, dont la puce prolonge couleur et texture sur tout l'écran,
+ * derrière tout le reste. Un bleu nuit fixe le remplaçait : on le voyait dans
+ * les trous du décor de Dino Crisis (ciel absent, 13/12/2026) et sur chaque
+ * écran vide. Renvoie le nombre de sommets, 0 si la description est illisible. */
+static int lire_fond(DCHardware *hw, PVR2RenderVertex fond[6]) {
+    uint32_t etiquette = dc_hw_read32(hw, 0x005f808cu);
+    unsigned saut = (etiquette >> 24) & 7u, pas = 3u + saut;
+    uint32_t base = (dc_hw_read32(hw, 0x005f8020u) & 0x00F00000u) + ((etiquette >> 3) & 0x1FFFFFu) * 4u;
+    const uint8_t *vram = sh4_get_vram_ptr();
+    uint32_t mots[3u + 3u * 17u];
+    if (!vram) return 0;
+    for (unsigned i = 0; i < 3u; i++) memcpy(&mots[i], vram + dc_vram32((base + i * 4u) & 0x7FFFFCu), 4);
+    /* FPU_SHAD_SCALE bit 8 à 0 et bit 27 de l'étiquette : deux volumes, donc
+     * deux jeux de réglages et de couleurs ; seul le premier est dessiné ici. */
+    int doubles = (etiquette & (1u << 27)) && !(dc_hw_read32(hw, 0x005f8074u) & 0x100u);
+    if (doubles) pas += saut;
+    base += (3u + (doubles ? 2u : 0u) + (etiquette & 7u) * pas) * 4u;
+    for (unsigned i = 0; i < 3u * pas; i++) memcpy(&mots[3u + i], vram + dc_vram32((base + i * 4u) & 0x7FFFFCu), 4);
+
+    uint32_t pcw = (mots[0] >> 22) & 0xFu;   /* texture, couleur ajoutée, dégradé, coordonnées courtes */
+    unsigned uv = pcw & 8u ? (pcw & 1u ? 1u : 2u) : 0u, ajoutee = (pcw & 12u) == 12u;
+    if (saut < uv + 1u + ajoutee) return 0;
+    if (!ajoutee) pcw &= ~4u;
+    /* Ce qui change d'un sommet à l'autre : u, v, couleur, couleur ajoutée. */
+    float x[3], y[3], a[3][10] = {{0}};
+    for (unsigned i = 0; i < 3u; i++) {
+        const uint32_t *m = &mots[3u + i * pas];
+        memcpy(&x[i], &m[0], 4); memcpy(&y[i], &m[1], 4);
+        if (!(fabsf(x[i]) < 1e5f) || !(fabsf(y[i]) < 1e5f)) return 0;
+        if (uv == 2u) { memcpy(&a[i][0], &m[3], 4); memcpy(&a[i][1], &m[4], 4); }
+        if (uv == 1u) { uint32_t u = m[3] & 0xFFFF0000u, w = m[3] << 16; memcpy(&a[i][0], &u, 4); memcpy(&a[i][1], &w, 4); }
+        if (!(fabsf(a[i][0]) < 1e5f) || !(fabsf(a[i][1]) < 1e5f)) return 0;
+        for (unsigned k = 0; k < 4u; k++) {
+            a[i][2u + k] = (float)((m[3u + uv] >> (k == 3u ? 24u : 16u - 8u * k)) & 255u) / 255.0f;
+            if (ajoutee) a[i][6u + k] = (float)((m[4u + uv] >> (k == 3u ? 24u : 16u - 8u * k)) & 255u) / 255.0f;
+        }
+    }
+    if (!(pcw & 2u)) for (unsigned k = 2; k < 10u; k++) a[0][k] = a[1][k] = a[2][k];   /* sans dégradé : le dernier sommet */
+    uint32_t profondeur = dc_hw_read32(hw, 0x005f8088u) & ~15u;
+    float z; memcpy(&z, &profondeur, 4);
+    if (!(z > 0.0f) || !(z < 1e30f)) z = 0.0f;
+
+    float dx1 = x[1] - x[0], dy1 = y[1] - y[0], dx2 = x[2] - x[0], dy2 = y[2] - y[0], aire = dx1 * dy2 - dx2 * dy1;
+    static const unsigned char ordre[6] = { 0, 1, 2, 1, 3, 2 };
+    for (unsigned s = 0; s < 6u; s++) {
+        float px = ordre[s] & 1u ? g_largeur : 0.0f, py = ordre[s] & 2u ? 480.0f : 0.0f, c[10];
+        float f1 = 0.0f, f2 = 1.0f;          /* triangle sans surface : le dernier sommet partout */
+        if (fabsf(aire) > 0.5f) {
+            f1 = ((px - x[0]) * dy2 - (py - y[0]) * dx2) / aire;
+            f2 = ((py - y[0]) * dx1 - (px - x[0]) * dy1) / aire;
+        }
+        for (unsigned k = 0; k < 10u; k++) {
+            c[k] = a[0][k] + f1 * (a[1][k] - a[0][k]) + f2 * (a[2][k] - a[0][k]);
+            if (k >= 6u) c[k] = c[k] < 0.0f ? 0.0f : c[k] > 1.0f ? 1.0f : c[k];   /* les autres : à chaque point, dans le nuanceur */
+        }
+        fond[s] = (PVR2RenderVertex){ .x = px, .y = py, .z = z, .u = c[0], .v = c[1], .r = c[2], .g = c[3], .b = c[4], .a = c[5],
+            .pcw = 0x80000000u | pcw, .isp = (7u << 29) | (mots[0] & 0x03C00000u), .tsp = mots[1], .tcw = mots[2] };
+        for (unsigned k = 0; k < 4u; k++) fond[s].offset_rgba[k] = (uint8_t)(c[6u + k] * 255.0f + 0.5f);
+    }
+    return 6;
+}
+
 void pvr2_render_frame(void) {
     static unsigned dbg_frame=0; static int dbg_at=-1;
     if(dbg_at<0) { const char *x=getenv("DCRECOMP_TRACE_GEOM_FRAME"); dbg_at=x?atoi(x):0; }
@@ -875,7 +1035,11 @@ void pvr2_render_frame(void) {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     glUseProgram(g_shader);
-    glUniform2f(g_uniform_screen_size, 640.0f, 480.0f);
+    { DCHardware *video = sh4_get_hardware();
+      g_largeur = 640.0f;
+      if (dc_hw_read32(video, 0x005f80e8u) & 0x100u) g_largeur *= 0.5f;
+      if (dc_hw_read32(video, 0x005f80f4u) & 0x10000u) g_largeur *= 2.0f; }
+    glUniform2f(g_uniform_screen_size, g_largeur, 480.0f);
     { static int show = -1;
       if (show < 0) show = getenv("PHANTOM_DC_UV_DEBUG") != NULL;
       glUniform1i(g_uniform_show_uv, show); }
@@ -905,25 +1069,54 @@ void pvr2_render_frame(void) {
     };
 
     /* Ordre des transparents : la PowerVR2 a deux modes, choisis par le jeu
-     * dans ISP_FEED_CFG (bit 0). Pré-trié (1) : l'ordre d'envoi du jeu est
-     * gardé ; V-Rally 2 en dépend pour son panneau de choix de voiture (trié,
-     * la voiture proche passait sur le panneau et son texte). Tri automatique
-     * (0) : la console dessine du plus loin au plus proche ; House of the
-     * Dead 2 en dépend : son viseur, envoyé en premier avec la profondeur la
-     * plus proche (1/w = 2,5), passait derrière les ennemis et le décor
-     * transparents envoyés après lui. */
-    uint32_t isp_feed = dc_hw_read32(hw, 0x005f8098u);
-    int tri_auto = !(isp_feed & 1u);
-    { static int dernier = -1;
-      if (tri_auto != dernier) {
-          dernier = tri_auto;
-          printf("[PVR2] transparents : %s (ISP_FEED_CFG=%08X)\n",
-                 tri_auto ? "tri automatique par profondeur" : "ordre du jeu (pré-trié)", isp_feed);
+     * passe par passe (lire_regions). Pré-trié : l'ordre d'envoi du jeu est
+     * gardé, avec la comparaison et l'écriture de profondeur de chaque
+     * polygone. Tri automatique : la console dessine du plus loin au plus
+     * proche ; House of the Dead 2 en dépend : son viseur, envoyé en premier
+     * avec la profondeur la plus proche (1/w = 2,5), passait derrière les
+     * ennemis et le décor transparents envoyés après lui.
+     * V-Rally 2 dessine la route en tri automatique, puis son tableau de bord
+     * dans une seconde passe pré-triée : mêlé à la première, il passait
+     * derrière le portique de départ. */
+    uint32_t regions[PVR2_MAX_PASSES] = { dc_hw_read32(hw, 0x005f8098u) & 1u ? REGION_PRE_TRIE : 0 };
+    unsigned demandees = lire_regions(hw, regions);
+    int passes = pvr2_ta_pass_count();
+    if (demandees < 2u) passes = 1;                /* listes complétées, sans autre passe à dessiner */
+    { static uint32_t dernier = ~0u; static unsigned lignes;
+      uint32_t resume = (uint32_t)passes | demandees << 4;
+      for (unsigned p = 0; p < demandees; p++) resume |= (regions[p] >> 29) << (8u + 2u * p);
+      if (resume != dernier && lignes < 60u) {
+          dernier = resume; lignes++;
+          printf("[PVR2] image %u : %d passe(s) sur %u demandée(s)", dbg_frame, passes, demandees);
+          for (unsigned p = 0; p < (demandees ? demandees : 1u); p++)
+              printf(" ; %s%s", regions[p] & REGION_PRE_TRIE ? "ordre du jeu" : "tri automatique par profondeur",
+                     p && regions[p] & REGION_GARDE_PROFONDEUR ? ", profondeur gardée" : "");
+          printf("\n");
       } }
 
-    for (int i = 0; i < 5; i++) {
+    PVR2RenderVertex fond[6];
+    int sommets_fond = lire_fond(hw, fond);
+    { static int dit = -1;
+      if (dit != sommets_fond) { static unsigned lignes;
+          dit = sommets_fond;
+          if (lignes++ < 8u) printf("[PVR2] image %u : fond %s (T=%08X D=%08X)\n", dbg_frame, sommets_fond ? "du jeu" : "illisible, noir",
+                                    dc_hw_read32(hw, 0x005f808cu), dc_hw_read32(hw, 0x005f8088u)); } }
+
+    for (int etape = -1; etape < 5 * passes; etape++) {       /* -1 : le fond, avant les opaques */
+        int i = etape < 0 ? 0 : etape % 5, passe = etape < 0 ? 0 : etape / 5;
+        uint32_t region = regions[demandees && (unsigned)passe >= demandees ? demandees - 1u : (unsigned)passe];
+        int tri_auto = !(region & REGION_PRE_TRIE);
+        if (passe && !i && !(region & REGION_GARDE_PROFONDEUR)) {
+            glDepthMask(GL_TRUE);
+            glClear(GL_DEPTH_BUFFER_BIT);
+        }
         const PVR2TriList *list = pvr2_ta_get_list(draw_order[i]);
-        if (!list || list->count == 0) continue;
+        if (!list) continue;
+        PVR2TriList part = *list;
+        int debut = passe ? list->pass_start[passe] : 0, fin = passe + 1 < passes ? list->pass_start[passe + 1] : list->count;
+        part.vertices += debut; part.count = fin - debut; list = &part;
+        if (etape < 0) { part.vertices = fond; part.count = sommets_fond; }
+        if (list->count <= 0) continue;
         int overlay = draw_order[i] == PVR2_LIST_OVERLAY;
         int ui_bg = draw_order[i] == PVR2_LIST_UI_BG;
         if (ui_bg || overlay) glDisable(GL_DEPTH_TEST);
@@ -953,11 +1146,22 @@ void pvr2_render_frame(void) {
 
         /* TA vertices carry the texture settings active when emitted. Preserve
          * their order, splitting only where those settings change. */
+        int opaques = draw_order[i] == PVR2_LIST_TRANS && tri_auto;   /* tour 0 : la profondeur des points opaques */
+        GLboolean couleurs[4];
+        if (opaques) glGetBooleanv(GL_COLOR_WRITEMASK,couleurs);
+        for (int tour = opaques ? 0 : 1; tour < 2; tour++) {
+        if (opaques) {
+            if (tour) glColorMask(couleurs[0],couleurs[1],couleurs[2],couleurs[3]);
+            else glColorMask(GL_FALSE,GL_FALSE,GL_FALSE,GL_FALSE);
+            glUniform1i(g_uniform_opaque,!tour);
+        }
         for (int cursor = 0; cursor < list->count;) {
             int first = cursor, end = cursor+1;
             const PVR2RenderVertex *v = &vertices[first];
             while (end < list->count && vertices[end].pcw == v->pcw &&
-                   vertices[end].isp == v->isp && vertices[end].tsp == v->tsp && vertices[end].tcw == v->tcw) end++;
+                   vertices[end].isp == v->isp && vertices[end].tsp == v->tsp && vertices[end].tcw == v->tcw &&
+                   vertices[end].zone == v->zone) end++;
+            if (!tour && !objet_a_points_opaques(v,end-first)) { cursor = end; continue; }
             int w = 0, h = 0, textured = 0;
             GLuint texture = 0;
             if ((v->pcw & 8u) && g_texture_pixels) {
@@ -1107,8 +1311,9 @@ void pvr2_render_frame(void) {
                 glDepthFunc(GL_ALWAYS);
                 glDepthMask(GL_FALSE);
             } else {
-                glDepthFunc(draw_order[i] == PVR2_LIST_PUNCHTHRU || draw_order[i] == PVR2_LIST_TRANS ? GL_GEQUAL : comparisons[(v->isp >> 29) & 7u]);
-                glDepthMask(draw_order[i] == PVR2_LIST_TRANS ? GL_FALSE :
+                int trie = draw_order[i] == PVR2_LIST_TRANS && tri_auto;
+                glDepthFunc(draw_order[i] == PVR2_LIST_PUNCHTHRU || trie ? GL_GEQUAL : comparisons[(v->isp >> 29) & 7u]);
+                glDepthMask(trie ? (tour ? GL_FALSE : GL_TRUE) :
                             draw_order[i] == PVR2_LIST_PUNCHTHRU ? GL_TRUE :
                             (v->isp & (1u << 26)) ? GL_FALSE : GL_TRUE);
             }
@@ -1156,8 +1361,10 @@ void pvr2_render_frame(void) {
                 glUniform1i(g_uniform_flip_u,flip_u);
                 glUniform1i(g_uniform_flip_v,flip_v);
             }
+            poser_zone(v->zone);
             glDrawArrays(GL_TRIANGLES, first, end - first);
             cursor = end;
+        }
         }
     }
 
@@ -1180,7 +1387,6 @@ void pvr2_render_frame(void) {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER,0);
         glClearColor(0.0f,0.0f,0.0f,1.0f); glClear(GL_COLOR_BUFFER_BIT);
         glBlitFramebuffer(0,0,g_render_width,g_render_height,x,y,x+w,y+h,GL_COLOR_BUFFER_BIT,GL_LINEAR);
-        glClearColor(0.0f,0.0f,0.1f,1.0f);
     }
     glBindFramebuffer(GL_FRAMEBUFFER,0);
 }

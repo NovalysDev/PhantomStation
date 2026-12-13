@@ -1,5 +1,5 @@
 """Mises à jour signées ; les données personnelles sont exclues."""
-import base64, ctypes, hashlib, hmac, io, json, os, re, shutil, stat, subprocess, sys, tempfile, urllib.request, zipfile
+import base64, ctypes, hashlib, hmac, io, json, os, re, shutil, stat, subprocess, sys, tempfile, urllib.request, uuid, zipfile
 from pathlib import Path, PurePosixPath
 
 BASE = Path(__file__).resolve().parent
@@ -53,6 +53,58 @@ def fetch(url, maximum, progress=None):
             if received > maximum: raise UpdateError('La mise à jour dépasse la taille autorisée.')
             if progress is not None: progress(received)
     return b''.join(chunks)
+
+# Personnes en ligne. Ce code reste dans ce fichier : une version installée refuse
+# toute mise à jour qui contient un fichier qu'elle ne connaît pas.
+ONLINE_URL = os.environ.get('PHANTOM_ONLINE_URL') or 'https://vps-0be6719e.vps.ovh.net/compteur.php'
+ONLINE_FILE = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData/Local') / 'PhantomStation' / 'compteur.json'
+
+def _online_settings():
+    try: value = json.loads(ONLINE_FILE.read_text(encoding='utf-8'))
+    except (OSError, ValueError): value = None
+    return value if isinstance(value, dict) else {}
+
+def _save_online_settings(settings):
+    ONLINE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = ONLINE_FILE.with_name(f'compteur-{os.getpid()}.tmp')
+    try:
+        temporary.write_text(json.dumps(settings), encoding='utf-8')
+        os.replace(temporary, ONLINE_FILE)
+    finally: temporary.unlink(missing_ok=True)
+
+def online_counted():
+    """Cette personne accepte-t-elle d'être comptée ? Oui, sauf choix contraire dans Paramètres."""
+    return _online_settings().get('compter') is not False
+
+def set_online_counted(counted):
+    """Refuser efface aussi l'identifiant : revenir plus tard en tire un nouveau."""
+    _save_online_settings({'compter': True} if counted else {'compter': False})
+
+def online_identifier():
+    """Nombre tiré au hasard une fois pour toutes ; il ne dit rien du PC ni de la personne."""
+    settings = _online_settings()
+    identifier = settings.get('id')
+    if not isinstance(identifier, str) or not re.fullmatch(r'[0-9a-f]{32}', identifier):
+        identifier = uuid.uuid4().hex
+        _save_online_settings({**settings, 'id': identifier})
+    return identifier
+
+def online_count(leaving=False, timeout=8):
+    """(personnes en ligne, installations comptées), ou None si le serveur ne répond pas.
+    Une personne qui a refusé d'être comptée ne fait que lire."""
+    try:
+        data = None; headers = {'User-Agent': 'PhantomStation-Online/1', 'Accept': 'application/json'}
+        if online_counted():
+            body = {'id': online_identifier()}
+            if leaving: body['fin'] = True
+            data = json.dumps(body).encode('ascii'); headers['Content-Type'] = 'application/json'
+        elif leaving: return None
+        request = urllib.request.Request(ONLINE_URL, data=data, headers=headers)
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as response:
+            answer = json.loads(response.read(1024))
+        counts = answer['en_ligne'], answer['total']
+        return counts if all(type(n) is int and 0 <= n < 10_000_000 for n in counts) else None
+    except (OSError, ValueError, TypeError, KeyError): return None
 
 def check_update():
     try:

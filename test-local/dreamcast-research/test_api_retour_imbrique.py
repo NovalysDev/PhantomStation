@@ -112,7 +112,9 @@ class RetourImbrique(unittest.TestCase):
         source.write_text('\n'.join([PRE, state, function('void sh4_set_accurate_p4('),
                                      function('static void swap_banks('), function('void sh4_take_exception('),
                                      function('void sh4_sr_restored('),
-                                     function('int sh4_handle_instruction_exception('), BODY]), encoding='utf-8')
+                                     'static int instruction_exception(SH4CPU *cpu, uint32_t event, int step_only);',
+                                     function('int sh4_handle_instruction_exception('),
+                                     function('static int instruction_exception(SH4CPU *cpu, uint32_t event, int step_only) {'), BODY]), encoding='utf-8')
         cls.exes = []
         for level in ('O0', 'O2'):
             exe = folder / f'retour-{level}.exe'

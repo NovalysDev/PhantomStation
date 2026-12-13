@@ -193,6 +193,73 @@ def _apres_reserve(data: bytes, off: int, virtuel: int, ops: list[int]) -> bool:
     return all(decode_sh4(o, adresse + 2 * i)[0] != '.word' for i, o in enumerate(ops))
 
 
+def _dans_du_code(data: bytes, off: int, base: int = 0, debut: bool = False) -> bool:
+    """Cible d'un appel, dans du code qui se lit d'un bout à l'autre.
+
+    La bibliothèque Katana masque les interruptions par une fonction feuille
+    (stc sr,r0 ; mov.w ...) placée après un « jmp @r1 » final : Jet Set Radio
+    (0x8C28EFD8) et Quake III (0x8C1169CC) l'appellent, et aucun n'allait plus
+    loin. Jet Set Radio appelle aussi 0x8C272A4C, juste après la réserve de
+    constantes de la fonction précédente, et Quake III saute au milieu d'une
+    copie déroulée (0x8C0C4586). Écartées faute de sauvegarde de registres,
+    elles revenaient à chaque essai (12/12/2026). Jet Set Radio lit aussi ses
+    flottants par mova : la réserve avant 0x8C08A928 et 0x8C0FF920 en contient.
+
+    Exigé : en remontant, uniquement des instructions jusqu'à la fin d'une
+    autre fonction ou d'une branche (saut sans retour et son délai), suivie au
+    plus de bourrage et de constantes que le code précédent lit vraiment ; en
+    avançant, uniquement des instructions jusqu'à un saut sans retour et son
+    délai, jamais une constante lue par ce code. Un registre abîmé tombe dans
+    des données, qui ne passent pas les deux. base : adresse de data[0], qui
+    n'est pas toujours celle d'un mot long. debut : seulement juste après la
+    limite, jamais au milieu d'une fonction."""
+    phase = base & 2
+    if off & 1 or off < 4 or off + 4 > len(data): return False
+    tools = str(Path(__file__).resolve().parent / 'dcrecomp' / 'tools')
+    if tools not in sys.path: sys.path.insert(0, tools)
+    from sh4_disasm import decode_sh4
+    def mot(o): return int.from_bytes(data[o:o + 2], 'little') if 0 <= o <= len(data) - 2 else 0
+    def valide(o): return mot(o) not in (0x0000, 0xFFFF) and decode_sh4(mot(o), 0)[0] != '.word'
+    def sans_retour(op):      # rts, rte, jmp @Rn, braf Rn, bra
+        return op in (0x000B, 0x002B) or op & 0xF0FF in (0x402B, 0x0023) or op & 0xF000 == 0xA000
+    def constantes(o):          # ce que lit l'instruction en o
+        op = mot(o)
+        if op & 0xF000 == 0xD000 or op & 0xFF00 == 0xC700:     # mov.l, ou mova des flottants
+            la = ((o + phase + 4) & ~3) - phase + (op & 0xFF) * 4
+            return (la, la + 2)
+        return (o + 4 + (op & 0xFF) * 2,) if op & 0xF000 == 0x9000 else ()
+    lues = set()
+    for o in range(max(0, off - 4096) & ~1, off, 2):
+        if o not in lues: lues.update(constantes(o))   # une constante n'est pas une instruction
+    if off in lues: return False
+    o, avant, reserve = off, 0, False
+    while True:
+        if o < 4 or off - o > 2048: return False
+        if (sans_retour(mot(o - 4)) and valide(o - 2) and o - 4 not in lues and o - 2 not in lues): break
+        if o - 2 in lues or mot(o - 2) == 0x0000: reserve = True
+        elif mot(o - 2) != 0x0009:
+            if reserve or not valide(o - 2): return False
+            if debut: return False
+            avant += 1
+        o -= 2
+    for n in range(1024):
+        o = off + 2 * n
+        if o in lues or not valide(o): return False
+        if sans_retour(mot(o)):
+            return o + 2 not in lues and valide(o + 2) and (not avant or avant + n + 2 >= 8)
+        lues.update(constantes(o))
+    return False
+
+
+def cible_appelee(data: bytes, cible: int, base: int, from_disc: bool, virtuel: int | None = None) -> bool:
+    """Une cible qu'un essai a vraiment vu appeler : plausible_entry, ou du
+    code lisible d'un bout à l'autre (_dans_du_code). Les recherches de
+    constantes et de tables gardent plausible_entry, plus prudente : elles
+    n'ont pas vu d'appel."""
+    return plausible_entry(data, cible - base, from_disc, virtuel) or (
+        virtuel is None and not from_disc and _dans_du_code(data, cible - base, base))
+
+
 def _function_start(boot: bytes):
     """Whether an offset of the main program can start a function: it starts
     like one (a push, a stack adjustment, a jump stub), or it sits right after
@@ -252,6 +319,81 @@ def code_constants(boot: bytes, base: int = 0x8C010000) -> set[int]:
     return found
 
 
+def fonctions_apres_fin(data: bytes, base: int = 0x8C010000) -> set[int]:
+    """Débuts de fonction qui suivent la fin d'une autre, sans rien qui les désigne.
+
+    Une fonction que seul un autre programme appelle (le module d'un niveau, une
+    table remplie en jouant) n'a ni appel ni constante dans ce programme : il
+    fallait qu'un essai l'atteigne. Un niveau que l'essai ne joue pas s'arrêtait
+    donc chez le joueur. Or leur place se lit : après un saut sans retour et son
+    délai, des constantes et du bourrage. 482 des 512 fonctions que Sonic
+    Adventure n'apprenait qu'en jouant commencent là, 300 sur 306 chez Tony
+    Hawk's Pro Skater 2, 260 sur 266 chez Vigilante 8 (13/12/2026).
+
+    Exigé, comme _dans_du_code : uniquement des instructions, jamais une
+    constante lue par le programme, jusqu'à un autre saut sans retour et son
+    délai. Une adresse où une branche du programme arrive est d'ordinaire le
+    milieu d'une fonction : elle doit commencer par empiler un registre. Du
+    bourrage seul ne prouve pas une fin : il faut qu'il aligne la suite sur 16
+    octets et qu'elle touche à la pile dans ses quatre premières instructions."""
+    import struct
+    n = len(data) // 2
+    mots = struct.unpack(f'<{n}H', data[:2 * n])
+    valide, phase, bourrage = _instructions_valides(), base & 2, (0x0000, 0x0009, 0x0900)
+    def lues(sauf):
+        trouvees = set()
+        for i, op in enumerate(mots):
+            if i in sauf: continue
+            if op & 0xF000 == 0xD000 or op & 0xFF00 == 0xC700:     # mov.l, ou mova des flottants
+                la = (((2 * i + phase + 4) & ~3) - phase) // 2 + (op & 0xFF) * 2
+                trouvees.update((la, la + 1))
+            elif op & 0xF000 == 0x9000:
+                trouvees.add(i + 2 + (op & 0xFF))
+        return trouvees
+    constantes = lues(lues(()))   # une constante qui se lit comme un chargement n'en est pas un
+    def arrivee(i):               # où va la branche directe en i
+        op = mots[i]
+        if op & 0xE000 == 0xA000: return i + 2 + ((op & 0xFFF) ^ 0x800) - 0x800
+        return i + 2 + ((op & 0xFF) ^ 0x80) - 0x80 if op & 0xF900 == 0x8900 else None
+    cibles = {arrivee(i) for i in range(n) if i not in constantes}
+    def sans_retour(op):          # rts, rte, jmp @Rn, braf Rn, bra
+        return op in (0x000B, 0x002B) or op & 0xF0FF in (0x402B, 0x0023) or op & 0xF000 == 0xA000
+    def fin(i):                   # un saut sans retour et son délai
+        if not sans_retour(mots[i]) or i in constantes or i + 1 in constantes or i + 1 >= n: return False
+        if not valide[mots[i + 1]] or sans_retour(mots[i + 1]): return False
+        cible = arrivee(i)
+        return cible is None or (0 <= cible < n and cible not in constantes and valide[mots[cible]])
+    def complete(i):
+        for k in range(i, min(n, i + 1024)):
+            if k in constantes or not valide[mots[k]]: return False
+            if sans_retour(mots[k]): return fin(k)
+        return False
+    def empile(op): return op & 0xFF0F == 0x2F06 or op == 0x4F22
+    trouves, i = set(), 0
+    while i < n - 1:
+        apres = fin(i)
+        if not apres and (i in constantes or mots[i] not in bourrage or mots[i + 1] not in bourrage):
+            i += 1
+            continue
+        i += 2
+        while i < n and (i in constantes or mots[i] in bourrage): i += 1
+        if i >= n: break
+        debut = empile(mots[i]) or i not in cibles and (apres or not (base + 2 * i) & 15 and any(
+            empile(op) or op & 0xFF80 == 0x7F80 for op in mots[i:i + 4]))
+        if debut and complete(i): trouves.add(base + 2 * i)
+    return trouves
+
+
+def _instructions_valides(_memoire=[]) -> list[bool]:
+    """Pour chaque mot de 16 bits : est-ce une instruction (ni vide, ni inconnue) ?"""
+    if not _memoire:
+        tools = str(Path(__file__).resolve().parent / 'dcrecomp' / 'tools')
+        if tools not in sys.path: sys.path.insert(0, tools)
+        from sh4_disasm import decode_sh4
+        _memoire.append([decode_sh4(op, 0)[0] != '.word' for op in range(0x10000)])
+    return _memoire[0]
+
+
 def table_pointers(data: bytes, base: int) -> set[int]:
     """Fonctions d'un programme lu sur le disque rangées dans ses propres tables.
 
@@ -267,7 +409,7 @@ def table_pointers(data: bytes, base: int) -> set[int]:
     lo = base & 0x1FFFFFFF
     hi = lo + len(data)
     good = _function_start(data)
-    words = [int.from_bytes(data[i:i+4], 'little') & 0x1FFFFFFF for i in range(0, len(data) - 3, 4)]
+    words = [int.from_bytes(data[i:i+4], 'little') & 0x1FFFFFFF for i in range(-base & 3, len(data) - 3, 4)]
     inside = [lo <= a < hi and not a & 1 for a in words]
     found = set()
     k = 0
@@ -294,7 +436,7 @@ def indexed_table_pointers(data: bytes, base: int) -> set[int]:
     """
     lo, hi = base & 0x1FFFFFFF, (base & 0x1FFFFFFF) + len(data)
     good = _function_start(data)
-    words = [int.from_bytes(data[i:i+4], 'little') for i in range(0, len(data)-3, 4)]
+    words = [int.from_bytes(data[i:i+4], 'little') for i in range(-base & 3, len(data)-3, 4)]
     found = set()
     i = 0
     while i + 1 < len(words):
@@ -503,7 +645,7 @@ def block_pointers(blocks: list[dict], boot: bytes) -> set[int]:
     for b in blocks:
         if not b.get('disc'): continue
         data = b['data']
-        words = [int.from_bytes(data[i:i+4], 'little') & 0x1FFFFFFF for i in range(0, len(data) - 3, 4)]
+        words = [int.from_bytes(data[i:i+4], 'little') & 0x1FFFFFFF for i in range(-b['base'] & 3, len(data) - 3, 4)]
         inside = [lo <= a < hi and not a & 1 for a in words]
         k = 0
         while k < len(words):
@@ -658,7 +800,7 @@ def pointeurs_entre_programmes(blocks: list[dict]) -> dict[str, set[int]]:
         a_lo = a['base'] & 0x1FFFFFFF
         a_hi = a_lo + len(a['data'])
         mots = set()
-        for i in range(0, len(a['data']) - 3, 4):
+        for i in range(-a['base'] & 3, len(a['data']) - 3, 4):
             brut = int.from_bytes(a['data'][i:i + 4], 'little')
             m = brut & 0x1FFFFFFF
             if brut >> 29 in (0, 4, 5) and not m & 1 and not a_lo <= m < a_hi:
@@ -673,6 +815,58 @@ def pointeurs_entre_programmes(blocks: list[dict]) -> dict[str, set[int]]:
             for m in dedans:
                 if good(m - lo) and _prologue(b['data'], m - lo):
                     trouves.setdefault(b['file'], set()).add(m | 0x80000000)
+    return trouves
+
+
+def appels_par_constante(data: bytes, base: int) -> set[int]:
+    """Adresses que ce code charge par MOV.L @(disp,PC),Rn puis appelle par
+    JSR ou JMP @Rn, hors de sa propre zone.
+
+    Jet Set Radio appelle ainsi 0x8C0B2DE0 depuis 0x8C0143CC, d'un programme
+    à l'autre : chaque essai de 90 s ne découvrait que les fonctions une étape
+    plus loin (13 de plus au dernier, 12/12/2026). Le registre est suivi en
+    remontant jusqu'à sa dernière écriture, sans dépasser la fin d'une autre
+    fonction."""
+    mots = [int.from_bytes(data[i:i + 2], 'little') for i in range(0, len(data) - 1, 2)]
+    lo, hi = base & 0x1FFFFFFF, (base & 0x1FFFFFFF) + len(data)
+    trouves = set()
+    for k, op in enumerate(mots):
+        if op & 0xF0FF not in (0x400B, 0x402B): continue      # jsr, jmp
+        n = op & 0x0F00
+        for j in range(k - 1, max(-1, k - 100), -1):
+            prev = mots[j]
+            if prev & 0xFF00 == 0xD000 | n:
+                la = ((base + 2 * j + 4) & ~3) + (prev & 0xFF) * 4 - base
+                if la + 4 <= len(data):
+                    brut = int.from_bytes(data[la:la + 4], 'little')
+                    a = brut & 0x1FFFFFFF
+                    if (brut >> 29 in (0, 4, 5) and not a & 1 and 0x0C000000 <= a < 0x0D000000
+                            and not lo <= a < hi):
+                        trouves.add(a | 0x80000000)
+                break
+            if prev & 0x0F00 == n and (prev >> 12 in (3, 5, 6, 7, 9, 0xE)
+                                       or prev >> 12 == 0 and prev & 0xF in (2, 0xA, 0xC, 0xD, 0xE)):
+                break                                          # Rn vient d'ailleurs
+            if prev in (0x000B, 0x002B) and j < k - 1: break    # fin d'une autre fonction
+    return trouves
+
+
+def setjmp_entre_blocs(blocks: list[dict], boot: bytes, boot_base: int = 0x8C010000) -> dict[str, list[int]]:
+    """Routines setjmp qu'un bloc appelle dans un autre (--setjmp-externes),
+    rendues par bloc appelant ; '' pour le programme principal."""
+    from static_recompile import SH4Recompiler
+    codes = [('', boot, boot_base)] + [(_key(b), b['data'], b['base']) for b in blocks
+                                      if b.get('virtuel') is None and b['data']]
+    lecteurs = [(base, len(data), SH4Recompiler(data, base)) for _, data, base in codes]
+    connus: dict[int, bool] = {}
+    trouves = {}
+    for nom, data, base in codes:
+        externes = []
+        for t in sorted(appels_par_constante(data, base)):
+            if t not in connus:
+                connus[t] = any(lo <= t < lo + taille and lecteur._setjmp_like(t) for lo, taille, lecteur in lecteurs)
+            if connus[t]: externes.append(t)
+        if externes: trouves[nom] = externes
     return trouves
 
 
@@ -738,7 +932,7 @@ class Learned:
                     virtuel = int(b['virtuel'], 16) if b.get('virtuel') is not None else None
                     targets = {int(x, 16) for x in b['cibles']}
                     named = wince_loaded.named_targets(data, base, virtuel, self.wince_proofs)
-                    targets = {x for x in targets if plausible_entry(data, x - base, disc, virtuel) or x in named}
+                    targets = {x for x in targets if cible_appelee(data, x, base, disc, virtuel) or x in named}
                     if targets:
                         bloc = {'base': base, 'data': data, 'file': b['fichier'], 'targets': targets, 'disc': disc}
                         if virtuel is not None: bloc['virtuel'] = virtuel
@@ -822,7 +1016,7 @@ class Learned:
                 if b.get('disc'): p['disc'] = True
                 for t in sorted(b['targets']):
                     if (lo <= t < hi and len(p['targets']) < MAX_BLOCK_TARGETS
-                            and (plausible_entry(p['data'], t - debut, bool(p.get('disc')), p['virtuel']) or t in named)):
+                            and (cible_appelee(p['data'], t, debut, bool(p.get('disc')), p['virtuel']) or t in named)):
                         p['targets'].add(t)
                 for a, z in ((b['base'], lo), (hi, b_fin)):
                     cibles = {t for t in b['targets'] if a <= t < z}
@@ -867,6 +1061,28 @@ class Learned:
             for t in sorted(trouves.get(b['file'], ())):
                 if t not in b['targets'] and len(b['targets']) < MAX_BLOCK_TARGETS:
                     b['targets'].add(t); nouveau += 1
+        return nouveau
+
+    def add_known_calls(self, boot: bytes, boot_base: int = 0x8C010000) -> int:
+        """Ajoute les fonctions qu'un code connu appelle dans un autre bloc ou
+        dans le programme principal (appels_par_constante) ; renvoie leur nombre.
+        Deux blocs peuvent venir de moments différents de la partie : la cible
+        doit être un début de fonction dans le bloc où elle tombe."""
+        def debut(data, t, base):
+            return plausible_entry(data, t - base, False) or _dans_du_code(data, t - base, base, True)
+        blocs = [b for b in self.blocks if b.get('virtuel') is None and b['data']]
+        appels = appels_par_constante(boot, boot_base)
+        for b in blocs: appels |= appels_par_constante(b['data'], b['base'])
+        nouveau = 0
+        for t in sorted(appels):
+            for b in blocs:
+                if (b['base'] <= t < b['base'] + len(b['data']) and t not in b['targets']
+                        and len(b['targets']) < MAX_BLOCK_TARGETS
+                        and debut(b['data'], t, b['base'])):
+                    b['targets'].add(t); nouveau += 1
+            if (boot_base <= t < boot_base + len(boot) - 4 and t not in self.main
+                    and debut(boot, t, boot_base)):
+                self.main.add(t); nouveau += 1
         return nouveau
 
     def merge_sessions(self, boot_end: int, *, boot_code: bytes | None = None) -> int:
@@ -982,7 +1198,7 @@ class Learned:
                 entry_base = owner['base'] if owner is not None else base
                 entry_virtuel = owner.get('virtuel') if owner is not None else virtuel
                 named = wince_loaded.named_targets(entry_data, entry_base, entry_virtuel, self.wince_proofs)
-                if not plausible_entry(entry_data, t - entry_base, disc, entry_virtuel) and t not in named:
+                if not cible_appelee(entry_data, t, entry_base, disc, entry_virtuel) and t not in named:
                     continue
                 if owner is None:
                     owner = {'base': base, 'data': data, 'file': _nom_bloc(base, data, virtuel),
@@ -1058,7 +1274,7 @@ def fusionner_paquet(learned: 'Learned', paquet: Path, boot_sha1: str) -> int:
                 if nom != _nom_bloc(base, octets, virtuel): continue
                 disc = b.get('source') != 'fenetre'
                 named = wince_loaded.named_targets(octets, base, virtuel, learned.wince_proofs)
-                cibles = {t for t in cibles if plausible_entry(octets, t-base, disc, virtuel) or t in named}
+                cibles = {t for t in cibles if cible_appelee(octets, t, base, disc, virtuel) or t in named}
                 if not cibles: continue
                 bloc = {'base': base, 'data': octets, 'file': nom,
                         'targets': cibles, 'disc': disc}
@@ -1067,7 +1283,7 @@ def fusionner_paquet(learned: 'Learned', paquet: Path, boot_sha1: str) -> int:
                 nouveau += len(cibles)
             else:
                 named = wince_loaded.named_targets(existant['data'], existant['base'], existant.get('virtuel'), learned.wince_proofs)
-                cibles = {t for t in cibles if plausible_entry(existant['data'], t-existant['base'],
+                cibles = {t for t in cibles if cible_appelee(existant['data'], t, existant['base'],
                           bool(existant.get('disc')), existant.get('virtuel')) or t in named}
                 plus = cibles - existant['targets']
                 existant['targets'] |= plus; nouveau += len(plus)
@@ -1123,8 +1339,46 @@ def sync_tree(src: Path, dst: Path):
 FUNC_DEF = re.compile(r'^void (L[0-9a-f]{12}_func_8C[0-9A-F]{6})\(SH4CPU \*cpu\) \{', re.M)
 
 
-def translate_block(block: dict, work: Path, recompile, stage: Path, translator: str = '') -> list[tuple[int, str, bytes, bytes]]:
-    """Translate one learned RAM block into renamed sources inside stage."""
+_REGISTRES: dict[str, tuple[str, bytes, str]] = {}
+
+
+def _registre(metadonnees: bytes, data: bytes, prefix: str) -> tuple[dict, str]:
+    """registry_from_metadata et son texte, gardés tant que ni les métadonnées
+    ni les octets du bloc ne changent. 5 s par gros bloc : à chaque essai, les
+    11 blocs de Jet Set Radio étaient refaits pour un ou deux vraiment changés."""
+    import pickle
+    h = hashlib.sha256(len(metadonnees).to_bytes(8, 'little') + metadonnees)
+    h.update(data)
+    garde = _REGISTRES.get(prefix)
+    if garde is None or garde[0] != h.hexdigest():
+        registry = registry_from_metadata(json.loads(metadonnees.decode('utf-8')), data, prefix)
+        garde = (h.hexdigest(), pickle.dumps(registry), json.dumps(registry, sort_keys=True, separators=(',', ':')))
+        _REGISTRES[prefix] = garde
+    return pickle.loads(garde[1]), garde[2]
+
+
+def translate_blocks(blocks: list[dict], work: Path, recompile, stage: Path, translator: str = '',
+                     setjmp: dict | None = None, taches: int = 1) -> list:
+    """Traduit les blocs, plusieurs à la fois : chacun est un programme à part.
+
+    Jet Set Radio a 11 blocs de 20 à 40 s chacun, traduits l'un après l'autre
+    sur un seul cœur. Le rangement dans stage reste dans l'ordre des blocs :
+    le résultat ne dépend pas de celui qui finit le premier."""
+    setjmp = setjmp or {}
+    if taches > 1 and len(blocks) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(min(taches, len(blocks))) as equipe:
+            # Les plus gros d'abord : le dernier à finir fixe l'attente.
+            ordre = sorted(blocks, key=lambda b: -len(b['data']))
+            list(equipe.map(lambda b: _traduire_bloc(b, work, recompile, translator, setjmp.get(_key(b), ())), ordre))
+    lignes = []
+    for block in blocks:
+        lignes += translate_block(block, work, recompile, stage, translator, setjmp.get(_key(block), ()))
+    return lignes
+
+
+def _traduire_bloc(block: dict, work: Path, recompile, translator: str = '', setjmp=()) -> Path:
+    """Traduction d'un bloc dans son propre dossier ; rien à faire s'il n'a pas changé."""
     key = _key(block)
     out = work / 'blocs' / key
     # Un programme lu sur le disque nomme lui-même ses fonctions de tâche dans
@@ -1134,13 +1388,16 @@ def translate_block(block: dict, work: Path, recompile, stage: Path, translator:
         targets |= code_constants(block['data'], block['base'])
         targets |= table_pointers(block['data'], block['base'])
         targets |= indexed_table_pointers(block['data'], block['base'])
+        targets |= fonctions_apres_fin(block['data'], block['base'])
     if block.get('virtuel') is not None:
         # Un module Windows CE nomme ses fonctions par leur adresse virtuelle.
         targets |= fonctions_du_module(block['data'], block['base'], block['virtuel'])
     targets_text = ''.join(f'0x{t:08X}\n' for t in sorted(targets))
     marker = out / 'cibles.txt'
     runtime_pc_literals = block.get('virtuel') is not None
-    stamp = f'# {translator} {FORMAT} {GATE_POLICY} runtime-pc-literals={int(runtime_pc_literals)}\n' + targets_text
+    externes = ','.join(f'{x:08X}' for x in setjmp)
+    stamp = (f'# {translator} {FORMAT} {GATE_POLICY} runtime-pc-literals={int(runtime_pc_literals)}'
+             + (f' setjmp={externes}' if externes else '') + '\n' + targets_text)
     if not (marker.is_file() and marker.read_text(encoding='ascii') == stamp):
         if out.exists(): shutil.rmtree(out)
         out.mkdir(parents=True)
@@ -1150,14 +1407,23 @@ def translate_block(block: dict, work: Path, recompile, stage: Path, translator:
             recompile(out / 'bloc.bin', out / 'src/game', out / 'include/game', block['base'],
                       out / 'entrees.txt', runtime_pc_literals=True)
         else:
-            recompile(out / 'bloc.bin', out / 'src/game', out / 'include/game', block['base'], out / 'entrees.txt')
+            recompile(out / 'bloc.bin', out / 'src/game', out / 'include/game', block['base'], out / 'entrees.txt',
+                      **({'setjmp_externes': externes} if externes else {}))
         marker.write_text(stamp, encoding='ascii')
+    return out
+
+
+def translate_block(block: dict, work: Path, recompile, stage: Path, translator: str = '',
+                    setjmp=()) -> list[tuple[int, str, bytes, bytes]]:
+    """Translate one learned RAM block into renamed sources inside stage."""
+    key = _key(block)
+    out = _traduire_bloc(block, work, recompile, translator, setjmp)
+    runtime_pc_literals = block.get('virtuel') is not None
     import json
     metadata_path = out / 'src/game' / FILENAME
     if not metadata_path.is_file():
         raise ValueError('Complete emitted identity metadata is required; regenerate this translation.')
-    metadata = json.loads(metadata_path.read_text(encoding='utf-8'))
-    registry = registry_from_metadata(metadata, block['data'], f'L{key}')
+    registry, registry_text = _registre(metadata_path.read_bytes(), block['data'], f'L{key}')
     by_name = {entry['name']: entry for entry in registry['entries']}
     header = (out / 'include/game/game_functions.h').read_text(encoding='utf-8')
     defined = set(re.findall(r'\bvoid func_(8C[0-9A-F]{6})\(', header))
@@ -1203,7 +1469,7 @@ def translate_block(block: dict, work: Path, recompile, stage: Path, translator:
                 row = dict(row, virtual_block=True)
             entries.append(row)
     registry_path = stage / 'src/game' / ('guards-' + key + '.json')
-    _write_if_changed(registry_path, json.dumps(registry, sort_keys=True, separators=(',', ':')))
+    _write_if_changed(registry_path, registry_text)
     if nouveaux_legers:
         # Une fonction géante du bloc reste compilée sans optimisation (voir
         # pal-prototype/CMakeLists.txt) : sous son nouveau nom aussi.
@@ -1228,7 +1494,7 @@ def patch_dispatch(stage: Path):
     path = stage / 'src/game/dispatch_table.c'
     text = path.read_text(encoding='utf-8')
     if 'phantom_learned_function' in text:
-        checked = _test_stop_on_unresolved(add_checked_tail_resolver(_virtual_lookup(text)))
+        checked = _interprete(_call_frames(_guard_memo(_test_stop_on_unresolved(add_checked_tail_resolver(_virtual_lookup(text))))))
         if checked != text:
             path.write_text(checked, encoding='utf-8', newline='\n')
         return
@@ -1273,7 +1539,7 @@ def patch_dispatch(stage: Path):
                         '              if (cpu->r[15] != sp0 || (sh4_sp_loads != sp_loads && cpu->pr != ret))\n'
                         '                  phantom_stack_switched(cpu, sp0, ret, sh4_sp_loads != sp_loads); }\n', 1)
     text = text.replace(miss, '    else {\n        phantom_unresolved(cpu);\n' + miss[len('    else {\n'):], 1)
-    text = _test_stop_on_unresolved(add_checked_tail_resolver(_virtual_lookup(text)))
+    text = _interprete(_call_frames(_guard_memo(_test_stop_on_unresolved(add_checked_tail_resolver(_virtual_lookup(text))))))
     path.write_text(text, encoding='utf-8', newline='\n')
 
 
@@ -1311,9 +1577,110 @@ static void phantom_test_stop_on_unresolved(SH4CPU *cpu) {
     return text.replace(recorder, guarded).replace(anchor, helper + anchor, 1)
 
 
+def _guard_memo(text: str) -> str:
+    """Le répartiteur réutilise la dernière preuve tant que rien n'a changé
+    (recompiler/sh4_guard_memo.h). La sélection complète, inchangée, n'est
+    refaite que sinon ; dans l'appel ordinaire comme dans le saut terminal."""
+    if 'sh4_memo_find' in text:
+        return text
+    include = '#include <stddef.h>\n'
+    select = '    void (*fn)(SH4CPU *cpu) = find_function(lookup);\n'
+    outer = '    uint32_t outer_reloc = sh4_reloc;\n'
+    changed = '    int original_changed = fn && '
+    done = '    if (original_changed && !fn) phantom_replaced_boot(cpu);\n'
+    if text.count(include) != 1 or any(text.count(part) != 2 for part in (select, outer, changed, done)):
+        raise RuntimeError('Table de répartition Dreamcast inattendue pour les gardes mémorisées.')
+    text = text.replace(include, include + '#include "recompiler/sh4_guard_memo.h"\n', 1)
+    text = text.replace(select, '    const uint32_t memo_lookup = lookup;\n'
+                        '    uint32_t memo_reloc = 0;\n'
+                        '    int original_changed = 0;\n'
+                        '    void (*fn)(SH4CPU *cpu) = sh4_memo_find ? sh4_memo_find(cpu, lookup, &memo_reloc) : NULL;\n'
+                        '    void (*const memo_fn)(SH4CPU *cpu) = fn;\n'
+                        '    if (!fn) {\n'
+                        '        if (sh4_memo_begin) sh4_memo_begin(cpu);\n'
+                        '        fn = find_function(lookup);\n'
+                        '    }\n')
+    text = text.replace(outer, outer + '    if (memo_fn) sh4_reloc = memo_reloc;\n    else {\n')
+    text = text.replace(changed, '    original_changed = fn && ')
+    return text.replace(done, '    if (sh4_memo_store) sh4_memo_store(cpu, memo_lookup, sh4_reloc, fn);\n    }\n' + done)
+
+
+def _call_frames(text: str) -> str:
+    """Chaque appel du répartiteur garde son adresse de retour et sa pile
+    (recompiler/sh4_call_frame.h) : un saut calculé vers les deux est un retour
+    (jmp @r2 après sts pr,r2), et un RTS qui vise une autre adresse continue
+    là-bas avant de rendre la main à l'appelant."""
+    if 'sh4_call_frame_open' in text:
+        return text
+    include = '#include <stddef.h>\n'
+    handled = '    if (sh4_handle_instruction_exception(cpu)) return;\n'
+    tail = '    if (sh4_handle_instruction_exception(cpu)) return phantom_native_handled;\n'
+    noop = 'static void phantom_native_handled(SH4CPU *cpu) {(void)cpu;}\n'
+    switched = ('cpu->r[15] != {sp} || (sh4_sp_loads != sp_loads && cpu->pr != {ret}))\n'
+                '{pad}    phantom_stack_switched(cpu, {sp}, {ret}, sh4_sp_loads != sp_loads);')
+    plain = ('    if (fn) { uint32_t sp0 = cpu->r[15], ret = cpu->pr, sp_loads = sh4_sp_loads; fn(cpu);\n'
+             '              if (' + switched.format(sp='sp0', ret='ret', pad=' ' * 14) + ' }\n')
+    # La variante des jeux livrés (DCRECOMP_ABI_CHECK, pal-prototype/CMakeLists.txt).
+    checked = ('        fn(cpu);\n        if (' + switched.format(sp='saved[7]', ret='from', pad=' ' * 8) + '\n')
+    if any(text.count(part) != 1 for part in (include, handled, tail, noop, plain, checked)):
+        raise RuntimeError('Table de répartition Dreamcast inattendue pour les appels en cours.')
+    # Une remontée native (retour d'appel système de Windows CE) revient ici
+    # sans passer par la fin des appels plus bas.
+    restore = '    { Sh4CallFrame *outer_frames = sh4_call_frames;\n' \
+              '      if (sh4_handle_instruction_exception(cpu)) { sh4_call_frames = outer_frames; return; } }\n'
+    text = text.replace(include, include + '#include "recompiler/sh4_call_frame.h"\n'
+                        'void (*phantom_checked_native_tail(SH4CPU *cpu))(SH4CPU*);\n', 1)
+    text = text.replace(handled, restore, 1)
+    text = text.replace(tail, restore.replace('return;', 'return phantom_native_handled;')
+                        + '    if (sh4_jump_returns(cpu)) return phantom_native_returned;\n', 1)
+    text = text.replace(noop, noop + '/* Le saut rend la main : mêmes registres qu\'après un RTS. */\n'
+                        'static void phantom_native_returned(SH4CPU *cpu) {cpu->pr = cpu->pc; sh4_rts_completed(cpu);}\n'
+                        '/* Il part chez une autre tâche : phantom_stack_switched prend PC, PR est déjà le sien. */\n'
+                        'int sh4_jump_switches(SH4CPU *cpu) {return sh4_jump_to_task(cpu) && (sh4_jump_switched = 1);}\n', 1)
+
+    def loop(sp, ret):
+        return ('        Sh4CallFrame frame;\n'
+                '        sh4_call_frame_open(&frame, cpu);\n'
+                '        for (;;) {\n'
+                '            fn(cpu);\n'
+                '            unsigned switches = sh4_stack_switches;   /* cette fin d\'appel-ci change-t-elle de tâche ? */\n'
+                '            if (' + switched.format(sp=sp, ret=ret, pad=' ' * 12) + '\n'
+                '            if (sh4_stack_switches != switches || !sh4_return_elsewhere(cpu, &frame)) break;\n'
+                '            /* Cible inconnue : signalée et apprise, puis retour comme avant. */\n'
+                '            uint32_t unknown = sh4_unresolved_count;\n'
+                '            fn = phantom_checked_native_tail(cpu);\n'
+                '            if (sh4_unresolved_count != unknown) break;\n'
+                '        }\n'
+                '        sh4_call_frame_close(&frame);\n')
+    text = text.replace(checked, loop('saved[7]', 'from'), 1)
+    return text.replace(plain, '    if (fn) {\n'
+                        '        uint32_t sp0 = cpu->r[15], ret = cpu->pr, sp_loads = sh4_sp_loads;\n'
+                        + loop('sp0', 'ret') + '    }\n', 1)
+
+
 # Code appris dans une autre disposition des pages Windows CE (voir
 # emission_identity.layout_source) : même adresse virtuelle, autre place
 # physique. lookup devient la place traduite choisie, donc sh4_reloc aussi.
+def _interprete(text: str) -> str:
+    """Un appel que rien ne traduit est exécuté instruction par instruction
+    (pal-prototype/interprete.c) au lieu d'être sauté. Le choix se fait dans la
+    sélection complète : la mémoire des preuves le garde comme une traduction."""
+    if 'sh4_interprete_choix' in text:
+        return text
+    include = '#include "recompiler/sh4_guard_memo.h"\n'
+    chosen = ("        sh4_reloc = fn && (cpu->mmucr & 1u) && (cpu->pc < 0x80000000u || cpu->pc >= 0xC0000000u) "
+              "? cpu->pc - lookup : 0;\n    }\n    if (sh4_memo_store)")
+    if text.count(include) != 1 or text.count(chosen) != 2:
+        raise RuntimeError('Table de répartition Dreamcast inattendue pour l’interpréteur.')
+    # Référence faible : une table liée sans le moteur complet (essais) signale
+    # l'appel inconnu comme avant.
+    text = text.replace(include, include + 'extern void (*sh4_interprete_choix(SH4CPU *cpu, uint32_t lookup, int replaced))(SH4CPU *cpu) '
+                                           '__attribute__((weak));\n')
+    stored = '    }\n    if (sh4_memo_store)'
+    return text.replace(chosen, chosen[:-len(stored)]
+                        + '        if (!fn && sh4_interprete_choix) fn = sh4_interprete_choix(cpu, lookup, original_changed);\n' + stored)
+
+
 LEARNED_LOOKUP = '        fn = phantom_learned_function(cpu, lookup);\n'
 VIRTUAL_LOOKUP = '        if (!fn) fn = phantom_learned_virtual(cpu, &lookup);\n'
 VIRTUAL_DECLARATION = 'void (*phantom_learned_virtual(SH4CPU *cpu, uint32_t *key))(SH4CPU *cpu);\n'
@@ -1454,7 +1821,7 @@ def _valid_learning_records(out: Path, code: bytes, known_blocks: list[dict] | N
                         disc = True
                         break
             named = wince_loaded.named_targets(data, base, virtual, proofs)
-            if not plausible_entry(data, target - base, disc, virtual) and target not in named:
+            if not cible_appelee(data, target, base, disc, virtual) and target not in named:
                 return False
         else:
             return False

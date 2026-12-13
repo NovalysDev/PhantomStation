@@ -35,6 +35,8 @@ typedef struct {uint32_t r[16],pc,pr,fpscr;} SH4CPU;
 typedef struct {unsigned char ctx[256];int owner,irq_depth;uintptr_t mark;uint64_t scope;int native_expired;} ResumePoint;
 typedef struct {uint32_t start_pc,start_pr; int alive;ResumePoint *restart;} GuestThread;
 static GuestThread g_threads[1];
+static uint32_t sh4_rte_count, sh4_rte_pc; static int g_instruction_exceptions, g_guest_return_kind;
+enum { GUEST_RETURN_NONE, GUEST_RETURN_RTS, GUEST_RETURN_RTE };
 /* These return-path cases start without an expired context. The real restart
  * path is covered by the Windows-fiber probe; fail if it is entered here. */
 static int sh4_irq_depth(void){fputs("unexpected context restart\n",stderr);exit(23);}
@@ -87,7 +89,15 @@ static void sh4_call_indirect(SH4CPU *cpu) {
     if(call_count==8) exit(22);
     calls[call_count++]=cpu->pc;
     if(call_count==1) {
-        if(dino_return) dino_scheduler_epilogue(cpu);
+        if(dino_return==1) dino_scheduler_epilogue(cpu);
+        else if(dino_return>=2) {
+            /* Windows CE : RTE vers le programme, PR resté dans le noyau. */
+            g_instruction_exceptions=dino_return!=3; g_guest_return_kind=GUEST_RETURN_RTE;
+            cpu->pc=sh4_rte_pc=expected_return; sh4_rte_count+=dino_return!=4;
+            cpu->pr=0x8C012286u;
+            if(dino_return==5) g_guest_return_kind=GUEST_RETURN_RTS;
+            if(dino_return==6) cpu->pc=0x8C013000u;
+        }
         else cpu->pr=expected_return;
     } else cpu->pr=0;
 }
@@ -123,14 +133,16 @@ class ThreadReturnTests(unittest.TestCase):
         source = (HERE / 'pal-prototype/threads.c').read_text(encoding='utf-8')
         entry = extract_function(source, 'static void WINAPI thread_main(void *param) {')
         path = Path(cls.work.name) / 'thread_return.c'
-        path.write_text(PREAMBLE + entry + MAIN, encoding='utf-8')
+        core = (HERE / 'dcrecomp/src/recompiler/sh4_cpu.c').read_text(encoding='utf-8')
+        ended = extract_function(core, 'int sh4_ended_by_rte(const SH4CPU *cpu, uint32_t avant) {')
+        path.write_text(PREAMBLE + ended + '\n' + entry + MAIN, encoding='utf-8')
         cls.executable = path.with_suffix('.exe')
         result = subprocess.run([str(COMPILER), '-std=c11', '-O0', str(path), '-o', str(cls.executable)],
                                 capture_output=True, text=True, timeout=60)
         if result.returncode:
             raise RuntimeError(result.stdout + result.stderr)
 
-    def run_return(self, entry, initial_pr, restored_pr, dino=False):
+    def run_return(self, entry, initial_pr, restored_pr, dino=0):
         result = subprocess.run([str(self.executable), hex(entry), hex(initial_pr), hex(restored_pr), str(int(dino))],
                                 capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -163,6 +175,15 @@ class ThreadReturnTests(unittest.TestCase):
         self.assertEqual(value['calls'], [0x8C17C634, 0x8C17C6A4])
         value = self.run_return(0x8C15F908, 0, 0)
         self.assertEqual(value['calls'], [0x8C15F908])
+
+    def test_windows_ce_system_call_resumes_the_program_at_its_rte(self):
+        """Nightmare Creatures II : PR (8C012286, noyau) n'est pas la suite du programme."""
+        value = self.run_return(0x8C016C10, 0x8C012276, 0x01E187A0, dino=2)
+        self.assertEqual(value['calls'], [0x8C016C10, 0x01E187A0])
+        # Autre jeu, RTE d'avant, fin par RTS, ou code appelé après le RTE : PR, comme avant.
+        for cas in (3, 4, 5, 6):
+            with self.subTest(cas=cas):
+                self.assertEqual(self.run_return(0x8C016C10, 0x8C012276, 0x01E187A0, dino=cas)['calls'], [0x8C016C10, 0x8C012286])
 
 
 if __name__ == '__main__':

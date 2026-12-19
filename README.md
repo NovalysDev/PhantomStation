@@ -8,6 +8,8 @@ PhantomStation brings several existing recompilation and native-port projects in
 
 > **Test release:** all supported consoles can have bugs. Dreamcast support has been added and remains especially experimental. Press **F10** to report an issue.
 
+> **Version 1.0.15 — 19 December 2026:** the launcher shows its version and why an update check failed. The controllers window no longer freezes PhantomStation and shows connected controllers on players 1 and 2. [Details and checks](docs/updates/2026-12-19-release-1.0.15.md).
+
 > **Version 1.0.14:** startup sounds are available again for all six consoles, including after an automatic update from 1.0.13.
 
 > **Version 1.0.13 — 19 December 2026:** automatic updates through GitHub, including engine updates. Install 1.0.13 by hand once: older versions cannot update themselves. [Details and checks](docs/updates/2026-12-19-release-1.0.13.md).

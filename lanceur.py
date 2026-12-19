@@ -657,6 +657,13 @@ class App:
             nav = button(sidebar, title, lambda k=key: self.select_navigation(k), width=152, anchor='w')
             nav.pack(fill='x', padx=12, pady=4)
             self.nav_buttons[key] = nav
+        # Numéro de la version et résultat de la recherche de mise à jour, toujours visibles.
+        self.update_state = ('checking', None)
+        self.update_status = tk.StringVar(value=self.update_status_text())
+        update_label = ctk.CTkLabel(sidebar, textvariable=self.update_status, text_color='#8fa6bf', font=('Segoe UI', 9),
+                                    anchor='w', justify='left', wraplength=160)
+        update_label._phantom_no_translate = True
+        update_label.pack(side='bottom', fill='x', padx=16, pady=(0, 12))
         ctk.CTkLabel(sidebar, text=tr('VERSION DE TEST\nDes bugs peuvent survenir sur toutes les consoles.'),
                      text_color='#f7c66b', font=('Segoe UI', 10, 'bold'), anchor='w', justify='left',
                      wraplength=160).pack(side='bottom', fill='x', padx=16, pady=(0, 16))
@@ -976,6 +983,7 @@ The selected interface language does not translate the game itself: the game lan
             messagebox.showerror(tr('Impossible d’enregistrer la langue'), str(exc), parent=self.root)
             return
         self.retranslate_widgets(self.root)
+        self.show_update_status(*self.update_state)
         self.root.title(tr(self.root.title()))
         self.disc_help.set(tr(DISC_FORMAT_HELP.get(self.console.get(), DISC_FORMAT_HELP['PS1'])))
         self.output_text.set(tr('Dossier : ') + str(console_directory(self.output_dir, self.console.get())))
@@ -1020,6 +1028,21 @@ The selected interface language does not translate the game itself: the game lan
         self.update_navigation()
         if key == 'library': self.library.refresh()
 
+
+    def update_status_text(self):
+        kind, detail = self.update_state
+        text = 'Version ' + '.'.join(map(str, phantom_updates.local_version()))
+        if kind == 'checking': return text + '\n' + tr('Recherche de mise à jour…')
+        if kind == 'current': return text + ' · ' + tr('à jour')
+        if kind == 'available': return text + '\n' + tr('Mise à jour disponible : ') + str(detail)
+        detail = str(detail or '').removeprefix('Impossible de vérifier les mises à jour : ')
+        if len(detail) > 140: detail = detail[:139] + '…'
+        return text + '\n' + tr('Mises à jour : vérification impossible') + ('\n' + detail if detail else '')
+
+    def show_update_status(self, kind, detail=None):
+        self.update_state = (kind, detail)
+        try: self.update_status.set(self.update_status_text())
+        except (AttributeError, tk.TclError): pass
 
     def refresh_startup_sound(self):
         selected = startup_audio.selected_path(self.sound_console.get())

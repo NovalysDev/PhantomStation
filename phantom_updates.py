@@ -3,7 +3,7 @@
 Depuis la 1.0.13 elles passent par GitHub : le manifeste signé est dans le dépôt
 (mises-a-jour/manifest.json, branche main) et l'archive est jointe à la version publiée.
 Une version installée n'accepte que les fichiers du programme listés ci-dessous."""
-import base64, ctypes, hashlib, hmac, io, json, os, re, shutil, stat, subprocess, sys, tempfile, urllib.parse, urllib.request, uuid, zipfile
+import base64, ctypes, hashlib, hmac, io, json, os, re, shutil, socket, ssl, stat, subprocess, sys, tempfile, urllib.error, urllib.parse, urllib.request, uuid, zipfile
 from pathlib import Path, PurePosixPath
 
 BASE = Path(__file__).resolve().parent
@@ -62,9 +62,32 @@ class GitHubRedirect(urllib.request.HTTPRedirectHandler):
         if target.scheme != 'https' or target.hostname not in REDIRECT_HOSTS: return None
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
+# Autorités de certification fournies avec le paquet, en plus de celles de Windows : un Windows
+# fraîchement installé ne contient pas toujours celle de GitHub, et Python ne la télécharge pas.
+CA_BUNDLES = (BASE / 'toolchain' / 'python' / 'Lib' / 'site-packages' / 'pip' / '_vendor' / 'certifi' / 'cacert.pem',)
+
+def ssl_context():
+    context = ssl.create_default_context()
+    for bundle in CA_BUNDLES:
+        if bundle.is_file():
+            try: context.load_verify_locations(cafile=str(bundle))
+            except (OSError, ssl.SSLError): pass
+    return context
+
+def reason(exc):
+    """Cause lisible d'une recherche de mise à jour qui échoue."""
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) and not isinstance(exc, urllib.error.HTTPError) else exc
+    if isinstance(exc, urllib.error.HTTPError): return 'le serveur répond ' + str(exc.code)
+    if isinstance(cause, ssl.SSLCertVerificationError): return 'certificat du site refusé (' + str(cause.verify_message or cause) + ')'
+    if isinstance(cause, ssl.SSLError): return 'connexion sécurisée impossible (' + str(cause) + ')'
+    if isinstance(cause, (socket.timeout, TimeoutError)): return 'pas de réponse à temps'
+    if isinstance(cause, socket.gaierror): return 'site introuvable (pas d’Internet ?)'
+    if isinstance(cause, OSError): return 'connexion impossible (' + str(cause) + ')'
+    return exc.__class__.__name__ + (' : ' + str(exc) if str(exc) else '')
+
 def fetch(url, maximum, progress=None):
     request = urllib.request.Request(url, headers={'User-Agent': 'PhantomStation-Update/1', 'Accept': 'application/octet-stream'})
-    with urllib.request.build_opener(GitHubRedirect()).open(request, timeout=20) as response:
+    with urllib.request.build_opener(GitHubRedirect(), urllib.request.HTTPSHandler(context=ssl_context())).open(request, timeout=20) as response:
         if urllib.parse.urlsplit(response.geturl()).hostname not in REDIRECT_HOSTS | {'raw.githubusercontent.com'}:
             raise UpdateError('Adresse de mise à jour inattendue.')
         chunks = []; received = 0
@@ -144,7 +167,7 @@ def check_update():
         if type(size) is not int or not 0 < size <= MAX_ARCHIVE: raise UpdateError('Taille invalide.')
         return manifest
     except UpdateError: raise
-    except (OSError, ValueError, TypeError, KeyError) as exc: raise UpdateError('Impossible de vérifier les mises à jour.') from exc
+    except (OSError, ValueError, TypeError, KeyError) as exc: raise UpdateError('Impossible de vérifier les mises à jour : ' + reason(exc) + '.') from exc
 
 def allowed(name):
     if not isinstance(name, str) or '\\' in name or '\x00' in name: return False
@@ -155,7 +178,8 @@ def allowed(name):
     return name in ROOT_FILES or name in EXTRA_FILES or name in PS2_ENGINE_FILES or name.startswith(ENGINE_DIRS)
 
 def download_update(manifest, progress=None):
-    data = fetch(RELEASE_BASE + 'v' + manifest['version'] + '/' + manifest['fichier'], min(MAX_ARCHIVE, manifest['taille']), progress)
+    try: data = fetch(RELEASE_BASE + 'v' + manifest['version'] + '/' + manifest['fichier'], min(MAX_ARCHIVE, manifest['taille']), progress)
+    except OSError as exc: raise UpdateError('Téléchargement impossible : ' + reason(exc) + '.') from exc
     if len(data) != manifest['taille'] or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), manifest['sha256']):
         raise UpdateError('Le téléchargement est incomplet ou son empreinte est incorrecte.')
     return data

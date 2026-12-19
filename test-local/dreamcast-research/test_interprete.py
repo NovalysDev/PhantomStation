@@ -53,7 +53,7 @@ BANC = r'''
 #include <stdlib.h>
 #include <string.h>
 #define CHECK(x) do { if(!(x)){printf("ligne %d : %s\n",__LINE__,#x);return 1;} } while(0)
-uint32_t sh4_reloc, sh4_sp_loads, sh4_unresolved_count;
+uint32_t sh4_reloc, sh4_sp_loads, sh4_unresolved_count; uint32_t sh4_read_seq;  /* tours des boucles sans mémoire */
 #define TAILLE 0x20000u
 static uint8_t memoire[TAILLE];
 static uint32_t effets;

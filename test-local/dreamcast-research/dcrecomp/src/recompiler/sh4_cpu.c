@@ -664,6 +664,23 @@ static int mmu_exception(SH4CPU *cpu, uint32_t addr, Sh4MmuAccess access, Sh4Mmu
  * translated yet the call is reported as unresolved, which is what lets
  * learning find it; until then the channel is left alone after a few
  * refusals. */
+/* Windows CE : les opérations indivisibles (InterlockedIncrement, la prise et
+ * la remise d'un bloc dans une réserve du noyau...) sont de courtes suites
+ * d'instructions rangées entre 0x5B80 et 0x5C00, une par tranche de 8 octets.
+ * Le gestionnaire d'interruption du noyau ramène SPC au début de la tranche
+ * quand il interrompt l'une d'elles (0x8C01274A chez Nightmare Creatures II :
+ * SPC < 0x5C00, >= 0x5B80, pair, puis SPC &= ~7) : elle est recommencée.
+ * Ici, le code natif reprend où il en était, au milieu de la suite. Si le
+ * noyau a changé de tâche pendant l'interruption, une autre tâche a pu
+ * prendre le même bloc : Nightmare Creatures II donnait ainsi à deux appels
+ * système le même bloc d'appel du noyau, et l'un revenait à l'adresse de
+ * retour de l'autre, puis à 0 (16/12/2026, environ 2 démarrages sur 100).
+ * L'interruption attend donc la fin de la suite (cpu->pc reste sur l'entrée
+ * de la fonction appelée jusqu'à son RTS) : elle arrive quelques instructions
+ * plus tard, ce qui revient au même pour le jeu que le recommencement. */
+static int zone_indivisible(const SH4CPU *cpu) {
+    return g_instruction_exceptions && cpu->pc - 0x5B80u < 0x80u;
+}
 static int tmu_deliver(SH4CPU *cpu) {
     int best = -1; unsigned prio = 0;
     for (int ch = 0; ch < 3; ch++) {
@@ -931,6 +948,7 @@ void sh4_poll_irq(SH4CPU *cpu) {
           dc_spg_poll(g_hardware);
           }
       } }
+    if (zone_indivisible(cpu)) return;
     if (g_accurate_p4 && tmu_deliver(cpu)) return;
     if (!g_irq_handler) return;
 

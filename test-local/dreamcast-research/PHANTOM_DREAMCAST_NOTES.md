@@ -1847,3 +1847,68 @@ Bureau, avec le cache SR2 existant, sans remplacer les jeux ou sauvegardes perso
   en jeu (cellule, pause) ; Tomb Raider La Révélation Finale, Chronicles et Sur les
   Traces de Lara Croft : films, titre, en jeu, inventaire, 32 à 41 images/s.
 - Outils et journaux : `work/a1212/`.
+
+### 16 décembre : interruptions pendant les boucles d'attente (House of the Dead 2)
+
+- **Symptôme** : House of the Dead 2 se figeait environ 3 démarrages sur 100, vers 20 s
+  (écran fixe, boucle en 8C462FA2, pointeur de scénario 0C27B698 nul). Ancienne version
+  aussi (22 sur 600 démarrages).
+- **Cause** : le moteur ne regarde les interruptions qu'aux accès à la mémoire (un sur
+  256). La temporisation « dt r4 / bf » du jeu (8C0AD474, 50 000 tours entre deux
+  questions au lecteur) n'en fait aucun. L'interruption d'image tombait donc toujours
+  dans le code d'après, dont le serveur bas niveau de la bibliothèque de fichiers CRI
+  (8C0BF9F6, appelé sans verrou). Entre « morceau du tampon pris » (GetChunk, retour en
+  8C0BF986) et « lecture envoyée », l'interruption relançait ce serveur sur la même
+  demande : longueur 0 écrite dans la demande (0C51DE14 + 0x28), morceau de 0x800 octets
+  perdu, lecture du répertoire 0x3DD96 jamais envoyée, mauvais fichiers chargés.
+- **Correctif** (traducteur, avec `--irq-on-sr`) : le saut arrière d'une boucle de
+  256 octets au plus, sans lecture, écriture ni appel, appelle `sh4_tour_sans_memoire`
+  (sh4_cpu.h) : chaque tour compte comme un accès. Le texte ne change pas pour les
+  autres boucles ni sans `--irq-on-sr`. House of the Dead 2 : 136 boucles concernées.
+- **Preuves** : `test_boucle_sans_memoire` (14 cas, 14 défauts volontaires vus par
+  `work/a1212/mutations_boucle.py`). House of the Dead 2 : 0 lecture perdue sur 882
+  démarrages (avant : 24 sur 900).
+- **Outils** : `work/a1212/court_hotd2.py` (démarrages de 2,5 s, cinq à la fois),
+  `vue_ram.py` (désassemble une photo de la mémoire), traces `PHANTOM_DC_GD_TRACE`,
+  `PHANTOM_DC_EXC_TRACE`, `DCRECOMP_TEST_POLL_WATCH`, `PHANTOM_DC_RAM_A`.
+
+### 16 décembre (soir) : opérations indivisibles de Windows CE (Nightmare Creatures II)
+
+- **Symptôme** : Nightmare Creatures II s'arrêtait environ 1,5 fois sur 100 essais d'une
+  minute, vers 40 s, sur « instruction exception returned to its fault: 00000000 ».
+  L'appel système FFFFEFEB de la tâche principale (appel vers un autre programme, retour
+  attendu 01D95420) revenait à 01E18EDC, l'adresse de retour d'une attente faite par une
+  autre tâche, puis à 0.
+- **Cause** : le noyau range le retour de chaque appel dans un bloc pris dans une
+  réserve (pCurThd+0x18 → bloc, retour à +4). Le même bloc avait été donné à deux appels
+  en cours. La prise et la remise d'un bloc sont des opérations indivisibles de Windows
+  CE, rangées entre 0x5B80 et 0x5C00 (une par tranche de 8 octets, appelées par exemple
+  depuis 8C015556 et 8C015986). Le gestionnaire d'interruption (8C01274A) et le changement
+  de tâche (8C01231A) ramènent le point de reprise au début de la tranche quand une
+  interruption tombe dedans : l'opération est recommencée. Le moteur, lui, reprenait le
+  code natif au milieu de l'opération. Si le noyau avait changé de tâche pendant
+  l'interruption, l'autre tâche prenait le même bloc.
+- **Correctif** (sh4_cpu.c, `zone_indivisible`) : sous Windows CE, `sh4_poll_irq` ne livre
+  aucune interruption tant que cpu->pc est entre 0x5B80 et 0x5C00 (cpu->pc reste sur
+  l'entrée de la fonction appelée jusqu'à son RTS). L'interruption arrive quelques
+  instructions plus tard, ce qui revient au même pour le jeu. Les horloges (son,
+  balayage) avancent toujours ; toutes les livraisons passent par `sh4_poll_irq`.
+- **Pas dû au moteur f6a1** (boucles sans mémoire) : l'ancienne version s'arrête aussi
+  (2 sur 120) ; ses 0 arrêt sur 29 du premier essai étaient de la chance.
+- **Preuves** : `test_zone_indivisible` (4 essais, 12 défauts volontaires vus par
+  `work/a1212/mutations_zone.py`). Essais d'une minute, dix à la fois, avec les appuis
+  du testeur : moteur corrigé (775f) 0 arrêt sur 120 ; ancienne version (2c9f) 2 arrêts
+  sur 120, dont le même retour à 0 ; avant la correction, 5 retours à 0 sur environ 360.
+  Copie de diagnostic corrigée : 0 retour à 0 sur 240, mais 1 lecture à une adresse
+  invalide (00E56789, code du jeu 0008B224) au second chargement d'une partie, après un
+  retour au menu par les appuis automatiques ; non revue sur le moteur corrigé.
+- **Autres jeux Windows CE** (recompilés le soir même, moteur 775f) : Sega Rally 2 et les
+  trois Tomb Raider. Sega Rally 2 avait la même faute au démarrage : le gestionnaire de
+  défaut MMU 8C012510 ne revenait pas à l'accès, pile finissant en 00005B90. Démarrages
+  courts : ancienne version 4 arrêts sur 280, moteur corrigé 1 sur environ 295 (même
+  message, vu une fois, au premier essai après la construction). Point encore ouvert :
+  une coupure qui ne passe pas par `sh4_poll_irq`, ou un défaut MMU à l'intérieur de la zone.
+- **Outils** : `work/a1212/repete.py` (essais d'une minute en parallèle, avec les appuis
+  du testeur, garde les journaux des arrêts). Les relevés de diagnostic (anneau
+  d'événements, contrôle fibre/tâche du noyau KData+0x94, blocs d'appel) ont servi dans
+  une copie du moteur et ne sont pas dans le vrai.

@@ -3173,6 +3173,54 @@
       "date": "2026-12-13",
       "verifie": true,
       "validation": "test_points_opaques : 22 cas lus au pixel, 16 defauts volontaires vus. Shenmue : visages justes dans toute la scene du debut."
+    },
+    {
+      "id": "dc-boucle-attente-sans-interruption",
+      "console": "DC",
+      "jeux": [
+        "The House of the Dead 2",
+        "*"
+      ],
+      "titre": "Interruption retardee hors d'une boucle d'attente sans acces memoire",
+      "symptome": "House of the Dead 2 se fige environ 3 demarrages sur 100, vers 20 s, sur un ecran fixe (pointeur de scenario 0C27B698 nul, boucle en 8C462FA2). Une lecture du disque (secteur 0x3DD96, un repertoire) n'est jamais envoyee.",
+      "cause": "Le moteur ne regarde les interruptions qu'aux acces memoire (un sur 256). La temporisation dt / bf du jeu n'en fait aucun : l'interruption d'image tombait dans le code d'apres, au milieu d'une demande de sa bibliotheque de fichiers (CRI), qui la traitait une deuxieme fois et perdait un morceau de son tampon.",
+      "correctif": "Le traducteur ajoute sh4_tour_sans_memoire au saut arriere d'une boucle de 256 octets au plus qui ne lit ni n'ecrit la memoire et n'appelle rien (--irq-on-sr) : chaque tour compte comme un acces, l'interruption tombe pendant l'attente comme sur la console.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/tools/static_recompile.py",
+        "motifs": [
+          "def boucle_sans_memoire(",
+          "BOUCLE_INTERDITS = {"
+        ]
+      },
+      "date": "2026-12-16",
+      "verifie": true,
+      "validation": "test_boucle_sans_memoire : 14 cas, 14 defauts volontaires vus. House of the Dead 2 : 0 lecture perdue sur 882 demarrages (avant : 24 sur 900, ancienne version 22 sur 600)."
+    },
+    {
+      "id": "dc-wince-operation-indivisible-coupee",
+      "console": "DC",
+      "jeux": [
+        "Nightmare Creatures II",
+        "Sega Rally 2",
+        "Tomb Raider - La Revelation Finale",
+        "Tomb Raider Chronicles",
+        "Tomb Raider - Sur les Traces de Lara Croft",
+        "*"
+      ],
+      "titre": "Interruption au milieu d'une operation indivisible de Windows CE",
+      "symptome": "Nightmare Creatures II s'arrete environ 1,5 fois sur 100 essais d'une minute, vers 40 s : [FATAL] instruction exception returned to its fault: 00000000. L'appel systeme FFFFEFEB de la tache principale revient a l'adresse de retour d'une autre tache (01E18EDC), puis a 0. Variante : instruction exception continuation made no progress. Sega Rally 2 : au demarrage, le gestionnaire de defaut MMU 8C012510 ne revient pas a l'acces (pile d'appels finissant en 00005B90).",
+      "cause": "Windows CE range ses operations indivisibles (prise et remise d'un bloc dans une reserve du noyau, InterlockedXxx) entre 0x5B80 et 0x5C00 ; son gestionnaire d'interruption et son changement de tache les font recommencer (SPC ramene au debut de la tranche de 8 octets). Le moteur reprenait le code natif au milieu : apres un changement de tache, deux appels systeme recevaient le meme bloc d'appel et l'un revenait a l'adresse de retour de l'autre.",
+      "correctif": "sh4_cpu.c, zone_indivisible : sous Windows CE, sh4_poll_irq ne livre aucune interruption tant que cpu->pc est entre 0x5B80 et 0x5C00 ; elle arrive a la fin de l'operation. Les horloges avancent toujours.",
+      "controle": {
+        "fichier": "test-local/dreamcast-research/dcrecomp/src/recompiler/sh4_cpu.c",
+        "motifs": [
+          "static int zone_indivisible(const SH4CPU *cpu) {",
+          "if (zone_indivisible(cpu)) return;"
+        ]
+      },
+      "date": "2026-12-16",
+      "verifie": true,
+      "validation": "test_zone_indivisible : 4 essais, 12 defauts volontaires vus (work/a1212/mutations_zone.py). Nightmare Creatures II, essais d'une minute dix a la fois : moteur corrige 0 arret sur 120 (copie de diagnostic corrigee : 0 retour a 0 sur 240) ; ancienne version 2 arrets sur 120 ; avant la correction 5 retours a 0 sur environ 360. Sega Rally 2, demarrages courts : ancienne version 4 arrets sur 280, moteur corrige 1 sur environ 295 (meme message, reste ouvert). Les trois Tomb Raider : demarrage et partie vus."
     }
   ]
 }

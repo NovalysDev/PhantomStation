@@ -357,7 +357,9 @@ def prepare(game, builder=None, smoke=None, siblings=None):
             os.environ['PHANTOM_DC_KEEP_WORK'] = str(folder / 'travail')
             if builder is None:
                 import build_pal_prototype
-                builder = build_pal_prototype.build
+                from phantom_portable import build_dreamcast_safely
+                # Dossier à parenthèses (« …(1) ») : même chemin sûr qu'à la compilation.
+                builder = lambda image, sortie, log: build_dreamcast_safely(build_pal_prototype, image, sortie, BASE, log=log)
             result = builder(disc, folder / 'resultat', log=lambda _: None)
             binary = result / 'Crazy Taxi - prototype.exe'
             if not binary.is_file(): raise ValueError('Moteur d’essai manquant.')

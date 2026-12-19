@@ -2,6 +2,7 @@ from pathlib import Path
 import phantom_startup_sound as startup_audio
 import base64,hashlib,importlib.util,json,os,re,subprocess,tempfile,time,uuid,urllib.error,urllib.request,urllib.parse,zipfile,argparse,sys
 from phantom_nintendo import BASE,CSC,make_art
+from phantom_portable import build_dreamcast_safely
 from detection_doublons import SOURCE_ENTRY,encoded_source
 
 LAB=BASE/'test-local/dreamcast-research'
@@ -230,7 +231,7 @@ def build(image,name,output,icon=None,background=None,log=print,package_id=None,
                 if len(set(programmes))!=1:
                     raise ValueError('Ces disques n’ont pas le même programme : ce ne sont pas les disques d’un même jeu.')
                 log(f'{len(disques)} disques du même jeu : programme commun, F4 changera de disque en jeu.')
-            native=module.build(image,work/'native',log=log)
+            native=build_dreamcast_safely(module,image,work/'native',BASE,log=log)
             prototype=json.loads((native/'prototype.json').read_text(encoding='utf-8'))
             profile=prototype['profil']
             generic=profile!='crazy_taxi_pal'

@@ -1,8 +1,11 @@
 """Make bundled build tools available to PhantomStation and its children."""
+import base64
 import hashlib
 import ctypes
 import os
+import re
 import shutil
+import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -88,6 +91,149 @@ def safe_build_path(path):
         flags = 0x8 | 0x2 | 0x4  # NO_BROADCAST, REMOVE_DEFINITION, EXACT_MATCH_ON_REMOVE
         if not kernel.DefineDosDeviceW(flags, device, str(path)):
             raise ctypes.WinError(ctypes.get_last_error())
+
+
+def build_dreamcast_safely(module, image, destination, base, log=print):
+    """Compile le moteur Dreamcast par des chemins sans parenthèses.
+
+    L'édition des liens passe par cmd.exe, qui coupe un chemin non entouré de
+    guillemets à la première parenthèse : un dossier « PhantomStation-portable-
+    essai(1) » faisait échouer toute compilation (rapport du 19/12/2026). Les
+    outils, les sources du moteur et le dossier de travail passent donc par
+    safe_build_path. Le fichier du compilateur Dreamcast n'est pas modifié : il
+    compte dans l'empreinte du moteur des jeux déjà créés.
+    """
+    destination = Path(destination).absolute()
+    keep = os.environ.get('PHANTOM_DC_KEEP_WORK')
+    with safe_build_path(base) as root, safe_build_path(destination.parent) as parent:
+        saved = module.TOOLS, module.LAB, module.PROTOTYPE
+        module.TOOLS = root / 'toolchain' / 'bin'
+        # LAB suit PROTOTYPE : l'empreinte du moteur compare leurs chemins et
+        # reste ainsi identique à celle calculée depuis le vrai dossier.
+        module.LAB = root / 'test-local' / 'dreamcast-research'
+        module.PROTOTYPE = module.LAB / 'pal-prototype'
+        if keep and Path(keep).absolute().parent == destination.parent:
+            os.environ['PHANTOM_DC_KEEP_WORK'] = str(parent / Path(keep).name)
+        try:
+            module.build(Path(image), parent / destination.name, log=log)
+        finally:
+            module.TOOLS, module.LAB, module.PROTOTYPE = saved
+            if keep is not None:
+                os.environ['PHANTOM_DC_KEEP_WORK'] = keep
+    return destination
+
+
+# Caractères qu'un nom de dossier ne doit pas contenir : cmd.exe coupe le nom
+# d'un programme à la parenthèse (« PhantomStation-portable-essai(1) », 19/12/2026)
+# et sépare les mots aux autres. La Dreamcast et la N64 contournent le problème
+# par un lecteur temporaire ; les autres consoles ont besoin d'un vrai nom sûr.
+FOLDER_UNSAFE = '()&^%!,;='
+
+
+def unsafe_folder_part(base):
+    """Le dossier dont le nom fait échouer des compilations (le plus proche), ou None."""
+    base = Path(base).resolve()
+    for part in (base, *base.parents):
+        if any(ch in FOLDER_UNSAFE for ch in part.name):
+            return part
+    return None
+
+
+def safe_folder_name(name, parent):
+    """« PhantomStation-portable-essai(1) » → « PhantomStation-portable-essai-1 », sans écraser un dossier."""
+    clean = re.sub('[' + re.escape(FOLDER_UNSAFE) + ']+', '-', name)
+    clean = re.sub('-{2,}', '-', clean).strip(' .-') or 'PhantomStation'
+    candidate, number = clean, 2
+    while (Path(parent) / candidate).exists():
+        candidate = f'{clean}-{number}'
+        number += 1
+    return candidate
+
+
+def _ps(text):
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+# Raccourcis vers PhantomStation : bureau (même déplacé dans OneDrive), menu
+# Démarrer et barre des tâches, donnés par Windows lui-même.
+SHORTCUT_FOLDERS = (("[Environment]::GetFolderPath('Desktop')", False),
+                    ("[Environment]::GetFolderPath('Programs')", True),
+                    ("(Join-Path $env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar')", False))
+
+
+def folder_rename_script(base, new_name, wait_pid, program='PhantomStation.exe', shortcut_folders=None):
+    """Script PowerShell : attend la fin de PhantomStation, renomme son dossier,
+    met à jour ses raccourcis puis le relance (l'ancien dossier si le renommage échoue)."""
+    base = Path(base).resolve()
+    target = base.parent / new_name
+    folders = SHORTCUT_FOLDERS if shortcut_folders is None else [(_ps(f), r) for f, r in shortcut_folders]
+    lines = [
+        "$ErrorActionPreference = 'Continue'",
+        f"$ancien = {_ps(base)}",
+        f"$nouveau = {_ps(target)}",
+        f"try {{ Wait-Process -Id {int(wait_pid)} -Timeout 120 -ErrorAction Stop }} catch {{}}",
+        "$fait = $false",
+        "for ($i = 0; $i -lt 120 -and -not $fait; $i++) {",
+        f"    try {{ Rename-Item -LiteralPath $ancien -NewName {_ps(new_name)} -ErrorAction Stop; $fait = $true }}",
+        "    catch { Start-Sleep -Milliseconds 500 }",
+        "}",
+        "function Rebase([string]$chemin) {",
+        "    if ($chemin -and ($chemin -eq $ancien -or $chemin.StartsWith($ancien + '\\', [StringComparison]::OrdinalIgnoreCase))) {",
+        "        return $nouveau + $chemin.Substring($ancien.Length) }",
+        "    return $null",
+        "}",
+        "if ($fait) {",
+        "    $shell = New-Object -ComObject WScript.Shell",
+    ]
+    for folder, recurse in folders:
+        lines.append(f"    Get-ChildItem -LiteralPath ({folder}) -Filter *.lnk"
+                     + (" -Recurse" if recurse else "") + " -ErrorAction SilentlyContinue | ForEach-Object {")
+        lines += [
+            "        try {",
+            "            $lien = $shell.CreateShortcut($_.FullName)",
+            "            $cible = Rebase $lien.TargetPath",
+            "            if ($cible) {",
+            "                $lien.TargetPath = $cible",
+            "                $dossier = Rebase $lien.WorkingDirectory; if ($dossier) { $lien.WorkingDirectory = $dossier }",
+            "                $icone = Rebase ($lien.IconLocation -replace ',-?\\d+$', '')",
+            "                if ($icone) { $lien.IconLocation = $icone + ($lien.IconLocation -replace '^.*?(,-?\\d+)?$', '$1') }",
+            "                $lien.Save()",
+            "            }",
+            "        } catch {}",
+            "    }",
+        ]
+    if program:
+        lines += [
+            f"    $programme = Join-Path $nouveau {_ps(program)}",
+            "    if (Test-Path -LiteralPath $programme) { Start-Process -FilePath $programme -WorkingDirectory $nouveau }",
+            "} else {",
+            "    Add-Type -AssemblyName System.Windows.Forms",
+            "    [void][System.Windows.Forms.MessageBox]::Show("
+            + _ps("PhantomStation n'a pas pu renommer son dossier : un autre programme l'utilise peut-être encore "
+                  "(fenêtre de l'explorateur, antivirus…).\n\nFerme-le, puis renomme toi-même le dossier sans "
+                  "parenthèses :\n" + str(base)).replace('\n', "' + [Environment]::NewLine + '")
+            + ", 'PhantomStation')",
+            f"    $programme = Join-Path $ancien {_ps(program)}",
+            "    if (Test-Path -LiteralPath $programme) { Start-Process -FilePath $programme -WorkingDirectory $ancien }",
+            "}",
+        ]
+    else:
+        lines.append("}")
+    return '\n'.join(lines) + '\n'
+
+
+def start_folder_rename(base, new_name, wait_pid, program='PhantomStation.exe', shortcut_folders=None):
+    """Lance le script sans fenêtre, hors du dossier à renommer ; il survit à PhantomStation."""
+    base = Path(base).resolve()
+    script = folder_rename_script(base, new_name, wait_pid, program, shortcut_folders)
+    command = ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+               '-WindowStyle', 'Hidden', '-EncodedCommand', base64.b64encode(script.encode('utf-16-le')).decode('ascii')]
+    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+    breakaway = 0x01000000  # CREATE_BREAKAWAY_FROM_JOB : le script doit survivre à la fermeture
+    try:
+        return subprocess.Popen(command, cwd=str(base.parent), creationflags=flags | breakaway, close_fds=True)
+    except OSError:
+        return subprocess.Popen(command, cwd=str(base.parent), creationflags=flags, close_fds=True)
 
 
 def local_ps1_dependencies(base, environment):

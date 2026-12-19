@@ -14,6 +14,8 @@ Les sons de démarrage d’origine sont conservés et actifs par défaut. La cas
 
 **Sega Rally 2 reste bloqué dans le dernier essai**, sur du code non appris puis un accès mémoire invalide. Les anciennes captures en 3D appartiennent à une autre révision. Aucun nouveau résultat de jouabilité complète n’est annoncé pour GoldenEye.
 
+> **Version 1.0.16 — 19 décembre 2026 :** la compilation n’échoue plus quand PhantomStation est dans un dossier avec parenthèses, comme `PhantomStation-portable-essai(1)`. PhantomStation propose de renommer son dossier au démarrage, et la Dreamcast compile même sans renommage. [Détails et vérifications](docs/updates/2026-12-19-release-1.0.16.md).
+
 > **Version 1.0.15 — 19 décembre 2026 :** le lanceur affiche sa version et la raison d’un échec de mise à jour. La fenêtre des manettes ne fige plus PhantomStation et montre les manettes branchées en joueur 1 et 2. [Détails et vérifications](docs/updates/2026-12-19-release-1.0.15.md).
 
 > **Version 1.0.13 — 19 décembre 2026 :** mise à jour automatique par GitHub, moteurs compris. Installez la 1.0.13 à la main une fois : les anciennes versions ne peuvent pas se mettre à jour toutes seules. [Détails et vérifications](docs/updates/2026-12-19-release-1.0.13.md).

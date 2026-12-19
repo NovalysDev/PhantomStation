@@ -8,6 +8,8 @@ PhantomStation brings several existing recompilation and native-port projects in
 
 > **Test release:** all supported consoles can have bugs. Dreamcast support has been added and remains especially experimental. Press **F10** to report an issue.
 
+> **Version 1.0.13 — 19 December 2026:** automatic updates through GitHub, including engine updates. Install 1.0.13 by hand once: older versions cannot update themselves. [Details and checks](docs/updates/2026-12-19-release-1.0.13.md).
+
 > **Version 1.0.12 — 19 December 2026:** two Dreamcast engine fixes. The House of the Dead 2 no longer freezes at start, and Windows CE games no longer stop when an interrupt cuts a system operation. [Changes and checks](docs/updates/2026-12-19-release-1.0.12.md).
 
 > **Version 1.0.11 — 13 December 2026:** 39 Dreamcast builds started and checked with the final engine, each with its measured speed. Sega Rally 2 now runs at about 48 images per second over a two-minute session. [Full table, changes and limits](docs/updates/2026-12-13-release-1.0.11.md).
@@ -55,6 +57,12 @@ If sending fails, `%LOCALAPPDATA%\PhantomStation\Journaux\envoi-rapport.log` rec
 For Dreamcast games opened from the library, the compiler can prepare newly discovered code in the background after a game closes. It checks that a trial engine starts, then uses it on a later launch. After use it is retained automatically, allowing later discoveries to be prepared in turn. The trial does not update a game during a running session; neither starting nor retaining it proves that a boss appears.
 
 The Dreamcast engine now handles double-precision maths and byte-sized switch tables, which fixes the Re-Volt black screen. It also emulates the sound chip's effects processor (echo, reverb) and clips loud peaks as the console does, so Ryudo's scream early in Grandia II no longer crackles. A game created earlier benefits after it is rebuilt.
+
+**New in 1.0.13:**
+
+- **Automatic updates work again, through GitHub.** At start, PhantomStation reads a signed announcement in this repository and downloads the update attached to the GitHub release. The signature and the SHA-256 digest are checked before anything is installed. Games, saves and settings are not touched.
+- **Updates can now replace the engines** (Dreamcast, PlayStation, PlayStation 2, Nintendo), not only the interface. The bundled Python and build tools still need a full download when they change.
+- **Install 1.0.13 by hand once.** Versions 1.0.12 and older look for updates on the former server, whose signing key was lost: they will never offer an update.
 
 **New in 1.0.12:**
 
@@ -140,7 +148,7 @@ The game package can contain the user's game image or embedded game data. On fir
 
 The library can create, import, name and rename memory cards; the label is stored separately from the card contents. Nintendo systems use per-game save profiles. PS1 and PS2 offer two selectors, while the current Dreamcast engine exposes one VMU. Older PS1 games and older PS2 games using the second slot may need to be built again to use these library selections.
 
-Some optional features use network services: cover lookup can send the game name, optional cheat lookup requests publicly hosted catalogues, and update checks contact the configured update server. The error-report feature transmits a report only when the player selects its send action; the report can contain local file paths. Review the implementation and endpoints before deploying a release.
+Some optional features use network services: cover lookup can send the game name, optional cheat lookup requests publicly hosted catalogues, and update checks read a signed announcement in this GitHub repository and download updates from its releases. The error-report feature transmits a report only when the player selects its send action; the report can contain local file paths. Review the implementation and endpoints before deploying a release.
 
 Startup sounds are enabled by default and can be disabled in Settings. Each console uses its supplied sound; choosing a personal WAV is optional. The shared introduction and launchers updated through PhantomStation follow this setting. An existing standalone game executable retains its embedded sound. Startup audio assets retain their separate provenance and are not relicensed by the software license.
 

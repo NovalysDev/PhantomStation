@@ -1,6 +1,6 @@
 # PhantomStation
 
-**Mise à jour des sources du 4 décembre 2026 :** les correctifs et le choix des manettes ci-dessous sont inclus dans la version 1.0.12. [Vérifications et limites actuelles](docs/VALIDATION-2026-12-04.md).
+**Mise à jour des sources du 4 décembre 2026 :** les correctifs et le choix des manettes ci-dessous sont inclus dans la version 1.0.13. [Vérifications et limites actuelles](docs/VALIDATION-2026-12-04.md).
 
 Dans **Paramètres → Manettes et ports…**, choisis une console puis, pour chaque joueur, **Automatique**, **Clavier**, **Aucun périphérique** ou une manette physique détectée. USB et Bluetooth apparaissent ensemble si Windows et le moteur SDL les reconnaissent. Enregistre, puis relance le jeu depuis la bibliothèque. Sans affectation enregistrée pour une console, ses réglages habituels sont conservés.
 
@@ -13,6 +13,8 @@ Capture réelle du menu PS1 : clavier au port 1, manette Xbox au port 2. Elle mo
 Les sons de démarrage d’origine sont conservés et actifs par défaut. La case des paramètres permet de couper ou réactiver leur lecture ; leurs fichiers et leur provenance restent conservés. Le logiciel ne leur attribue pas une nouvelle licence.
 
 **Sega Rally 2 reste bloqué dans le dernier essai**, sur du code non appris puis un accès mémoire invalide. Les anciennes captures en 3D appartiennent à une autre révision. Aucun nouveau résultat de jouabilité complète n’est annoncé pour GoldenEye.
+
+> **Version 1.0.13 — 19 décembre 2026 :** mise à jour automatique par GitHub, moteurs compris. Installez la 1.0.13 à la main une fois : les anciennes versions ne peuvent pas se mettre à jour toutes seules. [Détails et vérifications](docs/updates/2026-12-19-release-1.0.13.md).
 
 > **Version 1.0.12 — 19 décembre 2026 :** deux corrections du moteur Dreamcast. The House of the Dead 2 ne se fige plus au démarrage, et les jeux Windows CE ne s’arrêtent plus quand une interruption coupe une opération du système. [Changements et vérifications](docs/updates/2026-12-19-release-1.0.12.md).
 
@@ -27,6 +29,12 @@ Pour les futures compilations Dreamcast, F11 ouvre le menu des codes compatibles
 Le moteur Dreamcast gère maintenant les calculs en double précision et les tables de choix codées sur un octet : l’écran noir de Re-Volt est corrigé. Il imite aussi le processeur d’effets de la puce son (écho, réverbération) et écrête les crêtes sonores comme la console : le cri de Ryudo au début de Grandia II ne grésille plus. Un jeu déjà créé en profite après une nouvelle compilation.
 
 Pour les jeux Dreamcast ouverts depuis la bibliothèque, PhantomStation vérifie les nouveaux appels rencontrés après la fermeture de la partie, y compris quand plusieurs programmes utilisent la même adresse. S’il en trouve, il prépare une version d’essai en arrière-plan et vérifie son démarrage. Lors d’une partie suivante, la fenêtre indique que cette version est à l’essai. Après utilisation, elle est conservée automatiquement et les nouveaux appels peuvent être préparés à leur tour. Le jeu ne peut pas encore intégrer ces fonctions au milieu de la partie ; ni le démarrage ni la conservation automatique ne prouvent qu’un boss apparaît.
+
+**Nouveautés de la 1.0.13** :
+
+- **La mise à jour automatique remarche, par GitHub.** Au lancement, PhantomStation lit une annonce signée dans ce dépôt et télécharge la mise à jour jointe à la version GitHub. La signature et l’empreinte SHA-256 sont contrôlées avant toute installation. Les jeux, sauvegardes et réglages ne sont pas touchés.
+- **Une mise à jour peut maintenant remplacer les moteurs** (Dreamcast, PlayStation, PlayStation 2, Nintendo), pas seulement l’interface. Le Python et les outils de compilation fournis demandent toujours un téléchargement complet quand ils changent.
+- **Installez la 1.0.13 à la main une fois.** Les versions 1.0.12 et plus anciennes cherchent les mises à jour sur l’ancien serveur, dont la clé de signature a été perdue : elles n’en proposeront jamais.
 
 **Nouveautés de la 1.0.12** :
 

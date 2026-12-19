@@ -73,7 +73,7 @@ PS1 uses a separate **SDL3** inventory, matching its engine rather than the SDL2
 
 The original startup sounds are **enabled by default**. The Settings checkbox disables or enables playback while retaining the files. Older standalone executables keep their embedded sound. Audio assets retain their separate provenance and licensing terms.
 
-These features are included in version 1.0.12. [Validation status and known blockers](VALIDATION-2026-12-04.md).
+These features are included in version 1.0.13. [Validation status and known blockers](VALIDATION-2026-12-04.md).
 
 ## PlayStation (PS1)
 
@@ -316,7 +316,7 @@ During a game **opened from the library**, while PhantomStation remains active, 
 
 ### Updates and compatibility
 
-Update checks use a signed manifest and verify allowed files' sizes and SHA-256 digests. This does not necessarily update every engine, toolchain and dependency, or rebuild existing game packages. Consult the [README](../README.md) and [test releases](https://github.com/NovalysDev/PhantomStation/releases), then rebuild games affected by engine changes.
+Since 1.0.13, update checks read a signed manifest in this GitHub repository, download the archive attached to the release, and verify allowed files' sizes and SHA-256 digests. Engines are updated too; the bundled Python and toolchain are not, and existing game packages are not rebuilt. Consult the [README](../README.md) and [test releases](https://github.com/NovalysDev/PhantomStation/releases), then rebuild games affected by engine changes.
 
 Useful reports identify the console, game edition/region/revision, PhantomStation version, whether the package was rebuilt, the last working point and the expected result. Progress on one game does not automatically establish compatibility for another title or revision.
 

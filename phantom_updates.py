@@ -1,17 +1,24 @@
-"""Mises à jour signées ; les données personnelles sont exclues."""
-import base64, ctypes, hashlib, hmac, io, json, os, re, shutil, stat, subprocess, sys, tempfile, urllib.request, uuid, zipfile
+"""Mises à jour signées ; les données personnelles sont exclues.
+
+Depuis la 1.0.13 elles passent par GitHub : le manifeste signé est dans le dépôt
+(mises-a-jour/manifest.json, branche main) et l'archive est jointe à la version publiée.
+Une version installée n'accepte que les fichiers du programme listés ci-dessous."""
+import base64, ctypes, hashlib, hmac, io, json, os, re, shutil, stat, subprocess, sys, tempfile, urllib.parse, urllib.request, uuid, zipfile
 from pathlib import Path, PurePosixPath
 
 BASE = Path(__file__).resolve().parent
 VERSION_FILE = BASE / 'phantom_version.json'
-MANIFEST_URL = 'https://gears.novalysdev.fr/phantomstation-updates/manifest.json'
-DOWNLOAD_BASE = 'https://gears.novalysdev.fr/phantomstation-updates/'
-PUBLIC_N = int('ab68241af72136ab8e658e56e4252d40a7cd178d2a5067148e544da2c28f5acc77329524ec2050444bf38cc529f8f39c004f8103ec6a741824230f3954cfb179c6986451e5a58bc42e43fc7518205f565b509ce48e3e0b6495301f188047acaf15b029ec1b1d7a4f3c04c618ade19331c328bc6a927ec5434034b3c0bc040a070b90d4f27029211c34851bcfb49c65341fc0163e985a7747b8274b64d6d0f8a3da2b9b1bfb0981bdafd8e57ff8da95321cc112992fa35720238cc9253b4ef28df3f0b4a1203ec606389932a97f0ff78ddc270f56c0f21d648702d8de19621b2e63c204ca496f87367d9b01f6cb8b8f7dc60d4c6ff1178e80aa649daba9d86bd7455c86fd17f81d50b851c4b357e65b48238a2f9f0ccd0659333717249cdd6cbc34672c0d575460ab20a0ab98f182a1e70b5ebb65041704a3e4dbe8d5d117897e533e17d730f96e395998dc42c49e029ba5a18dfe1b2d102fe48caf1cd6ae3d2e2e037b78940142701f5a22b7b5a494dd92c5043d97c733d9686a7cafcb97f11f', 16)
-MAX_ARCHIVE = 100 * 1024 * 1024
-MAX_EXTRACTED = 250 * 1024 * 1024
+MANIFEST_URL = 'https://raw.githubusercontent.com/NovalysDev/PhantomStation/main/mises-a-jour/manifest.json'
+RELEASE_BASE = 'https://github.com/NovalysDev/PhantomStation/releases/download/'
+# Hôtes vers lesquels GitHub renvoie le téléchargement d'une pièce jointe ; rien d'autre n'est suivi.
+REDIRECT_HOSTS = frozenset({'github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com'})
+PUBLIC_N = int('ae66af8b502c5b93b74df3fde11f57c649840a540e39384997ce27c7be5b06188c639618261082ee231dd11b21ceea8244c980bb3e3c54404d871782e7cfee7d610cf5cff2e5972c85824cec8d1ab64cbfdfd8cf52a3a09634e26d79236cc8cd48ac930ab49bb1e0c857b421e13674dfa6d633013e870bbe3e8a7b95c1d2c5691affe47eaa83cc4016853c4af51bb7836d2cc1b40440aa9e22dac95db4575e673ff92defde733b65d040d7caf7c60348bfb0d3163cfef8ce4681aecafd98b34dc1301b941c9d02894b9da593813b38da7720b9e4eefa0de35c46a19207ac420bd82de4d579bffd7bccd048364e19ab5d4f80a24be29a707b8a7c825ad0a809505c4df9cd92b1ad0ecb0b53082adcb8c4f153f6dacfaf7c30e97cf4320dd1842adbea12292144f08d6b53910d392f8eeb24ae3e32c29ec81294d46884bbbf412bc3bda8901b201498d432555180fd39c8b6d6ed42f94bba084345668b54a71a4612281e5cde92201f19f2f308179e315fbe0690e10db31779eaadcb5f04f69094924b5a234583a93c5b7fc795303d85b63fd97f09b20e998e7cda97b1e3588b5a932fab6084e99600c3c76a778c968642553c79809708ae4384126fa3394463b49a58e79bb1dbf7135fdb72718c12ccf7a81711e55b820164bd6159c466dad210673715e6938f147a98fdaaab55f37e8948bb89a9a66b40c210c55cb44ea9d84f', 16)
+MAX_ARCHIVE = 400 * 1024 * 1024
+MAX_EXTRACTED = 1500 * 1024 * 1024
+MAX_ENTRIES = 30000
 ROOT_FILES = frozenset('''lanceur.py phantom_startup_sound.py bibliotheque.py gestion_jeux.py cartes_memoire.py detection_doublons.py emballer.py diagnostic_jeu.py phantom_report_hotkey.py phantom_dc_autolearn.py phantom_ui.py phantom_intro.py phantom_library_ui.py phantom_report_ui.py rapport_erreur.py phantom_window_icon.py phantom_updates.py phantom_update_ui.py phantom_portable.py phantom_compiler_game.py phantom_embedded_game.cs phantom_n64_rom.py phantom_dreamcast.py phantom_dreamcast_launcher.cs phantom_dreamcast_vmu.cs phantom_nintendo.py phantom_nintendo_launcher.cs phantom_goldeneye_profile.cs phantom_ps2.py phantom_ps2_launcher.cs phantom_ps2_settings.cs ps2-source-manifest.txt sbi_support.py unique_launcher.cs unique_stub.exe phantom_compiler.cs PhantomStation.exe phantom_cheat_search_runtime.hpp phantom_cheat_search.hpp phantom_codes.hpp phantom_controller_auto.hpp phantom_sbi_support.hpp LISEZ-MOI.md installer_bios.py installer_bios_display.py installer_build_progress.py installer_cheat_search.py installer_codes.py installer_controller_auto.py installer_controller_database.py installer_disc_hotkey.py installer_disc_menu.py installer_easy_settings.py installer_fps.py installer_intro.py installer_menu_keyboard.py installer_play_button.py installer_save_directory.py installer_sbi_display.py installer_theme.py installer_window_icon.py'''.split())
 EXTRA_FILES = frozenset({'psxrecomp/tools/new_project_layout/setup_project.ps1'} | {
-    'assets/' + name for name in '''codes-fr.json codes-libretro-fr.json gamecontrollerdb.txt LICENSE-CHTDB.txt LICENSE-LIBRETRO.txt LICENSE-SDL-GameControllerDB.txt phantom-startup.png phantomstation-symboles.png phantomstation.ico phantomstation.png playstation-logo.png playstation-logo.svg sbi-index.json carte-ps2-vierge.ps2 LICENSE-mymc-py.txt NOTICE-mymc-py.txt LICENSE-SDL2.txt LICENSE-wgpu-MIT.txt LICENSE-wgpu-APACHE.txt'''.split()
+    'assets/' + name for name in '''logo-dreamcast.png logo-n64.png logo-nes.png logo-ps2.png logo-snes.png silence-nintendo.wav SOURCE-son-demarrage-ps2.txt codes-fr.json codes-libretro-fr.json gamecontrollerdb.txt LICENSE-CHTDB.txt LICENSE-LIBRETRO.txt LICENSE-SDL-GameControllerDB.txt phantom-startup.png phantomstation-symboles.png phantomstation.ico phantomstation.png playstation-logo.png playstation-logo.svg sbi-index.json carte-ps2-vierge.ps2 LICENSE-mymc-py.txt NOTICE-mymc-py.txt LICENSE-SDL2.txt LICENSE-wgpu-MIT.txt LICENSE-wgpu-APACHE.txt'''.split()
 })
 try:
     PS2_ENGINE_FILES = frozenset('ps2-native-recomp/' + line for line in
@@ -19,6 +26,12 @@ try:
         if line and not line.startswith('.') and '..' not in PurePosixPath(line).parts)
 except OSError:
     PS2_ENGINE_FILES = frozenset()
+
+# Moteurs et outils du programme : tout fichier sous ces dossiers peut être remplacé.
+# runtime-python/ et toolchain/ n'en font pas partie (trop gros, en service pendant la mise à jour).
+ENGINE_DIRS = ('test-local/dreamcast-research/', 'psxrecomp/', 'n64-recomp-lab/', 'n64-engine/', 'nintendo-recomp/',
+               'ps2-native-recomp/', 'bios-personnalise/', 'vendor/', 'licenses/', 'outils/')
+ROOT_SUFFIXES = ('.py', '.cs', '.hpp', '.h', '.md', '.txt', '.json', '.exe')
 
 class UpdateError(Exception): pass
 
@@ -42,9 +55,18 @@ def verify_signature(data, signature):
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl): return None
 
+class GitHubRedirect(urllib.request.HTTPRedirectHandler):
+    max_redirections = 5
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urlsplit(newurl)
+        if target.scheme != 'https' or target.hostname not in REDIRECT_HOSTS: return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
 def fetch(url, maximum, progress=None):
     request = urllib.request.Request(url, headers={'User-Agent': 'PhantomStation-Update/1', 'Accept': 'application/octet-stream'})
-    with urllib.request.build_opener(NoRedirect()).open(request, timeout=12) as response:
+    with urllib.request.build_opener(GitHubRedirect()).open(request, timeout=20) as response:
+        if urllib.parse.urlsplit(response.geturl()).hostname not in REDIRECT_HOSTS | {'raw.githubusercontent.com'}:
+            raise UpdateError('Adresse de mise à jour inattendue.')
         chunks = []; received = 0
         while True:
             chunk = response.read(min(256 * 1024, maximum + 1 - received))
@@ -54,8 +76,8 @@ def fetch(url, maximum, progress=None):
             if progress is not None: progress(received)
     return b''.join(chunks)
 
-# Personnes en ligne. Ce code reste dans ce fichier : une version installée refuse
-# toute mise à jour qui contient un fichier qu'elle ne connaît pas.
+# Personnes en ligne. Ce code reste dans ce fichier : les versions d'avant la 1.0.13
+# refusaient toute mise à jour qui contenait un fichier qu'elles ne connaissaient pas.
 ONLINE_URL = os.environ.get('PHANTOM_ONLINE_URL') or 'https://vps-0be6719e.vps.ovh.net/compteur.php'
 ONLINE_FILE = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData/Local') / 'PhantomStation' / 'compteur.json'
 
@@ -128,10 +150,12 @@ def allowed(name):
     if not isinstance(name, str) or '\\' in name or '\x00' in name: return False
     p = PurePosixPath(name)
     if p.is_absolute() or name != p.as_posix() or any(x in ('', '.', '..') or ':' in x for x in p.parts): return False
-    return name in ROOT_FILES or name in EXTRA_FILES or name in PS2_ENGINE_FILES
+    if name == 'phantom_version.json' or '__pycache__' in p.parts or '.git' in p.parts: return False
+    if len(p.parts) == 1 and (name.endswith(ROOT_SUFFIXES) or name == 'LICENSE'): return True
+    return name in ROOT_FILES or name in EXTRA_FILES or name in PS2_ENGINE_FILES or name.startswith(ENGINE_DIRS)
 
 def download_update(manifest, progress=None):
-    data = fetch(DOWNLOAD_BASE + manifest['fichier'], min(MAX_ARCHIVE, manifest['taille']), progress)
+    data = fetch(RELEASE_BASE + 'v' + manifest['version'] + '/' + manifest['fichier'], min(MAX_ARCHIVE, manifest['taille']), progress)
     if len(data) != manifest['taille'] or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), manifest['sha256']):
         raise UpdateError('Le téléchargement est incomplet ou son empreinte est incorrecte.')
     return data
@@ -148,7 +172,7 @@ def install_update(manifest, data, base=BASE):
         try:
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 infos = archive.infolist()
-                if not infos or len(infos) > 1000: raise UpdateError('Contenu de mise à jour invalide.')
+                if not infos or len(infos) > MAX_ENTRIES: raise UpdateError('Contenu de mise à jour invalide.')
                 names = set(); total = 0
                 for info in infos:
                     name = info.filename; key = name.casefold()

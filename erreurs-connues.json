@@ -3221,6 +3221,25 @@
       "date": "2026-12-16",
       "verifie": true,
       "validation": "test_zone_indivisible : 4 essais, 12 defauts volontaires vus (work/a1212/mutations_zone.py). Nightmare Creatures II, essais d'une minute dix a la fois : moteur corrige 0 arret sur 120 (copie de diagnostic corrigee : 0 retour a 0 sur 240) ; ancienne version 2 arrets sur 120 ; avant la correction 5 retours a 0 sur environ 360. Sega Rally 2, demarrages courts : ancienne version 4 arrets sur 280, moteur corrige 1 sur environ 295 (meme message, reste ouvert). Les trois Tomb Raider : demarrage et partie vus."
+    },
+    {
+      "id": "mise-a-jour-canal-perdu",
+      "console": "TOUTES",
+      "jeux": [],
+      "titre": "Les versions installees ne voient plus aucune mise a jour",
+      "symptome": "La 1.0.11 et la 1.0.12 ne proposent jamais de mise a jour : le manifeste lu au lancement annonce toujours la 1.0.4.",
+      "cause": "Le manifeste etait sur l'ancien serveur, et chaque mise a jour devait etre signee avec une cle privee restee sur l'ancien PC. De plus, seuls quelques fichiers de l'interface pouvaient etre remplaces : les moteurs (dont celui de la Dreamcast) ne pouvaient pas etre mis a jour.",
+      "correctif": "phantom_updates.py (1.0.13) : manifeste signe dans le depot GitHub (mises-a-jour/manifest.json sur main), archive jointe a la version GitHub, redirections limitees aux hotes de GitHub, nouvelle cle publique ; moteurs et fichiers de la racine acceptes, jamais runtime-python/ ni toolchain/. outils/creer_mise_a_jour.py fait une archive des seuls fichiers changes depuis la 1.0.13, signee par outils/signature_rsa.py (Python seul).",
+      "controle": {
+        "fichier": "phantom_updates.py",
+        "motifs": [
+          "MANIFEST_URL = 'https://raw.githubusercontent.com/NovalysDev/PhantomStation/main/mises-a-jour/manifest.json'",
+          "class GitHubRedirect(urllib.request.HTTPRedirectHandler):"
+        ]
+      },
+      "date": "2026-12-19",
+      "verifie": true,
+      "validation": "tests/test_mise_a_jour_github.py : 6 essais ; 15 defauts volontaires vus (work/version-1.0.13/mutations_maj.py). Les 1.0.12 et plus anciennes doivent installer la 1.0.13 a la main."
     }
   ]
 }

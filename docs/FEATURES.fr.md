@@ -73,7 +73,7 @@ La PS1 utilise un inventaire **SDL3**, distinct de l’inventaire SDL2 des autre
 
 Les sons de démarrage d’origine sont **actifs par défaut**. La case dans les paramètres permet d’activer ou de désactiver leur lecture sans retirer les fichiers. Les anciens EXE autonomes conservent leur son intégré. Les fichiers audio gardent leurs conditions et leur provenance propres.
 
-Ces fonctions sont incluses dans la version 1.0.12. [État des vérifications et blocages connus](VALIDATION-2026-12-04.md).
+Ces fonctions sont incluses dans la version 1.0.13. [État des vérifications et blocages connus](VALIDATION-2026-12-04.md).
 
 ## PlayStation (PS1)
 
@@ -317,7 +317,7 @@ Pendant un jeu **ouvert depuis la bibliothèque**, avec PhantomStation encore ac
 
 ### Mises à jour et compatibilité
 
-La vérification de mise à jour utilise un manifeste signé et contrôle taille et SHA-256 des fichiers autorisés. Ce mécanisme ne met pas nécessairement à jour tous les moteurs, toolchains et dépendances, et ne reconstruit pas les paquets de jeux existants. Consulter le [README](../README.md) et les [versions d’essai](https://github.com/NovalysDev/PhantomStation/releases), puis reconstruire les jeux concernés par une modification du moteur.
+Depuis la 1.0.13, la vérification de mise à jour lit un manifeste signé dans ce dépôt GitHub, télécharge l’archive jointe à la version et contrôle taille et SHA-256 des fichiers autorisés. Les moteurs sont mis à jour aussi ; le Python et la toolchain fournis ne le sont pas, et les paquets de jeux existants ne sont pas reconstruits. Consulter le [README](../README.md) et les [versions d’essai](https://github.com/NovalysDev/PhantomStation/releases), puis reconstruire les jeux concernés par une modification du moteur.
 
 Les retours les plus utiles donnent console, édition/région/révision du jeu, version de PhantomStation, reconstruction effectuée ou non, dernière étape qui fonctionnait et résultat attendu. Les progrès d’un jeu ne s’appliquent pas automatiquement à un autre titre ou à une autre révision.
 

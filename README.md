@@ -8,6 +8,8 @@ PhantomStation brings several existing recompilation and native-port projects in
 
 > **Test release:** all supported consoles can have bugs. Dreamcast support has been added and remains especially experimental. Press **F10** to report an issue.
 
+> **Version 1.0.14:** startup sounds are available again for all six consoles, including after an automatic update from 1.0.13.
+
 > **Version 1.0.13 — 19 December 2026:** automatic updates through GitHub, including engine updates. Install 1.0.13 by hand once: older versions cannot update themselves. [Details and checks](docs/updates/2026-12-19-release-1.0.13.md).
 
 > **Version 1.0.12 — 19 December 2026:** two Dreamcast engine fixes. The House of the Dead 2 no longer freezes at start, and Windows CE games no longer stop when an interrupt cuts a system operation. [Changes and checks](docs/updates/2026-12-19-release-1.0.12.md).
@@ -70,7 +72,7 @@ The Dreamcast engine now handles double-precision maths and byte-sized switch ta
 - **Windows CE games:** short operations that Windows CE must finish in one piece are no longer cut by an interrupt. Nightmare Creatures II no longer stops (0 stops in 120 starts, against 2 in 120 before). Sega Rally 2 and the Tomb Raider games are rebuilt with the same fix.
 - Games built with an earlier version keep their old engine: rebuild them to get these fixes.
 
-**Still limited:** as in 1.0.11. The portable ZIP still contains no console startup recording, so the launcher is silent at start unless a personal WAV is chosen in Settings.
+**Audio in 1.0.11 through 1.0.13:** those portable downloads require a personal WAV in Settings for startup audio.
 
 **New in 1.0.11:**
 

@@ -9,6 +9,7 @@ import wave
 PLATFORMS = ('PS1', 'PS2', 'NES', 'SNES', 'N64', 'DC')
 MAX_BYTES = 10 * 1024 * 1024
 ASSETS = Path(__file__).resolve().parent / 'assets'
+UPDATE_AUDIO_DIRECTORY = 'outils/sons-demarrage'
 DEFAULT_SOUNDS = {
     'PS1': 'son-demarrage.wav', 'PS2': 'son-demarrage-ps2.wav',
     'NES': 'son-demarrage-nes.wav', 'SNES': 'son-demarrage-snes.wav',
@@ -89,10 +90,15 @@ def selected_path(platform):
 def default_path(platform):
     """The console's existing sound remains usable without choosing a file."""
     platform = _platform(platform)
-    try:
-        return _validate(ASSETS / DEFAULT_SOUNDS[platform])
-    except (OSError, ValueError, EOFError, wave.Error):
-        return None
+    # The 1.0.13 updater accepts program files in outils/ but not the
+    # startup WAVs in assets/. Cumulative signed updates use this directory.
+    name = DEFAULT_SOUNDS[platform]
+    for folder in (ASSETS.parent / UPDATE_AUDIO_DIRECTORY, ASSETS):
+        try:
+            return _validate(folder / name)
+        except (OSError, ValueError, EOFError, wave.Error):
+            continue
+    return None
 
 
 def set_file(platform, source):

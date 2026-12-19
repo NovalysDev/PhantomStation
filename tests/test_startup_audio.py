@@ -37,6 +37,25 @@ class AudioSettings(unittest.TestCase):
     def test_missing_original_safely_falls_back_to_silence(self):
         (self.assets/audio.DEFAULT_SOUNDS['DC']).unlink()
         self.assertTrue(self.silent(audio.sound_path('DC')))
+    def test_cumulative_update_restores_all_default_sounds(self):
+        update_assets=self.root/'outils'/'sons-demarrage';update_assets.mkdir(parents=True)
+        for platform in audio.PLATFORMS:
+            name=audio.DEFAULT_SOUNDS[platform]
+            (self.assets/name).rename(update_assets/name)
+            self.assertEqual(audio.sound_path(platform),update_assets/name)
+            self.assertFalse(self.silent(audio.sound_path(platform)))
+        selected=audio.set_file('PS2',self.personal)
+        self.assertEqual(audio.sound_path('PS2'),selected)
+        audio.set_enabled(False)
+        for platform in audio.PLATFORMS:
+            self.assertTrue(self.silent(audio.sound_path(platform)))
+
+    def test_invalid_update_sound_falls_back_to_original(self):
+        update_assets=self.root/'outils'/'sons-demarrage';update_assets.mkdir(parents=True)
+        name=audio.DEFAULT_SOUNDS['PS1']
+        (update_assets/name).write_bytes(b'invalid')
+        self.assertEqual(audio.sound_path('PS1'),self.assets/name)
+
     def test_enable_disable_persist_without_touching_personal_original(self):
         before=self.personal.read_bytes()
         selected=audio.set_file('PS1',self.personal)

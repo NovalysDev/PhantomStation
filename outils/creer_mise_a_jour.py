@@ -25,7 +25,10 @@ args = parser.parse_args()
 paquet = Path(args.paquet).resolve()
 sys.path.insert(0, str(paquet))
 import phantom_updates as updater
+import phantom_startup_sound as audio
 if Path(updater.__file__).resolve().parent != paquet: raise SystemExit('phantom_updates ne vient pas du paquet.')
+if getattr(audio, 'UPDATE_AUDIO_DIRECTORY', None) != 'outils/sons-demarrage':
+    raise SystemExit('Le paquet doit inclure le nouveau module phantom_startup_sound.py.')
 updater.parse_version(args.version)
 if json.loads((paquet / 'phantom_version.json').read_text(encoding='utf-8-sig'))['version'] != args.version:
     raise SystemExit('Le paquet ne porte pas le numéro ' + args.version + '.')
@@ -38,13 +41,31 @@ out = Path(args.dossier).resolve()
 if out.exists() and any(out.iterdir()): raise SystemExit('Le dossier de sortie n’est pas vide.')
 out.mkdir(parents=True, exist_ok=True)
 zip_path = out / ('PhantomStation-' + args.version + '.zip')
+# Keep cumulative archives installable by 1.0.13: it rejects assets/*.wav
+# except its explicitly listed silence file, but permits program resources
+# under outils/. The new audio resolver reads these exact filenames there.
+audio_names = set(audio.DEFAULT_SOUNDS.values()) | {'son-erreur-ps2.wav'}
+audio_files = {'assets/' + name: 'outils/sons-demarrage/' + name for name in audio_names}
+# Preserve the credits too; the error-sound notice was also absent from
+# the 1.0.13 allowlist. The source notice for PS2 can remain in assets/.
+audio_files['assets/SOURCE-son-erreur-ps2.txt'] = 'outils/sons-demarrage/SOURCE-son-erreur-ps2.txt'
+for name in audio_names:
+    source = paquet / 'assets' / name
+    try:
+        audio._validate(source)
+    except (OSError, ValueError, EOFError, audio.wave.Error) as exc:
+        raise SystemExit('Son de démarrage manquant ou invalide dans le paquet : ' + name) from exc
 choisis = []
 for path in sorted(p for p in paquet.rglob('*') if p.is_file()):
     name = path.relative_to(paquet).as_posix()
-    if not updater.allowed(name): continue
+    # Never include an older cached copy under the compatibility directory.
+    if name in audio_files.values(): continue
+    archive_name = audio_files.get(name, name)
+    if not updater.allowed(archive_name): continue
     if path.is_symlink(): raise SystemExit('Lien symbolique interdit : ' + name)
     data = path.read_bytes()
-    if connus.get(name) != (len(data), zlib.crc32(data)): choisis.append((name, data))
+    if name in audio_files or connus.get(archive_name) != (len(data), zlib.crc32(data)):
+        choisis.append((archive_name, data))
 if not choisis: raise SystemExit('Aucun fichier changé par rapport à la référence.')
 with zipfile.ZipFile(zip_path, 'x', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
     for name, data in choisis: archive.writestr(name, data)

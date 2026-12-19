@@ -6,8 +6,10 @@ an internal staging tool, not a publisher or a licensing check.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
+import wave
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parents[1]
@@ -31,6 +33,48 @@ def copy_tree(source, destination, root_excluded=()):
     if not source.is_dir():
         raise RuntimeError('Dossier requis introuvable : ' + str(source))
     shutil.copytree(source, destination, ignore=ignore_for(source, root_excluded), symlinks=False)
+
+
+STARTUP_AUDIO = ('son-demarrage.wav', 'son-demarrage-ps2.wav',
+                 'son-demarrage-nes.wav', 'son-demarrage-snes.wav',
+                 'son-demarrage-n64.wav', 'son-demarrage-dreamcast.wav',
+                 'son-erreur-ps2.wav')
+
+
+def validate_startup_audio(source):
+    for name in STARTUP_AUDIO:
+        path = source / name
+        try:
+            with wave.open(str(path), 'rb') as wav:
+                if (wav.getcomptype() != 'NONE' or wav.getnchannels() not in (1, 2)
+                        or wav.getsampwidth() not in (1, 2) or not wav.getnframes()
+                        or path.stat().st_size > 10 * 1024 * 1024
+                        or len(wav.readframes(wav.getnframes())) !=
+                        wav.getnframes() * wav.getnchannels() * wav.getsampwidth()):
+                    raise ValueError('WAV PCM invalide')
+        except (OSError, ValueError, EOFError, wave.Error) as exc:
+            raise RuntimeError('Son de démarrage manquant ou invalide : ' + str(path)) from exc
+
+
+def restore_startup_audio(destination):
+    assets = destination / 'assets'
+    for name in STARTUP_AUDIO:
+        shutil.copy2(BASE / 'assets' / name, assets / name)
+    for name in ('SOURCE-son-demarrage-ps2.txt', 'SOURCE-son-erreur-ps2.txt'):
+        if (BASE / 'assets' / name).is_file():
+            shutil.copy2(BASE / 'assets' / name, assets / name)
+    validate_startup_audio(assets)
+    # The shared PS1 splash is an EXE with an embedded audio resource.
+    compiler = Path(os.environ.get('WINDIR', r'C:\Windows')) / 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+    output = destination / 'unique_stub.exe'
+    subprocess.run([str(compiler), '/nologo', '/target:winexe', '/out:' + str(output),
+                    '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll',
+                    '/reference:System.IO.Compression.dll', '/reference:System.IO.Compression.FileSystem.dll',
+                    '/win32icon:' + str(assets / 'phantomstation.ico'),
+                    '/resource:' + str(assets / 'phantom-startup.png') + ',art',
+                    '/resource:' + str(assets / 'playstation-logo.png') + ',logo',
+                    '/resource:' + str(assets / 'son-demarrage.wav') + ',sound',
+                    str(destination / 'unique_launcher.cs')], check=True)
 
 
 def main():
@@ -62,6 +106,8 @@ def main():
     if missing:
         raise SystemExit('Préparation incomplète :\n' + '\n'.join(missing))
 
+    # Fail before copying the large portable package if sounds are missing.
+    validate_startup_audio(BASE / 'assets')
     destination.mkdir(parents=True)
     for file in STAGE.iterdir():
         if file.is_file() and (file.suffix.lower() in {'.py', '.cs', '.h', '.hpp'} or
@@ -79,6 +125,11 @@ def main():
     ):
         print('Préparation :', name, flush=True)
         copy_tree(STAGE / name, destination / name, excluded)
+
+    # The prepared engine directory may still come from a silent release.
+    for name in ('phantom_startup_sound.py', 'phantom_updates.py'):
+        shutil.copy2(BASE / name, destination / name)
+    restore_startup_audio(destination)
 
     # This is the application-supplied blank memory card, not a user's save.
     blank_card = STAGE / 'assets/carte-ps2-vierge.ps2'

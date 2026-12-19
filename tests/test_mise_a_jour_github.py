@@ -72,6 +72,15 @@ class GitHubUpdateTest(unittest.TestCase):
             with self.subTest(cible=cible):
                 self.assertEqual(r.redirect_request(req, None, 302, 'Found', {}, cible) is not None, accepte)
 
+    def test_sons_de_demarrage_acceptes(self):
+        names = ('son-demarrage.wav', 'son-demarrage-ps2.wav', 'son-demarrage-nes.wav',
+                 'son-demarrage-snes.wav', 'son-demarrage-n64.wav', 'son-demarrage-dreamcast.wav',
+                 'son-erreur-ps2.wav')
+        for name in names:
+            self.assertTrue(updates.allowed('assets/' + name))
+            self.assertTrue(updates.allowed('outils/sons-demarrage/' + name))
+        self.assertFalse(updates.allowed('assets/son-personnel.wav'))
+
     def test_moteurs_installes_mais_pas_python_ni_outils_de_compilation(self):
         moteurs = {'test-local/dreamcast-research/dcrecomp/src/recompiler/sh4_cpu.c': b'nouveau',
                    'test-local/dreamcast-research/dcrecomp/tools/static_recompile.py': b'nouveau',

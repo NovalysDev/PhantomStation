@@ -28,4 +28,16 @@ installer. Elle ne doit jamais aller dans le dépôt, une archive ou un site. **
 aucune mise à jour automatique n'est possible** : l'ancienne clé est restée sur l'ancien PC, ce qui a obligé à
 changer de canal.
 
+### Sons de démarrage
+
+Le paquet portable doit contenir les sept WAV d'origine dans `assets/`, ainsi qu'un
+`unique_stub.exe` reconstruit avec son ressource audio PS1. L'outil
+`tools/preparer_distribution_essai.py` vérifie les WAV et reconstruit ce lanceur.
+Le générateur d'archives signées place les WAV dans `outils/sons-demarrage/`,
+un dossier de ressources du programme déjà accepté par la 1.0.13. En effet, cette
+version refuse les WAV d'origine directement dans `assets/`. Les nouvelles versions
+les recherchent dans ce dossier puis dans `assets/`. Ne pas modifier le manifeste
+public avant d'avoir testé et publié l'archive signée. Ne publier que les ressources
+dont la redistribution est autorisée.
+
 Les jeux déjà créés sont indépendants : mettre à jour le compilateur ne modifie pas leurs exécutables.

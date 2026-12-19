@@ -1,6 +1,6 @@
 # PhantomStation
 
-**Mise à jour des sources du 4 décembre 2026 :** les correctifs et le choix des manettes ci-dessous sont inclus dans la version 1.0.11. [Vérifications et limites actuelles](docs/VALIDATION-2026-12-04.md).
+**Mise à jour des sources du 4 décembre 2026 :** les correctifs et le choix des manettes ci-dessous sont inclus dans la version 1.0.12. [Vérifications et limites actuelles](docs/VALIDATION-2026-12-04.md).
 
 Dans **Paramètres → Manettes et ports…**, choisis une console puis, pour chaque joueur, **Automatique**, **Clavier**, **Aucun périphérique** ou une manette physique détectée. USB et Bluetooth apparaissent ensemble si Windows et le moteur SDL les reconnaissent. Enregistre, puis relance le jeu depuis la bibliothèque. Sans affectation enregistrée pour une console, ses réglages habituels sont conservés.
 
@@ -14,6 +14,8 @@ Les sons de démarrage d’origine sont conservés et actifs par défaut. La cas
 
 **Sega Rally 2 reste bloqué dans le dernier essai**, sur du code non appris puis un accès mémoire invalide. Les anciennes captures en 3D appartiennent à une autre révision. Aucun nouveau résultat de jouabilité complète n’est annoncé pour GoldenEye.
 
+> **Version 1.0.12 — 19 décembre 2026 :** deux corrections du moteur Dreamcast. The House of the Dead 2 ne se fige plus au démarrage, et les jeux Windows CE ne s’arrêtent plus quand une interruption coupe une opération du système. [Changements et vérifications](docs/updates/2026-12-19-release-1.0.12.md).
+
 > **Version 1.0.11 — 13 décembre 2026 :** 39 jeux Dreamcast reconstruits, lancés et contrôlés avec le moteur final, avec la vitesse mesurée de chacun. Sega Rally 2 tourne à environ 48 images par seconde sur un essai de deux minutes. [Tableau complet, changements et limites](docs/updates/2026-12-13-release-1.0.11.md).
 
 > **Version de test :** toutes les consoles peuvent présenter des bugs. La Dreamcast reste particulièrement expérimentale. Utilise **F10** pour signaler un problème et transmettre le journal du jeu.
@@ -25,6 +27,14 @@ Pour les futures compilations Dreamcast, F11 ouvre le menu des codes compatibles
 Le moteur Dreamcast gère maintenant les calculs en double précision et les tables de choix codées sur un octet : l’écran noir de Re-Volt est corrigé. Il imite aussi le processeur d’effets de la puce son (écho, réverbération) et écrête les crêtes sonores comme la console : le cri de Ryudo au début de Grandia II ne grésille plus. Un jeu déjà créé en profite après une nouvelle compilation.
 
 Pour les jeux Dreamcast ouverts depuis la bibliothèque, PhantomStation vérifie les nouveaux appels rencontrés après la fermeture de la partie, y compris quand plusieurs programmes utilisent la même adresse. S’il en trouve, il prépare une version d’essai en arrière-plan et vérifie son démarrage. Lors d’une partie suivante, la fenêtre indique que cette version est à l’essai. Après utilisation, elle est conservée automatiquement et les nouveaux appels peuvent être préparés à leur tour. Le jeu ne peut pas encore intégrer ces fonctions au milieu de la partie ; ni le démarrage ni la conservation automatique ne prouvent qu’un boss apparaît.
+
+**Nouveautés de la 1.0.12** :
+
+- **The House of the Dead 2 ne se fige plus au démarrage.** Les boucles d’attente qui ne touchent jamais la mémoire ne laissaient passer aucune interruption ; le compilateur compte maintenant chaque tour de ces boucles. Mesuré sur le PC de l’auteur : 0 blocage sur 882 démarrages, contre 24 sur 900 avant.
+- **Jeux Windows CE** : les courtes opérations que Windows CE doit faire d’un seul tenant ne sont plus coupées par une interruption. Nightmare Creatures II ne s’arrête plus (0 arrêt sur 120 démarrages, contre 2 sur 120 avant). Sega Rally 2 et les Tomb Raider sont reconstruits avec la même correction.
+- Les jeux créés avec une ancienne version gardent leur ancien moteur : il faut les recompiler pour avoir ces corrections.
+
+**Limites** : les mêmes qu’en 1.0.11. Le ZIP portable ne contient toujours pas de son de démarrage de console : le lanceur reste silencieux au démarrage, sauf si un WAV personnel est choisi dans les paramètres.
 
 **Nouveautés de la 1.0.11** :
 

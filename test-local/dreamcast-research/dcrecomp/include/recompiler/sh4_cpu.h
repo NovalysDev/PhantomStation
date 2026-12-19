@@ -358,6 +358,16 @@ void sh4_set_irq_handler(void (*handler)(SH4CPU *cpu));
  * run the game's IRQ handler. Called automatically from sh4_read32; exposed
  * so a host main loop can also pump it explicitly. */
 void sh4_poll_irq(SH4CPU *cpu);
+/* Tour d'une boucle qui ne touche pas la mémoire (temporisation « dt / bf »).
+ * Ici le temps n'avance qu'avec les accès à la mémoire : une telle boucle ne
+ * voyait jamais d'interruption, et toutes tombaient dans le code d'après au
+ * lieu de tomber pendant l'attente, comme sur la console. House of the Dead 2
+ * perdait ainsi une lecture du disque au démarrage, environ 3 fois sur 100 :
+ * l'interruption d'image entrait dans sa bibliothèque de fichiers au milieu
+ * d'une demande (16/12/2026). Chaque tour compte comme un accès. */
+static inline void sh4_tour_sans_memoire(SH4CPU *cpu) {
+    if ((++sh4_read_seq & 0xFFu) == 0) sh4_poll_irq(cpu);
+}
 void sh4_sr_written(SH4CPU *cpu, uint32_t old_sr);
 void sh4_sr_restored(SH4CPU *cpu, uint32_t old_sr);   /* RTE: bank switch only */
 /* Nombre de RTE exécutés, et la destination et la pile du dernier. */

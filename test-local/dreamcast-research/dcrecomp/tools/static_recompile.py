@@ -281,6 +281,21 @@ class SH4Recompiler:
             return struct.unpack_from('<I', self.data, offset)[0]
         return 0
 
+    def boucle_sans_memoire(self, target, branch_pc, delay):
+        """Saut arrière d'une boucle courte qui ne touche pas la mémoire et
+        n'appelle rien : son tour compte comme un accès (sh4_tour_sans_memoire),
+        sinon aucune interruption n'arrive pendant l'attente."""
+        if not IRQ_ON_SR or not isinstance(target, int) or not 0 <= branch_pc - target <= 256:
+            return False
+        for a in range(target, branch_pc + (4 if delay else 2), 2):
+            off = self.addr_to_offset(a)
+            if off is None or not 0 <= off < self.size - 1:
+                return False
+            mnemonic, operands, _, _ = _decode_sh4()(self.read_u16(off), a)
+            if '@' in str(operands) or mnemonic in BOUCLE_INTERDITS:
+                return False
+        return True
+
     def addr_to_offset(self, addr):
         return addr - self.base
 
@@ -2272,9 +2287,13 @@ class SH4Recompiler:
                 capture.flow(pc + 2, *([target] if is_local else []))
                 if is_local:
                     if "bt" in code:
-                        lines.append(f"    if (cpu->sr & SR_T) goto L_{target:08X}; /* bt */")
+                        tour = TICK_SI(self.boucle_sans_memoire(target, pc, False))
+                        lines.append(f"    if (cpu->sr & SR_T) {{ {tour}goto L_{target:08X}; }} /* bt */" if tour else
+                                     f"    if (cpu->sr & SR_T) goto L_{target:08X}; /* bt */")
                     elif "bf" in code:
-                        lines.append(f"    if (!(cpu->sr & SR_T)) goto L_{target:08X}; /* bf */")
+                        tour = TICK_SI(self.boucle_sans_memoire(target, pc, False))
+                        lines.append(f"    if (!(cpu->sr & SR_T)) {{ {tour}goto L_{target:08X}; }} /* bf */" if tour else
+                                     f"    if (!(cpu->sr & SR_T)) goto L_{target:08X}; /* bf */")
                 else:
                     # Branch target outside function - treat as conditional tail call
                     if "bt" in code:
@@ -2419,15 +2438,19 @@ class SH4Recompiler:
                     if "bt/s" in code:
                         lines.append(f"    {{ int t = cpu->sr & SR_T;")
                         lines.append(f"    {delay_code} /* delay slot */")
-                        lines.append(f"    if (t) goto L_{target:08X}; }}")
+                        tour = TICK_SI(self.boucle_sans_memoire(target, pc, True))
+                        lines.append(f"    if (t) {{ {tour}goto L_{target:08X}; }} }}" if tour else
+                                     f"    if (t) goto L_{target:08X}; }}")
                     elif "bf/s" in code:
                         lines.append(f"    {{ int t = cpu->sr & SR_T;")
                         lines.append(f"    {delay_code} /* delay slot */")
-                        lines.append(f"    if (!t) goto L_{target:08X}; }}")
+                        tour = TICK_SI(self.boucle_sans_memoire(target, pc, True))
+                        lines.append(f"    if (!t) {{ {tour}goto L_{target:08X}; }} }}" if tour else
+                                     f"    if (!t) goto L_{target:08X}; }}")
                     else:
                         # BRA local
                         lines.append(f"    {delay_code} /* delay slot */")
-                        lines.append(f"    goto L_{target:08X};")
+                        lines.append(f"    {TICK_SI(self.boucle_sans_memoire(target, pc, True))}goto L_{target:08X};")
                 elif is_external_func:
                     # External branch/call
                     if "bt/s" in code:
@@ -3016,6 +3039,21 @@ class SH4Recompiler:
 
 
 IRQ_ON_SR = False
+# Instructions qui sortent d'une boucle « sans mémoire » ou y font autre chose qu'attendre.
+def _decode_sh4():
+    """Le décodeur du désassembleur voisin (tools/sh4_disasm.py)."""
+    tools = os.path.dirname(os.path.abspath(__file__))
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    from sh4_disasm import decode_sh4
+    return decode_sh4
+
+
+def TICK_SI(oui):
+    return 'sh4_tour_sans_memoire(cpu); ' if oui else ''
+
+
+BOUCLE_INTERDITS = {'jsr', 'jmp', 'bsr', 'bsrf', 'braf', 'rts', 'rte', 'trapa', 'sleep', '.word'}
 RUNTIME_LITERALS = False
 # Stronger, explicit mode for loaded modules with virtual-address fixups.
 # Keep the historical selective --runtime-literals policy unchanged.

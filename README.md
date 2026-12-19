@@ -8,6 +8,8 @@ PhantomStation brings several existing recompilation and native-port projects in
 
 > **Test release:** all supported consoles can have bugs. Dreamcast support has been added and remains especially experimental. Press **F10** to report an issue.
 
+> **Version 1.0.12 — 19 December 2026:** two Dreamcast engine fixes. The House of the Dead 2 no longer freezes at start, and Windows CE games no longer stop when an interrupt cuts a system operation. [Changes and checks](docs/updates/2026-12-19-release-1.0.12.md).
+
 > **Version 1.0.11 — 13 December 2026:** 39 Dreamcast builds started and checked with the final engine, each with its measured speed. Sega Rally 2 now runs at about 48 images per second over a two-minute session. [Full table, changes and limits](docs/updates/2026-12-13-release-1.0.11.md).
 
 > **Source update — 12 December 2026:** Sega Rally 2 reaches the Desert course with restored car surfaces. Selected native course windows improve from ~10.8 to ~15.3 FPS; fluidity remains low and a ~7.9 s post-race render pause remains. [Real screenshots, measurements and tested limits](docs/updates/2026-12-12-sr2-fps.md). Included in version 1.0.11.
@@ -53,6 +55,14 @@ If sending fails, `%LOCALAPPDATA%\PhantomStation\Journaux\envoi-rapport.log` rec
 For Dreamcast games opened from the library, the compiler can prepare newly discovered code in the background after a game closes. It checks that a trial engine starts, then uses it on a later launch. After use it is retained automatically, allowing later discoveries to be prepared in turn. The trial does not update a game during a running session; neither starting nor retaining it proves that a boss appears.
 
 The Dreamcast engine now handles double-precision maths and byte-sized switch tables, which fixes the Re-Volt black screen. It also emulates the sound chip's effects processor (echo, reverb) and clips loud peaks as the console does, so Ryudo's scream early in Grandia II no longer crackles. A game created earlier benefits after it is rebuilt.
+
+**New in 1.0.12:**
+
+- **The House of the Dead 2 no longer freezes at start.** Waiting loops that never touch memory let no interrupt through; the compiler now counts each turn of such a loop. Measured on the author’s PC: 0 freezes in 882 starts, against 24 in 900 before.
+- **Windows CE games:** short operations that Windows CE must finish in one piece are no longer cut by an interrupt. Nightmare Creatures II no longer stops (0 stops in 120 starts, against 2 in 120 before). Sega Rally 2 and the Tomb Raider games are rebuilt with the same fix.
+- Games built with an earlier version keep their old engine: rebuild them to get these fixes.
+
+**Still limited:** as in 1.0.11. The portable ZIP still contains no console startup recording, so the launcher is silent at start unless a personal WAV is chosen in Settings.
 
 **New in 1.0.11:**
 

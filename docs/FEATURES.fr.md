@@ -2,7 +2,7 @@
 
 [English](FEATURES.en.md) · [Installation et versions d’essai](../README.md) · [Contribuer](../CONTRIBUTING.md)
 
-Ce guide décrit les sources du **13 décembre 2026**. PhantomStation réunit plusieurs moteurs de recompilation et portages dans une interface Windows français/anglais : **PlayStation, PlayStation 2, NES, Super Nintendo, Nintendo 64 et Dreamcast**. Vous fournissez vos propres images de jeux.
+Ce guide décrit les sources du **19 décembre 2026**. PhantomStation réunit plusieurs moteurs de recompilation et portages dans une interface Windows français/anglais : **PlayStation, PlayStation 2, NES, Super Nintendo, Nintendo 64 et Dreamcast**. Vous fournissez vos propres images de jeux.
 
 Le projet reste expérimental. Une compilation réussie, un écran de démarrage ou une courte partie ne prouvent pas qu’un jeu est jouable jusqu’à la fin. Les fonctions dépendent du moteur, du jeu et de sa révision. **Un ancien EXE conserve les fonctions et raccourcis de son moteur jusqu’à sa reconstruction** ; mettre à jour la bibliothèque ne reconstruit pas tous vos jeux.
 
@@ -73,7 +73,7 @@ La PS1 utilise un inventaire **SDL3**, distinct de l’inventaire SDL2 des autre
 
 Les sons de démarrage d’origine sont **actifs par défaut**. La case dans les paramètres permet d’activer ou de désactiver leur lecture sans retirer les fichiers. Les anciens EXE autonomes conservent leur son intégré. Les fichiers audio gardent leurs conditions et leur provenance propres.
 
-Ces fonctions sont incluses dans la version 1.0.11. [État des vérifications et blocages connus](VALIDATION-2026-12-04.md).
+Ces fonctions sont incluses dans la version 1.0.12. [État des vérifications et blocages connus](VALIDATION-2026-12-04.md).
 
 ## PlayStation (PS1)
 

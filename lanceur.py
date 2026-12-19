@@ -87,6 +87,58 @@ _console_python = _running_python.with_name('python.exe')
 PYTHON = _console_python if _running_python.name.lower() == 'pythonw.exe' and _console_python.is_file() else _running_python
 
 
+def propose_folder_rename(root):
+    """Dossier « …(1) » : proposer de le renommer puis redémarrer. True = PhantomStation se ferme."""
+    from phantom_portable import FOLDER_UNSAFE, safe_folder_name, start_folder_rename, unsafe_folder_part
+    try:
+        part = unsafe_folder_part(BASE)
+    except OSError:
+        return False
+    if part is None:
+        return False
+    english = load_language() == 'en'
+    characters = ' '.join(FOLDER_UNSAFE)
+    closing = False
+    root.withdraw()
+    try:
+        if part != BASE.resolve():
+            messagebox.showwarning(
+                'Folder name to fix' if english else 'Nom de dossier à corriger',
+                (f'The folder “{part}”, which contains PhantomStation, has a name that makes some consoles fail '
+                 f'to build (characters {characters}).\n\nClose PhantomStation, then rename that folder or move '
+                 'PhantomStation somewhere else.') if english else
+                (f'Le dossier « {part} », qui contient PhantomStation, a un nom qui fait échouer la compilation '
+                 f'de certaines consoles (caractères {characters}).\n\nFerme PhantomStation, puis renomme ce '
+                 'dossier ou déplace PhantomStation ailleurs.'), parent=root)
+            return False
+        new_name = safe_folder_name(part.name, part.parent)
+        if not messagebox.askyesno(
+                'Folder name to fix' if english else 'Nom de dossier à corriger',
+                (f'The PhantomStation folder name contains characters that make some consoles fail to build:\n\n'
+                 f'“{part.name}”\n\nPhantomStation can rename it “{new_name}” and restart by itself. Your games, '
+                 'settings and saves stay where they are, and shortcuts to PhantomStation are updated.\n\n'
+                 'Rename it now?') if english else
+                (f'Le nom du dossier de PhantomStation contient des caractères qui font échouer la compilation '
+                 f'de certaines consoles :\n\n« {part.name} »\n\nPhantomStation peut le renommer en « {new_name} » '
+                 'et redémarrer tout seul. Tes jeux, tes réglages et tes sauvegardes ne bougent pas, et les '
+                 'raccourcis vers PhantomStation sont mis à jour.\n\nRenommer maintenant ?'), parent=root):
+            return False
+        program = 'PhantomStation.exe' if (BASE / 'PhantomStation.exe').is_file() else None
+        try:
+            start_folder_rename(BASE, new_name, os.getpid(), program)
+        except OSError as exc:
+            messagebox.showerror('Rename impossible' if english else 'Renommage impossible', str(exc), parent=root)
+            return False
+        closing = True
+        return True
+    finally:
+        if not closing:
+            try:
+                root.deiconify()
+            except tk.TclError:
+                pass
+
+
 def accept_responsible_use(root):
     """Ask once per Windows user and remember only an explicit acceptance."""
     try:
@@ -2186,6 +2238,10 @@ if __name__ == '__main__':
         else:
             messagebox.showerror(tr('Programme indisponible'), tr('Impossible de retrouver le jeu recompilé.'))
             app.destroy()
+    elif propose_folder_rename(app):
+        # Le script de renommage attend la fermeture de ce processus, puis relance PhantomStation.
+        app.destroy()
+        sys.exit(0)
     elif accept_responsible_use(app):
         compiler = App(app)
         app.after(1200, lambda: start_update_check(app, compiler))

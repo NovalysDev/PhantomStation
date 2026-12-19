@@ -3,8 +3,12 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import queue
 import re
+import sys
 import tempfile
+import threading
+import time
 
 BASE = Path(__file__).resolve().parent
 PORTS = {'PS1': 4, 'PS2': 2, 'NES': 2, 'SNES': 5, 'N64': 4, 'DC': 4}
@@ -149,6 +153,28 @@ def enumerate_devices(platform=None):
         sdl.SDL_QuitSubSystem(flags)
 
 
+_DETECTION_LOCK = threading.Lock()
+DETECTION_TIMEOUT_MS = 15000
+
+
+def detect_in_background(platform, results):
+    """Cherche les manettes hors du fil de l'interface : une détection lente (Bluetooth,
+    pilote DirectInput) ne fige plus la fenêtre, que Windows affichait alors pâle."""
+    def work():
+        # Une recherche précédente (autre console) se termine d'abord ; une recherche bloquée ne bloque que ce fil.
+        if not _DETECTION_LOCK.acquire(timeout=DETECTION_TIMEOUT_MS / 1000):
+            results.put(('busy', None)); return
+        try:
+            results.put(('ok', enumerate_devices(platform)))
+        except Exception as exc:
+            results.put(('error', exc))
+        finally:
+            _DETECTION_LOCK.release()
+    thread = threading.Thread(target=work, name='phantom-detection-manettes', daemon=True)
+    thread.start()
+    return thread
+
+
 def show_settings(parent):
     from phantom_ui import ctk, BG, TEXT, MUTED, ACCENT, load_language
     from tkinter import messagebox
@@ -171,57 +197,115 @@ def show_settings(parent):
     rows = ctk.CTkFrame(body, fg_color='transparent'); rows.pack(fill='both', expand=True, pady=12)
     status = ctk.CTkLabel(body, text='', text_color=MUTED, wraplength=680, justify='left')
     status.pack(fill='x', pady=(4, 12))
-    state = dict(platform='DC', widgets=[], ids={}, devices=[])
+    state = dict(platform='DC', widgets=[], ids={}, devices=[], request=0, ready=False)
     labels = {'auto': L('Automatique', 'Automatic'), 'none': L('Aucun périphérique', 'No device'),
               'keyboard': L('Clavier', 'Keyboard')}
     def refresh(platform=None):
         if platform is not None:
             state['platform'] = platform
-        try:
-            devices = enumerate_devices(state['platform'])
+        state['request'] += 1; request = state['request']; state['ready'] = False
+        status.configure(text=L('Recherche des manettes…', 'Looking for controllers…'))
+        results = queue.Queue()
+        detect_in_background(state['platform'], results)
+        started = time.monotonic()
+        def wait():
+            try:
+                if not window.winfo_exists() or request != state['request']: return
+            except Exception:
+                return
+            try: kind, value = results.get_nowait()
+            except queue.Empty:
+                if (time.monotonic() - started) * 1000 < DETECTION_TIMEOUT_MS:
+                    window.after(100, wait); return
+                kind, value = 'error', OSError(L('la détection ne répond pas.', 'detection is not responding.'))
+            if kind == 'busy':
+                kind, value = 'error', OSError(L('une détection précédente est encore en cours.', 'a previous detection is still running.'))
+            show(value if kind == 'ok' else [], None if kind == 'ok' else value)
+        window.after(50, wait)
+    def show(devices, problem):
+        if problem is None:
             status.configure(text=L('Choix mémorisé par console, appliqué au prochain lancement depuis PhantomStation.',
                                      'Saved per console; applies on the next launch from PhantomStation.') + '\n' +
                 L('Les jeux anciens doivent être reconstruits pour prendre en charge ce choix.',
                   'Older games must be rebuilt to support these assignments.'))
-        except OSError as exc:
-            devices = []
-            status.configure(text=L('Détection indisponible : ', 'Detection unavailable: ') + str(exc))
+        else:
+            status.configure(text=L('Détection indisponible : ', 'Detection unavailable: ') + str(problem))
         state['devices'] = devices
         ids = {label: identity for identity, label in labels.items()}
-        counts = {}
+        counts, names = {}, {}
         for device in devices:
             counts[device['name']] = counts.get(device['name'], 0) + 1
             label = f"{device['name']} · {counts[device['name']]}"
-            ids[label] = device['id']
+            ids[label] = device['id']; names[device['id']] = label
         current = choices(state['platform'])
         for index, value in enumerate(current):
             if value not in ids.values():
                 ids[L(f'Déconnectée · {index+1} : ', f'Disconnected · {index+1}: ') + value[-48:]] = value
         state['ids'] = ids
-        reverse = {value: label for label, value in ids.items()}
+        # « Automatique » distribue les manettes branchées dans l'ordre aux joueurs automatiques
+        # (comme les moteurs) : la fenêtre montre laquelle ira à chaque port, modifiable.
+        pinned = {value for value in current if value not in ('auto', 'none', 'keyboard')}
+        free = [device['id'] for device in devices if device['id'] not in pinned]
         for widget in rows.winfo_children(): widget.destroy()
-        state['widgets'] = []
+        state['widgets'], state['row_ids'] = [], []
         for index, value in enumerate(current):
+            row_ids = ids
+            if value == 'auto' and free:
+                automatic = names[free.pop(0)] + L(' (automatique)', ' (automatic)')
+                row_ids = {automatic: 'auto', **{label: v for label, v in ids.items() if v != 'auto'}}
+            reverse = {v: label for label, v in row_ids.items()}
             row = ctk.CTkFrame(rows, fg_color='transparent'); row.pack(fill='x', pady=6)
             ctk.CTkLabel(row, text=L(f'Joueur {index+1} · Port {index+1}', f'Player {index+1} · Port {index+1}'),
                          width=165, anchor='w', text_color=TEXT).pack(side='left')
-            choice = ctk.CTkComboBox(row, values=list(ids), state='readonly', width=440)
+            choice = ctk.CTkComboBox(row, values=list(row_ids), state='readonly', width=440)
             choice.set(reverse[value]); choice.pack(side='left', fill='x', expand=True)
-            state['widgets'].append(choice)
+            state['widgets'].append(choice); state['row_ids'].append(row_ids)
+        state['ready'] = True
     console = ctk.CTkComboBox(top, values=list(PORTS), state='readonly', width=110, command=refresh)
     console.set('DC'); console.pack(side='left')
     ctk.CTkButton(top, text=L('Actualiser les manettes', 'Refresh controllers'),
                   command=refresh, width=190).pack(side='right')
     bottom = ctk.CTkFrame(body, fg_color='transparent'); bottom.pack(fill='x')
     def save():
+        if not state['ready']:
+            status.configure(text=L('Attends la fin de la recherche des manettes.', 'Wait until the controller search has finished.'))
+            return
         try:
-            save_choices(state['platform'], [state['ids'][w.get()] for w in state['widgets']])
+            save_choices(state['platform'], [state['row_ids'][i][w.get()] for i, w in enumerate(state['widgets'])])
             status.configure(text=L('Affectations enregistrées. Relance le jeu pour les appliquer.',
                                      'Assignments saved. Restart the game to apply them.'))
         except (OSError, ValueError) as exc:
             messagebox.showerror(L('Manettes', 'Controllers'), str(exc), parent=window)
     ctk.CTkButton(bottom, text=L('Enregistrer', 'Save'), fg_color=ACCENT, command=save).pack(side='right')
-    ctk.CTkButton(bottom, text=L('Fermer', 'Close'), command=window.destroy).pack(side='right', padx=10)
+    def close():
+        # Sans cela, Windows peut donner le premier plan à une autre application à la
+        # fermeture : PhantomStation restait derrière, à peine visible.
+        try: window.grab_release()
+        except Exception: pass
+        window.destroy()
+        give_back_focus(parent)
+    window.protocol('WM_DELETE_WINDOW', close)
+    ctk.CTkButton(bottom, text=L('Fermer', 'Close'), command=close).pack(side='right', padx=10)
     refresh()
     window.after(50, window.lift)
+    window.after(80, window.focus_force)
     return window
+
+
+def give_back_focus(parent):
+    """Remet la fenêtre principale devant, avec le clavier, après une fenêtre secondaire."""
+    def apply():
+        try:
+            if not parent.winfo_exists(): return
+            if parent.state() in ('withdrawn', 'iconic'): parent.deiconify()
+            parent.lift(); parent.focus_force()
+            if sys.platform == 'win32':
+                hwnd = ctypes.windll.user32.GetAncestor(parent.winfo_id(), 2)
+                if hwnd: ctypes.windll.user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+    try:
+        parent.after_idle(apply)
+        parent.after(150, apply)
+    except Exception:
+        pass

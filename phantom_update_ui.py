@@ -10,15 +10,24 @@ import phantom_updates as updates
 
 def start_update_check(root, app):
     events = queue.Queue()
+    status = getattr(app, 'show_update_status', None) or (lambda *args: None)
     def check():
         try: events.put(('checked', updates.check_update()))
-        except Exception: events.put(('unavailable', None))
+        except Exception as exc: events.put(('unavailable', str(exc) or exc.__class__.__name__))
     def poll():
         if not root.winfo_exists(): return
         try: kind, result = events.get_nowait()
         except queue.Empty:
             root.after(250, poll); return
-        if kind != 'checked' or result is None: return
+        if kind != 'checked':
+            # Une recherche qui échoue se voit : barre de gauche et journal de compilation.
+            status('failed', result)
+            try: app.events.put(('log', 'Mise à jour : ' + str(result) + '\n'))
+            except Exception: pass
+            return
+        if result is None:
+            status('current'); return
+        status('available', result['version'])
         if app.busy:
             events.put((kind, result)); root.after(1000, poll); return
         install_dialog(root, result)

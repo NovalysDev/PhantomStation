@@ -201,6 +201,12 @@ ENGLISH = {
     'en ligne': 'online', 'utilisateur au total': 'user in total', 'utilisateurs au total': 'users in total',
     'Personnes en ligne': 'People online', 'Me compter parmi les personnes en ligne': 'Count me among the people online',
     'PhantomStation envoie seulement un numéro tiré au hasard, sans nom ni information sur ton PC. Décoché, rien n’est envoyé et tu vois quand même le nombre.': 'PhantomStation only sends a random number, with no name or information about your PC. When unchecked, nothing is sent and you still see the number.',
+    'Assistance': 'Support', 'Code d’assistance': 'Support code', 'Nom de ce PC (ex. Portable)': 'Name of this PC (e.g. Laptop)',
+    'Avec le code d’assistance donné par Novalys, PhantomStation lui envoie tes journaux quand il les demande pour corriger un souci. Sans code, rien n’est envoyé.': 'With the support code given by Novalys, PhantomStation sends him your logs when he asks for them to fix a problem. Without a code, nothing is sent.',
+    'Activer': 'Enable', 'Désactiver': 'Disable', 'Envoyer mes journaux maintenant': 'Send my logs now', 'Un instant…': 'One moment…',
+    'Journaux envoyés à Novalys.': 'Logs sent to Novalys.', 'Assistance activée sur ce PC.': 'Support enabled on this PC.',
+    'Assistance désactivée sur ce PC.': 'Support disabled on this PC.',
+    'Activée sur ce PC : ': 'Enabled on this PC: ', 'Impossible : ': 'Not possible: ',
     'Mise à jour — PhantomStation': 'Update — PhantomStation', 'Une mise à jour est disponible': 'An update is available',
     'Mise à jour impossible': 'Unable to update', 'Tes jeux, sauvegardes et réglages sont conservés.': 'Your games, saves and settings are kept.',
     'Préparation de l’installation et du redémarrage…': 'Preparing installation and restart…',
@@ -290,7 +296,8 @@ ENGLISH = {
 _FRENCH = {v: k for k, v in ENGLISH.items()}
 _PREFIXES = ('Dossier : ', 'Dossier des jeux : ', 'Image choisie : ', 'Fond choisi : ',
              'Projet sélectionné : ', 'Raccourci créé sur le bureau : ',
-             'Images d’origine déplacées dans la Corbeille : ', 'Rapport enregistré : ')
+             'Images d’origine déplacées dans la Corbeille : ', 'Rapport enregistré : ',
+             'Activée sur ce PC : ', 'Impossible : ')
 
 def tr(text):
     if not isinstance(text, str):

@@ -8,6 +8,8 @@ PhantomStation brings several existing recompilation and native-port projects in
 
 > **Test release:** all supported consoles can have bugs. Dreamcast support has been added and remains especially experimental. Press **F10** to report an issue.
 
+> **Version 1.0.17 — 20 December 2026:** a new Support panel in Settings: with a support code given by Novalys, PhantomStation sends its logs when he asks for them. Without a code, nothing is sent. [Details and checks](docs/updates/2026-12-20-release-1.0.17.md).
+
 > **Version 1.0.16 — 19 December 2026:** builds no longer fail when PhantomStation is in a folder with parentheses, such as `PhantomStation-portable-essai(1)`. PhantomStation offers to rename its folder at start, and Dreamcast builds even without renaming. [Details and checks](docs/updates/2026-12-19-release-1.0.16.md).
 
 > **Version 1.0.15 — 19 December 2026:** the launcher shows its version and why an update check failed. The controllers window no longer freezes PhantomStation and shows connected controllers on players 1 and 2. [Details and checks](docs/updates/2026-12-19-release-1.0.15.md).

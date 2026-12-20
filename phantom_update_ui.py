@@ -66,6 +66,29 @@ def start_online_counter(root, show, period=45):
     return wake.set
 
 
+def start_log_requests(root, app, period=30, pause_after_failure=600):
+    """Sur un PC inscrit pour l'assistance, envoie les journaux quand Novalys les demande.
+    Un PC non inscrit ne contacte jamais le serveur."""
+    import phantom_journaux as journaux
+    closing = threading.Event()
+    def note(text):
+        try: app.events.put(('log', text))
+        except Exception: pass
+    def ask():
+        while not closing.wait(period):
+            if not journaux.inscrit(): continue
+            try:
+                if journaux.verifier(): note('Journaux envoyés à Novalys, à sa demande.\n')
+            except journaux.Erreur as exc:
+                note('Envoi des journaux impossible : ' + str(exc) + '.\n')
+                closing.wait(pause_after_failure)
+            except Exception: closing.wait(pause_after_failure)
+    def leave(event):
+        if event.widget is root: closing.set()
+    root.bind('<Destroy>', leave, add='+')
+    threading.Thread(target=ask, daemon=True).start()
+
+
 def install_dialog(root, manifest):
     dialog = tk.Toplevel(root)
     dialog.title(tr('Mise à jour — PhantomStation'))

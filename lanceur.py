@@ -29,7 +29,7 @@ from phantom_compiler_game import GameInCompiler
 from phantom_ui import ctk, button, panel, HeroBanner, tr, load_language, set_language, BG, SURFACE, CARD, BORDER, TEXT, MUTED, ACCENT, ACCENT_HOVER
 from phantom_window_icon import set_process_identity, set_window_icon
 from phantom_report_ui import open_report_dialog
-from phantom_update_ui import start_online_counter, start_update_check
+from phantom_update_ui import start_log_requests, start_online_counter, start_update_check
 import phantom_updates
 from phantom_ps2 import build_ps2, package_ps2, cleanup_ps2_build, ENGINE as PS2_ENGINE
 from rapport_erreur import report_text, launch_report_text, save_report
@@ -792,6 +792,17 @@ class App:
         ctk.CTkLabel(online_body, text=tr('PhantomStation envoie seulement un numéro tiré au hasard, sans nom ni information sur ton PC. Décoché, rien n’est envoyé et tu vois quand même le nombre.'),
             text_color=MUTED, font=('Segoe UI', 11), anchor='w', justify='left', wraplength=650).pack(fill='x')
 
+        help_panel = panel(settings); help_panel.pack(fill='x', pady=(14, 0))
+        help_body = ctk.CTkFrame(help_panel, fg_color='transparent'); help_body.pack(fill='x', padx=18, pady=14)
+        ctk.CTkLabel(help_body, text=tr('Assistance'), text_color=TEXT, font=('Segoe UI', 16, 'bold'), anchor='w').pack(fill='x')
+        ctk.CTkLabel(help_body, text=tr('Avec le code d’assistance donné par Novalys, PhantomStation lui envoie tes journaux quand il les demande pour corriger un souci. Sans code, rien n’est envoyé.'),
+            text_color=MUTED, font=('Segoe UI', 11), anchor='w', justify='left', wraplength=650).pack(fill='x', pady=(4, 10))
+        self.help_area = ctk.CTkFrame(help_body, fg_color='transparent'); self.help_area.pack(fill='x')
+        self.help_status = tk.StringVar(value='')
+        ctk.CTkLabel(help_body, textvariable=self.help_status, text_color=MUTED, font=('Segoe UI', 11), anchor='w',
+            justify='left', wraplength=650).pack(fill='x', pady=(8, 0))
+        self.refresh_help()
+
         title = ctk.CTkFrame(creation, fg_color='transparent')
         title.pack(fill='x', pady=(0, 10))
         self.console = tk.StringVar(value='PS1')
@@ -1101,6 +1112,50 @@ The selected interface language does not translate the game itself: the game lan
         self.startup_sound_info.set((tr('Son personnel : ') + selected.name) if selected else
             tr('Son d’origine de la console.') if startup_audio.default_path(self.sound_console.get()) else
             tr('Son de démarrage indisponible pour cette console.'))
+
+    def refresh_help(self):
+        """Panneau Assistance : saisie du code, ou état de l'inscription de ce PC."""
+        import phantom_journaux
+        for child in self.help_area.winfo_children(): child.destroy()
+        current = phantom_journaux.reglage()
+        if current:
+            ctk.CTkLabel(self.help_area, text=tr('Activée sur ce PC : ') + current['nom'], text_color=TEXT,
+                font=('Segoe UI', 12), anchor='w').pack(fill='x', pady=(0, 8))
+            row = ctk.CTkFrame(self.help_area, fg_color='transparent'); row.pack(fill='x')
+            button(row, 'Envoyer mes journaux maintenant', lambda: self.run_help(
+                phantom_journaux.envoyer, 'Journaux envoyés à Novalys.'), width=260).pack(side='left')
+            button(row, 'Désactiver', lambda: self.run_help(
+                phantom_journaux.desinscrire, 'Assistance désactivée sur ce PC.'), width=140).pack(side='left', padx=(10, 0))
+            return
+        row = ctk.CTkFrame(self.help_area, fg_color='transparent'); row.pack(fill='x')
+        code = ctk.CTkEntry(row, placeholder_text=tr('Code d’assistance'), width=220, height=36, corner_radius=10,
+            fg_color='#0b1727', border_color=BORDER, text_color=TEXT)
+        code.pack(side='left')
+        name = ctk.CTkEntry(row, placeholder_text=tr('Nom de ce PC (ex. Portable)'), width=220, height=36, corner_radius=10,
+            fg_color='#0b1727', border_color=BORDER, text_color=TEXT)
+        name.pack(side='left', padx=(10, 0))
+        button(row, 'Activer', lambda: self.run_help(
+            lambda c=code.get(), n=name.get(): phantom_journaux.inscrire(c, n), 'Assistance activée sur ce PC.'),
+            primary=True, width=120).pack(side='left', padx=(10, 0))
+
+    def run_help(self, work, success):
+        """Lance une action d'assistance hors de l'interface, puis montre le résultat."""
+        import phantom_journaux
+        results = queue.Queue()
+        self.help_status.set(tr('Un instant…'))
+        def task():
+            try: work(); results.put(tr(success))
+            except phantom_journaux.Erreur as exc: results.put(tr('Impossible : ') + str(exc) + '.')
+            except OSError as exc: results.put(tr('Impossible : ') + str(exc) + '.')
+        def wait():
+            try: message = results.get_nowait()
+            except queue.Empty:
+                if self.root.winfo_exists(): self.root.after(200, wait)
+                return
+            self.help_status.set(message)
+            self.refresh_help()
+        threading.Thread(target=task, daemon=True).start()
+        self.root.after(200, wait)
 
     def toggle_online_counted(self):
         """Refuser retire d'abord cette personne du compteur, puis oublie son numéro."""
@@ -2246,6 +2301,7 @@ if __name__ == '__main__':
         compiler = App(app)
         app.after(1200, lambda: start_update_check(app, compiler))
         compiler.refresh_online = start_online_counter(app, compiler.hero.show_online)
+        start_log_requests(app, compiler)
     else:
         app.destroy()
         sys.exit(0)
